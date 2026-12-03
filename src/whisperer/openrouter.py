@@ -1,0 +1,140 @@
+"""Minimal client for OpenRouter's /audio/transcriptions endpoint."""
+
+from __future__ import annotations
+
+import base64
+import os
+import re
+import time
+from dataclasses import dataclass, field
+
+import httpx
+
+BASE_URL = "https://openrouter.ai/api/v1"
+API_URL = f"{BASE_URL}/audio/transcriptions"
+
+
+class TranscriptionError(RuntimeError):
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass
+class Result:
+    text: str
+    usage: dict = field(default_factory=dict)
+    keyterms_dropped: bool = False  # provider rejected keyterms; retried without
+
+    @property
+    def cost(self) -> float | None:
+        c = self.usage.get("cost")
+        return float(c) if c is not None else None
+
+
+# Rate limits and brief provider outages: worth a quick retry.
+RETRY_STATUSES = {429, 502, 503, 504}
+
+
+def post_with_retry(url: str, *, retries: int = 2, base_delay: float = 0.6, **kwargs) -> httpx.Response:
+    """httpx.post that retries 429/502/503/504 with short exponential backoff
+    (0.6 s, 1.2 s, …), honouring a small Retry-After header. Returns the last
+    response either way, so callers handle errors as before."""
+    for attempt in range(retries + 1):
+        resp = httpx.post(url, **kwargs)
+        if resp.status_code not in RETRY_STATUSES or attempt == retries:
+            return resp
+        delay = base_delay * 2**attempt
+        try:
+            delay = max(delay, min(float(resp.headers.get("retry-after", 0)), 5.0))
+        except ValueError:
+            pass
+        time.sleep(delay)
+    return resp
+
+
+def _post(payload: dict, key: str, timeout: float) -> dict:
+    try:
+        resp = post_with_retry(
+            API_URL,
+            json=payload,
+            headers={"Authorization": f"Bearer {key}", "X-Title": "whisperer"},
+            timeout=timeout,
+        )
+    except httpx.HTTPError as e:
+        raise TranscriptionError(f"request failed: {e}") from e
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if resp.status_code != 200:
+        msg = body.get("error", {}).get("message") if isinstance(body, dict) else None
+        raise TranscriptionError(f"HTTP {resp.status_code}: {msg or resp.text[:500]}", resp.status_code)
+    if not isinstance(body, dict) or "text" not in body:
+        raise TranscriptionError(f"unexpected response: {resp.text[:500]}")
+    return body
+
+
+def transcribe_full(
+    audio: bytes,
+    *,
+    model: str,
+    audio_format: str = "wav",
+    language: str | None = None,
+    keyterms: list[str] | None = None,
+    prompt: str | None = None,
+    api_key: str | None = None,
+    timeout: float = 120.0,
+) -> Result:
+    """Send audio bytes to OpenRouter and return transcript + usage.
+
+    If the provider rejects the keyterms/prompt hints (HTTP 400), retries once
+    without them and flags it on the result."""
+    key = api_key or os.environ.get("OPENROUTER_API_KEY")
+    if not key:
+        raise TranscriptionError("OPENROUTER_API_KEY is not set")
+
+    payload: dict = {
+        "model": model,
+        "input_audio": {"data": base64.b64encode(audio).decode("ascii"), "format": audio_format},
+    }
+    if language:
+        payload["language"] = language
+    hints = {}
+    if keyterms:
+        hints["keyterms"] = keyterms
+    if prompt:
+        hints["prompt"] = prompt
+
+    try:
+        body = _post({**payload, **hints}, key, timeout)
+        dropped = False
+    except TranscriptionError as e:
+        if not hints or e.status != 400:
+            raise
+        body = _post(payload, key, timeout)
+        dropped = True
+    return Result(clean(body["text"]), body.get("usage") or {}, dropped)
+
+
+def transcribe(audio: bytes, **kwargs) -> str:
+    return transcribe_full(audio, **kwargs).text
+
+
+def list_transcription_models(timeout: float = 30.0) -> list[dict]:
+    resp = httpx.get(f"{BASE_URL}/models", params={"output_modalities": "transcription"}, timeout=timeout)
+    resp.raise_for_status()
+    return resp.json()["data"]
+
+
+_SPECIAL_TOKEN = re.compile(r"<\|[^|>]*\|>")
+# Sound-event annotations like "[pause]", "[typing sound]", "[rustling noise]".
+EVENT_TAG = re.compile(r"(?<!\w)\[[a-z][a-z _-]{1,40}\]")
+
+
+def clean(text: str) -> str:
+    """Drop model control tokens (fish-audio's ``<|speaker:0|>``) and
+    sound-event tags (``[pause]``) so only spoken words get pasted."""
+    text = EVENT_TAG.sub(" ", _SPECIAL_TOKEN.sub(" ", text))
+    text = re.sub(r"\s+", " ", text)
+    return re.sub(r"\s+([.,!?;:])", r"\1", text).strip()

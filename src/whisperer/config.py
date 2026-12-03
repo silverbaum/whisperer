@@ -1,0 +1,187 @@
+"""Paths, the config file and keyterm loading.
+
+Settings live in ~/.config/whisperer/config.toml. Precedence for every option:
+command-line flag > WHISPERER_* environment variable > config file > built-in default.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import BENCH_MODELS, DEFAULT_MODEL, DRAFT_MODEL
+from .cleanup import DEFAULT_CLEANUP_MODEL, DEFAULT_CLEANUP_REASONING
+
+
+def _xdg(var: str, fallback: str) -> Path:
+    return Path(os.environ.get(var) or Path.home() / fallback) / "whisperer"
+
+
+CONFIG_DIR = _xdg("XDG_CONFIG_HOME", ".config")
+DATA_DIR = _xdg("XDG_DATA_HOME", ".local/share")
+CONFIG_FILE = CONFIG_DIR / "config.toml"
+KEYTERMS_FILE = CONFIG_DIR / "keyterms.txt"
+SAMPLES_DIR = DATA_DIR / "samples"
+_LEGACY_SETTINGS = CONFIG_DIR / "settings.json"
+
+
+@dataclass(frozen=True)
+class Option:
+    type: type  # str, bool or list
+    default: object
+    help: str
+
+
+OPTIONS: dict[str, Option] = {
+    "model": Option(str, DEFAULT_MODEL, "OpenRouter STT model used for dictation"),
+    "language": Option(str, None, 'ISO-639-1 code like "fi" or "en"; unset = auto-detect'),
+    "device": Option(str, None, 'microphone name (substring ok) or "default" for the system input'),
+    "hotkey": Option(str, "<ctrl>+<alt>+<space>", "global hotkey in pynput syntax"),
+    "mode": Option(str, "toggle", '"toggle" (press to start/stop) or "hold" (record while held)'),
+    "insert": Option(str, "paste", '"paste" via clipboard (restored after) or "type" keystrokes'),
+    "trailing_space": Option(bool, False, "append a space after inserted text"),
+    "sounds": Option(bool, True, "play start/stop/error sounds"),
+    "save_dir": Option(str, None, "keep every dictated clip here, with <clip>.draft.txt"),
+    "keyterms": Option(list, [], "vocabulary hints, merged with keyterms.txt"),
+    "prompt": Option(str, None, "free-text context hint for models that support it"),
+    "draft_model": Option(str, DRAFT_MODEL, "model that pre-fills `whisperer record` references"),
+    "cleanup": Option(bool, False, "tidy transcripts with an LLM before inserting (adds ~1-2s)"),
+    "cleanup_model": Option(str, DEFAULT_CLEANUP_MODEL, "chat model used for cleanup"),
+    "cleanup_reasoning": Option(str, DEFAULT_CLEANUP_REASONING, '"off" or a thinking effort: "minimal", "low", "medium", "high"'),
+    "cleanup_instructions": Option(str, None, 'extra cleanup rules, e.g. "use British spelling"'),
+    "bench_models": Option(list, BENCH_MODELS, "models `whisperer bench` compares when no -m is given"),
+}
+
+
+def env_name(key: str) -> str:
+    return "WHISPERER_" + key.upper()
+
+
+# ---------------------------------------------------------------- reading
+
+
+def load_config() -> dict:
+    _migrate_legacy()
+    try:
+        return tomllib.loads(CONFIG_FILE.read_text())
+    except FileNotFoundError:
+        return {}
+    except tomllib.TOMLDecodeError as e:
+        raise SystemExit(f"whisperer: {CONFIG_FILE} is not valid TOML: {e}")
+
+
+def parse_value(key: str, raw: str):
+    t = OPTIONS[key].type
+    if t is bool:
+        v = raw.strip().lower()
+        if v in ("1", "true", "yes", "on"):
+            return True
+        if v in ("0", "false", "no", "off"):
+            return False
+        raise ValueError(f"{key} must be true or false")
+    if t is list:
+        return [p.strip() for p in raw.split(",") if p.strip()]
+    return raw
+
+
+def resolve(key: str, config: dict | None = None) -> tuple[object, str]:
+    """Effective value for `key` from env > config file > default, plus its source."""
+    raw = os.environ.get(env_name(key))
+    if raw:
+        return parse_value(key, raw), f"env {env_name(key)}"
+    cfg = load_config() if config is None else config
+    if key in cfg:
+        return cfg[key], "config"
+    return OPTIONS[key].default, "default"
+
+
+# ---------------------------------------------------------------- writing
+
+
+def _toml(value) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, list):
+        return "[" + ", ".join(json.dumps(str(v), ensure_ascii=False) for v in value) + "]"
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def template() -> str:
+    lines = [
+        "# whisperer configuration.",
+        "# Precedence: command-line flag > WHISPERER_* env var > this file > built-in default.",
+        "# Uncomment a line to change it. `whisperer config` shows the effective values.",
+        "",
+    ]
+    for key, opt in OPTIONS.items():
+        lines.append(f"# {opt.help}  (env {env_name(key)})")
+        lines.append(f"# {key} = {_toml(opt.default if opt.default is not None else '')}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def ensure_config_file() -> Path:
+    if not CONFIG_FILE.exists():
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_FILE.write_text(template())
+    return CONFIG_FILE
+
+
+def set_value(key: str, value) -> None:
+    """Set (or with value=None, comment out) a key, keeping the rest of the
+    file and its comments intact."""
+    if key not in OPTIONS:
+        raise KeyError(key)
+    text = ensure_config_file().read_text()
+    active = re.compile(rf"^{key}\s*=.*$", re.M)
+    commented = re.compile(rf"^#\s*{key}\s*=.*$", re.M)
+    if value is None:
+        text = active.sub(lambda m: "# " + m.group(0), text)
+    else:
+        line = f"{key} = {_toml(value)}"
+        if active.search(text):
+            text = active.sub(lambda m: line, text, count=1)
+        elif commented.search(text):
+            text = commented.sub(lambda m: line, text, count=1)
+        else:
+            text = text.rstrip("\n") + f"\n{line}\n"
+    tomllib.loads(text)  # never write a broken file
+    CONFIG_FILE.write_text(text)
+
+
+def _migrate_legacy() -> None:
+    """Fold the old settings.json (device only) into config.toml."""
+    if not _LEGACY_SETTINGS.exists():
+        return
+    try:
+        old = json.loads(_LEGACY_SETTINGS.read_text())
+    except ValueError:
+        old = {}
+    _LEGACY_SETTINGS.unlink()
+    for k, v in old.items():
+        if k in OPTIONS:
+            set_value(k, v)
+
+
+# ---------------------------------------------------------------- keyterms
+
+
+def load_keyterms(cli_terms: list[str] | None, file: Path | None, config_terms: list[str] | None = None) -> list[str]:
+    """Merge keyterms from the CLI / env (comma-separated), the config file's
+    `keyterms` list, and a file with one term per line (`#` starts a comment)."""
+    terms: list[str] = []
+    for t in cli_terms or []:
+        terms += [p.strip() for p in t.split(",")]
+    terms += list(config_terms or [])
+    path = file or KEYTERMS_FILE
+    if path.exists():
+        for line in path.read_text().splitlines():
+            line = line.split("#", 1)[0].strip()
+            if line:
+                terms.append(line)
+    seen: set[str] = set()
+    return [t for t in terms if t and not (t in seen or seen.add(t))]

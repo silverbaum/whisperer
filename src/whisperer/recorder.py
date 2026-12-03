@@ -1,0 +1,66 @@
+"""Microphone capture to in-memory 16 kHz mono WAV."""
+
+from __future__ import annotations
+
+import io
+import threading
+import wave
+
+import numpy as np
+import sounddevice as sd
+
+SAMPLE_RATE = 16_000
+
+
+class Recorder:
+    def __init__(self, sample_rate: int = SAMPLE_RATE, device: int | None = None) -> None:
+        self.sample_rate = sample_rate
+        self.device = device  # sounddevice index; None = system default
+        self._chunks: list[np.ndarray] = []
+        self._lock = threading.Lock()
+        self._stream: sd.InputStream | None = None
+        self.level = 0.0  # loudness of the latest audio block, 0..1 (for meters)
+
+    @property
+    def recording(self) -> bool:
+        return self._stream is not None
+
+    def _callback(self, indata, frames, time, status) -> None:  # noqa: ARG002
+        self.level = float(np.sqrt(np.mean(indata.astype(np.float32) ** 2))) / 32768
+        with self._lock:
+            self._chunks.append(indata.copy())
+
+    def start(self) -> None:
+        if self._stream is not None:
+            return
+        self._chunks = []
+        self._stream = sd.InputStream(
+            samplerate=self.sample_rate,
+            device=self.device,
+            channels=1,
+            dtype="int16",
+            callback=self._callback,
+        )
+        self._stream.start()
+
+    def stop(self) -> tuple[bytes, float]:
+        """Stop recording; return (wav_bytes, duration_seconds)."""
+        if self._stream is None:
+            return b"", 0.0
+        self._stream.stop()
+        self._stream.close()
+        self._stream = None
+        with self._lock:
+            data = np.concatenate(self._chunks) if self._chunks else np.zeros((0, 1), np.int16)
+            self._chunks = []
+        return to_wav(data, self.sample_rate), len(data) / self.sample_rate
+
+
+def to_wav(samples: np.ndarray, sample_rate: int) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sample_rate)
+        w.writeframes(samples.astype(np.int16).tobytes())
+    return buf.getvalue()
