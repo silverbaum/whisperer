@@ -23,6 +23,7 @@ def _xdg(var: str, fallback: str) -> Path:
 
 CONFIG_DIR = _xdg("XDG_CONFIG_HOME", ".config")
 DATA_DIR = _xdg("XDG_DATA_HOME", ".local/share")
+CACHE_DIR = _xdg("XDG_CACHE_HOME", ".cache")
 CONFIG_FILE = CONFIG_DIR / "config.toml"
 KEYTERMS_FILE = CONFIG_DIR / "keyterms.txt"
 SAMPLES_DIR = DATA_DIR / "samples"

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -90,9 +89,11 @@ def transcribe_full(
 
     If the provider rejects the keyterms/prompt hints (HTTP 400), retries once
     without them and flags it on the result."""
-    key = api_key or os.environ.get("OPENROUTER_API_KEY")
+    from .credentials import get_api_key
+
+    key = api_key or get_api_key()
     if not key:
-        raise TranscriptionError("OPENROUTER_API_KEY is not set")
+        raise TranscriptionError("no OpenRouter API key: run `whisperer key set`")
 
     payload: dict = {
         "model": model,
@@ -119,12 +120,6 @@ def transcribe_full(
 
 def transcribe(audio: bytes, **kwargs) -> str:
     return transcribe_full(audio, **kwargs).text
-
-
-def list_transcription_models(timeout: float = 30.0) -> list[dict]:
-    resp = httpx.get(f"{BASE_URL}/models", params={"output_modalities": "transcription"}, timeout=timeout)
-    resp.raise_for_status()
-    return resp.json()["data"]
 
 
 _SPECIAL_TOKEN = re.compile(r"<\|[^|>]*\|>")

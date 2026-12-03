@@ -96,8 +96,12 @@ Each phase ends in a working state and a commit.
    `plain.py` (log front end), `indicator.StatusLine` (meter + spinners),
    30 pytest tests. `run` and `transcribe` use the engine; `record` and
    `bench` are unchanged.
-2. **Credentials and catalog.** Keychain storage, key check, curated and live model
+2. ✅ **Credentials and catalog.** Keychain storage, key check, curated and live model
    lists with caching. CLI: `whisperer key set|delete|status`.
+   Done: `credentials.py` (env > Keychain via `keyring`, check against
+   /api/v1/key), `catalog.py` (curated notes, prices normalised to $/hour of
+   audio, 24 h cache with stale/offline fallbacks), `whisperer models
+   [--cleanup] [--all] [-s]`, 54 tests.
 3. **Dashboard.** Textual app: status panel, animated state widget (level meter,
    spinners), cost footer, model, cleanup and mic pickers, settings screen for the
    remaining options.

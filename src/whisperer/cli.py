@@ -102,8 +102,10 @@ def watch_keys(on_key) -> "callable":
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    if not os.environ.get("OPENROUTER_API_KEY"):
-        log("OPENROUTER_API_KEY is not set")
+    from .credentials import get_api_key
+
+    if not get_api_key():
+        log("no OpenRouter API key: run `whisperer key set`")
         return 1
     settings = Settings.from_args(args, keyterms_from(args))
     settings.device = pick_device(args)
@@ -280,16 +282,70 @@ def cmd_config(args: argparse.Namespace) -> int:
 
 
 def cmd_models(args: argparse.Namespace) -> int:
-    if args.all:
-        from .openrouter import list_transcription_models
-        for m in list_transcription_models():
-            print(m["id"])
-        return 0
-    models, source = resolve("bench_models")
-    print(f"default: {resolve('model')[0]}\nbench set ({source}):")
+    from .catalog import fetch_models, search, shortlist_first
+
+    kind = "cleanup" if args.cleanup else "stt"
+    key = "cleanup_model" if args.cleanup else "model"
+    current, _ = resolve(key)
+    models, source = fetch_models(kind, refresh=args.refresh)
+    models = shortlist_first(kind, models, current)
+    if args.search:
+        models = search(models, args.search)
+    elif not args.all:
+        models = [m for m in models if m.curated or m.id == current]
+    what = "cleanup (chat)" if args.cleanup else "transcription"
+    print(f"{what} models ({source}{'' if args.all or args.search else ', shortlist; --all for every model'}):")
+    width = max((len(m.id) for m in models), default=0)
     for m in models:
-        print(f"  {m}")
+        mark = "*" if m.id == current else " "
+        tags = ", ".join(t for t in ("default" if m.default else "", m.note) if t)
+        print(f" {mark} {m.id:<{width}}  {m.price:<12}  {tags}".rstrip())
+    print(f"\n* = in use. Change with: whisperer config set {key} MODEL")
+    if not args.cleanup:
+        bench, bsource = resolve("bench_models")
+        print(f"bench set ({bsource}): {', '.join(bench)}")
     return 0
+
+
+def cmd_key(args: argparse.Namespace) -> int:
+    from getpass import getpass
+
+    from .credentials import (ENV_VAR, KEYS_URL, CredentialError, api_key, check_api_key,
+                              delete_api_key, keychain_key, mask, save_api_key)
+
+    if args.action == "set":
+        print(f"Paste your OpenRouter API key (create one at {KEYS_URL}).")
+        key = getpass("Key (hidden): ").strip()
+        if not key:
+            log("no key entered")
+            return 1
+        check = check_api_key(key)
+        if not check.ok:
+            log(f"key not saved: {check.summary()}")
+            return 1
+        try:
+            save_api_key(key)
+        except CredentialError as e:
+            log(str(e))
+            return 1
+        print(f"Saved {mask(key)} to the macOS Keychain ({check.summary()}).")
+        if api_key()[1] == "env":
+            print(f"Note: {ENV_VAR} is set in your environment and takes priority over the Keychain.")
+        return 0
+    if args.action == "delete":
+        print("Removed the key from the Keychain." if delete_api_key() else "No key in the Keychain.")
+        return 0
+    key, source = api_key()  # status
+    if not key:
+        print(f"No API key. Run `whisperer key set`, or export {ENV_VAR}.")
+        return 1
+    where = f"environment variable {ENV_VAR}" if source == "env" else "macOS Keychain"
+    print(f"Using {mask(key)} from the {where}.")
+    if source == "env" and keychain_key():
+        print("(A Keychain key also exists; the environment variable wins.)")
+    check = check_api_key(key)
+    print(f"OpenRouter says: {check.summary()}")
+    return 0 if check.ok else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -367,13 +423,20 @@ def build_parser() -> argparse.ArgumentParser:
     cf.add_argument("value", nargs="*", help="new value; lists are comma-separated, booleans true/false")
     cf.set_defaults(func=cmd_config)
 
-    ms = sub.add_parser("models", help="list the default and bench models")
-    ms.add_argument("--all", action="store_true", help="list every OpenRouter transcription model")
+    ms = sub.add_parser("models", help="list transcription or cleanup models with prices")
+    ms.add_argument("--cleanup", action="store_true", help="list chat models for cleanup instead")
+    ms.add_argument("--all", action="store_true", help="every model OpenRouter offers, cheapest first")
+    ms.add_argument("-s", "--search", help="filter by words in the id or name")
+    ms.add_argument("--refresh", action="store_true", help="ignore the 24 h cache")
     ms.set_defaults(func=cmd_models)
+
+    ky = sub.add_parser("key", help="set, check or remove the OpenRouter API key (macOS Keychain)")
+    ky.add_argument("action", nargs="?", choices=["status", "set", "delete"], default="status")
+    ky.set_defaults(func=cmd_key)
     return p
 
 
-COMMANDS = {"run", "transcribe", "record", "bench", "devices", "config", "models"}
+COMMANDS = {"run", "transcribe", "record", "bench", "devices", "config", "models", "key"}
 
 
 def main(argv: list[str] | None = None) -> int:

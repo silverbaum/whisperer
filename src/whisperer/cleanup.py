@@ -8,11 +8,11 @@ this on can only cost latency, never lose dictation.
 
 from __future__ import annotations
 
-import os
 import re
 
 import httpx
 
+from .credentials import get_api_key
 from .openrouter import BASE_URL, post_with_retry
 
 DEFAULT_CLEANUP_MODEL = "openai/gpt-6-luna"
@@ -82,7 +82,7 @@ def cleanup(
         ],
     }
     headers = {
-        "Authorization": f"Bearer {api_key or os.environ.get('OPENROUTER_API_KEY', '')}",
+        "Authorization": f"Bearer {api_key or get_api_key() or ''}",
         "X-Title": "whisperer",
     }
     try:

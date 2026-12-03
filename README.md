@@ -15,10 +15,15 @@ Sound-event tags some models emit (`[pause]`, `[noise]`) and control tokens
 ## Setup
 
 ```bash
-export OPENROUTER_API_KEY=sk-or-...
 uv sync
+uv run whisperer key set     # paste your key from https://openrouter.ai/keys
 uv run whisperer
 ```
+
+`key set` checks the key with OpenRouter and stores it in the macOS Keychain.
+`whisperer key` shows which key is in use and how much credit is left;
+`whisperer key delete` removes it. An `OPENROUTER_API_KEY` environment variable,
+if set, takes priority over the Keychain.
 
 Or install it as a tool: `uv tool install --editable .` then run `whisperer`.
 
@@ -41,7 +46,8 @@ whisperer [run] [-m MODEL] [-k HOTKEY] [--mode toggle|hold] [--insert paste|type
 whisperer transcribe FILE [-m MODEL]
 whisperer record [--dir DIR]                 # record bench clips + reference text
 whisperer bench [FILES|DIRS] [-m MODEL ...] [--keyterms-ab] [--workers N]
-whisperer models [--all]
+whisperer models [--cleanup] [--all] [-s WORDS] [--refresh]
+whisperer key [status|set|delete]
 whisperer devices [list|select|set NAME|clear]
 whisperer config [show|set KEY VALUE|unset KEY|edit|path]
 
@@ -77,8 +83,16 @@ whisperer config edit                     # open in $EDITOR
 Keys: `model`, `language`, `device`, `hotkey`, `mode`, `insert`, `trailing_space`,
 `sounds`, `save_dir`, `keyterms`, `prompt`, `draft_model`, `cleanup`, `cleanup_model`,
 `cleanup_reasoning`, `cleanup_instructions`, `bench_models`. Each also has an env var
-(`WHISPERER_MODEL`, …) for one-off overrides. `OPENROUTER_API_KEY` stays in the
-environment and is never written to the config.
+(`WHISPERER_MODEL`, …) for one-off overrides. The API key is never written to the
+config; it lives in the Keychain or in `OPENROUTER_API_KEY`.
+
+### Choosing models
+
+`whisperer models` lists a shortlist of transcription models with price per hour of
+audio and notes from our own Finnish/English bench, marking the one in use.
+`--cleanup` does the same for cleanup models, `--all` lists every OpenRouter model
+cheapest first, and `-s WORDS` searches. Lists are cached for 24 hours
+(`--refresh` to update).
 
 ## Microphone
 
