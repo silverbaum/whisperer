@@ -41,7 +41,7 @@ Restart the terminal after granting them.
 ## Usage
 
 ```
-whisperer [run] [-m MODEL] [-k HOTKEY] [--mode toggle|hold] [--insert paste|type]
+whisperer [run] [--plain] [-m MODEL] [-k HOTKEY] [--mode toggle|hold] [--insert paste|type]
                 [--[no-]trailing-space] [--[no-]sounds] [--save-dir DIR]
 whisperer transcribe FILE [-m MODEL]
 whisperer record [--dir DIR]                 # record bench clips + reference text
@@ -55,10 +55,31 @@ hint options (all commands except models):
   -l LANG  --keyterm TERM[,TERM]  --keyterms-file FILE  --prompt TEXT
 ```
 
+### Dashboard
+
+`whisperer` opens a full-screen dashboard. It listens for the hotkey in the
+background, shows a live recording meter and a spinner while transcribing or
+cleaning up, lists this session's dictations with their cost, and lets you change
+settings with single keys:
+
+| Key | Does |
+|---|---|
+| `m` | pick the transcription model (shortlist with prices, type to search all) |
+| `c` | turn cleanup on or off |
+| `shift+c` | pick the cleanup model |
+| `d` | pick the microphone |
+| `s` | settings: language, hotkey, hold/toggle, cleanup thinking, paste/type, sounds |
+| `q` | quit |
+
+Changes are saved to `config.toml` straight away. `whisperer run --plain` (or running
+without a terminal) gives the old scrolling log instead.
+
+### Options
+
 - Default hotkey: `<ctrl>+<alt>+<space>` (pynput syntax, e.g. `<cmd>+<shift>+e`, `<f13>`).
 - `--mode toggle` (default): press to start, press again to stop. `--mode hold`: record while held.
-- Press `c` in the whisperer terminal to toggle LLM cleanup for the rest of the
-  session (the config isn't changed).
+- In `--plain` mode, press `c` to toggle LLM cleanup for the rest of the session
+  (the config isn't changed).
 - While recording, the terminal shows a pulsing dot, the elapsed time and a live
   microphone level meter. After each dictation it logs the cost OpenRouter reported
   (transcription plus cleanup) and a running total for the session.

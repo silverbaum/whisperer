@@ -1,0 +1,93 @@
+"""Settings screen for the less frequent options. Dismisses with a dict of
+changed values (config keys → new values), or None when cancelled."""
+
+from __future__ import annotations
+
+from textual import on
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Grid, Horizontal, Vertical
+from textual.screen import ModalScreen
+from textual.widgets import Button, Input, Label, Select, Switch
+
+from ..engine import Settings
+
+REASONING = ["off", "minimal", "low", "medium", "high"]
+
+
+class SettingsScreen(ModalScreen):
+    DEFAULT_CSS = """
+    SettingsScreen { align: center middle; }
+    SettingsScreen > Vertical {
+        width: 76; max-width: 100%; height: auto;
+        border: round $accent; background: $surface; padding: 1 2;
+    }
+    SettingsScreen .title { text-style: bold; margin-bottom: 1; }
+    SettingsScreen Grid { grid-size: 2; grid-columns: 22 1fr; grid-rows: 3; height: auto; }
+    SettingsScreen Grid Label { padding: 1 0; }
+    SettingsScreen .help { color: $text-muted; margin-top: 1; }
+    SettingsScreen Horizontal { height: auto; margin-top: 1; align-horizontal: right; }
+    SettingsScreen Button { margin-left: 1; }
+    """
+    BINDINGS = [Binding("escape", "cancel", "Cancel"), Binding("ctrl+s", "save", "Save")]
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__()
+        self.s = settings
+
+    def compose(self) -> ComposeResult:
+        s = self.s
+        with Vertical():
+            yield Label("Settings", classes="title")
+            with Grid():
+                yield Label("Language")
+                yield Input(s.language or "", placeholder="auto-detect, or fi / en / sv …", id="language")
+                yield Label("Hotkey")
+                yield Input(s.hotkey, placeholder="<ctrl>+<alt>+<space>", id="hotkey")
+                yield Label("Hotkey mode")
+                yield Select([("press to start/stop", "toggle"), ("hold while speaking", "hold")],
+                             value=s.mode, allow_blank=False, id="mode")
+                yield Label("Cleanup thinking")
+                yield Select([(r, r) for r in REASONING], value=s.cleanup_reasoning,
+                             allow_blank=False, id="cleanup_reasoning")
+                yield Label("Insert text by")
+                yield Select([("pasting (fast)", "paste"), ("typing keystrokes", "type")],
+                             value=s.insert, allow_blank=False, id="insert")
+                yield Label("Trailing space")
+                yield Switch(s.trailing_space, id="trailing_space")
+                yield Label("Sounds")
+                yield Switch(s.sounds, id="sounds")
+            yield Label("Hotkey syntax: <ctrl>, <alt>, <cmd>, <shift>, <space>, <f13>, letters. "
+                        "Changes are saved to config.toml.", classes="help")
+            with Horizontal():
+                yield Button("Cancel", id="cancel")
+                yield Button("Save", variant="primary", id="save")
+
+    def values(self) -> dict:
+        q = self.query_one
+        return {
+            "language": q("#language", Input).value.strip() or None,
+            "hotkey": q("#hotkey", Input).value.strip() or self.s.hotkey,
+            "mode": q("#mode", Select).value,
+            "cleanup_reasoning": q("#cleanup_reasoning", Select).value,
+            "insert": q("#insert", Select).value,
+            "trailing_space": q("#trailing_space", Switch).value,
+            "sounds": q("#sounds", Switch).value,
+        }
+
+    def changes(self) -> dict:
+        return {k: v for k, v in self.values().items() if getattr(self.s, k) != v}
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+    def action_save(self) -> None:
+        self.dismiss(self.changes())
+
+    @on(Button.Pressed, "#cancel")
+    def _cancel(self) -> None:
+        self.action_cancel()
+
+    @on(Button.Pressed, "#save")
+    def _save(self) -> None:
+        self.action_save()

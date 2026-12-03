@@ -204,12 +204,27 @@ class Engine:
     def start(self) -> None:
         """Start the worker and the global hotkey listener."""
         self.start_worker()
+        self._start_listener()
+
+    def _start_listener(self) -> None:
         s = self.settings
         if s.mode == "hold":
             self._listener = self._listener_factory(s.hotkey, self.start_recording, self.stop_recording)
         else:
             self._listener = self._listener_factory(s.hotkey, self.toggle)
         self._listener.start()
+
+    def restart_listener(self) -> None:
+        """Apply a changed settings.hotkey / settings.mode. Raises ValueError
+        (and keeps the old listener running) if the hotkey can't be parsed."""
+        old = self._listener
+        try:
+            self._start_listener()
+        except Exception:
+            self._listener = old
+            raise
+        if old is not None:
+            old.stop()
 
     def start_worker(self) -> None:
         if self._worker is None:

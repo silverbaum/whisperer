@@ -108,6 +108,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         log("no OpenRouter API key: run `whisperer key set`")
         return 1
     settings = Settings.from_args(args, keyterms_from(args))
+    if not args.plain and sys.stdin.isatty() and sys.stdout.isatty():
+        from .tui import run_dashboard
+
+        settings.device = args.device or resolve("device")[0]  # picked in the dashboard (d)
+        run_dashboard(settings)
+        return 0
     settings.device = pick_device(args)
 
     ui = PlainUI()
@@ -381,7 +387,10 @@ def build_parser() -> argparse.ArgumentParser:
                                 epilog=f"Settings: {CONFIG_FILE} (see `whisperer config`)")
     sub = p.add_subparsers(dest="command", required=True)
 
-    run = sub.add_parser("run", parents=[single, mic], help="start the global hotkey daemon (default)")
+    run = sub.add_parser("run", parents=[single, mic],
+                         help="start dictating: full-screen dashboard, or a plain log with --plain (default)")
+    run.add_argument("--plain", action="store_true",
+                     help="scrolling log instead of the dashboard (also used when not in a terminal)")
     run.add_argument("-k", "--hotkey", default=d("hotkey"), help=h("hotkey"))
     run.add_argument("--mode", choices=["toggle", "hold"], default=d("mode"), help=h("mode"))
     run.add_argument("--insert", choices=["paste", "type"], default=d("insert"), help=h("insert"))

@@ -102,9 +102,13 @@ Each phase ends in a working state and a commit.
    /api/v1/key), `catalog.py` (curated notes, prices normalised to $/hour of
    audio, 24 h cache with stale/offline fallbacks), `whisperer models
    [--cleanup] [--all] [-s]`, 54 tests.
-3. **Dashboard.** Textual app: status panel, animated state widget (level meter,
+3. ✅ **Dashboard.** Textual app: status panel, animated state widget (level meter,
    spinners), cost footer, model, cleanup and mic pickers, settings screen for the
    remaining options.
+   Done: `tui/` (app, widgets, pickers, settings). `whisperer` opens it when run
+   in a terminal, `--plain` keeps the log. Settings save to config.toml; hotkey
+   changes restart the listener live. Spike confirmed pynput + Textual coexist.
+   15 Pilot tests (69 total). Still to check by hand: the real hotkey and paste.
 4. **History.** JSONL log, history panel, copy and re-paste.
 5. **Onboarding.** First launch with no key or incomplete setup: key (with a link to
    openrouter.ai/keys, checked live), mic, permission checks with "Open System

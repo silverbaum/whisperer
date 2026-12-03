@@ -1,0 +1,249 @@
+"""Dashboard tests driven by Textual's Pilot, with a fake engine, fake model
+lists, fake microphones and an in-memory 'config' (nothing real is touched)."""
+
+from types import SimpleNamespace
+
+import pytest
+from textual.widgets import DataTable, Input
+
+from whisperer.catalog import ModelInfo
+from whisperer.engine import (Dictation, Notice, Phase, PhaseChanged, RecordingStarted, RecordingStopped,
+                              Settings)
+from whisperer.tui import WhispererApp
+from whisperer.tui.pickers import MicPicker, ModelPicker
+from whisperer.tui.settings import SettingsScreen
+from whisperer.tui.widgets import StateView
+
+STT = [ModelInfo("microsoft/mai-transcribe-2", price="$0.10/h", curated=True, default=True),
+       ModelInfo("elevenlabs/scribe-v2", price="$0.22/h", curated=True),
+       ModelInfo("qwen/qwen3-asr-0.6b", price="$0.01/h")]
+CHAT = [ModelInfo("openai/gpt-6-luna", price="$0.10 in / $0.50 out per M", curated=True, default=True),
+        ModelInfo("google/gemini-4-hydrogen", price="$1.50 in / $7.50 out per M", curated=True)]
+
+
+class FakeEngine:
+    def __init__(self, settings, emit, fail_start=False):
+        self.settings, self.emit = settings, emit
+        self.level, self.recording = 0.1, False
+        self.started = self.stopped = False
+        self.restarts, self.fail_restart, self.fail_start = 0, False, fail_start
+
+    def start(self):
+        if self.fail_start:
+            raise ValueError("bad hotkey")
+        self.started = True
+
+    def shutdown(self):
+        self.stopped = True
+
+    def restart_listener(self):
+        if self.fail_restart:
+            raise ValueError("unknown key 'nope'")
+        self.restarts += 1
+
+
+def make_app(fail_start=False, **settings):
+    saved = []
+    holder = {}
+
+    def factory(s, emit):
+        holder["engine"] = FakeEngine(s, emit, fail_start)
+        return holder["engine"]
+
+    s = Settings(model="microsoft/mai-transcribe-2", cleanup_model="openai/gpt-6-luna", **settings)
+    app = WhispererApp(
+        s, engine_factory=factory,
+        persist=lambda k, v: saved.append((k, v)),
+        fetch_models=lambda kind: (STT if kind == "stt" else CHAT, "live"),
+        device_label=lambda spec: spec or "system default (MacBook Air Microphone)",
+        list_inputs=lambda: [SimpleNamespace(index=0, name="MacBook Air Microphone", is_default=True),
+                             SimpleNamespace(index=1, name="USB Mic", is_default=False)])
+    return app, saved, holder
+
+
+def row(app, name):
+    return app.query_one(f"#row-{name}").plain
+
+
+def dictation(**kw):
+    base = dict(raw="um hi", text="Hi.", seconds=1.0, model="m", cleanup_model="c",
+                stt_cost=0.001, cleanup_cost=0.0002, inserted=True)
+    return Dictation(**{**base, **kw})
+
+
+async def test_mount_shows_settings_and_idle_hint():
+    app, _, holder = make_app(hotkey="<cmd>+<shift>+e")
+    async with app.run_test(size=(110, 32)):
+        assert "microsoft/mai-transcribe-2" in row(app, "model")
+        assert "Cleanup off" in row(app, "cleanup")
+        assert "system default" in row(app, "mic")
+        assert "cmd+shift+e" in row(app, "hotkey")
+        state = app.query_one(StateView)
+        assert state.mode == "idle" and "cmd+shift+e" in state.hint
+        assert holder["engine"].started
+    assert holder["engine"].stopped  # shut down on exit
+
+
+async def test_c_toggles_cleanup_and_saves():
+    app, saved, _ = make_app()
+    async with app.run_test(size=(110, 32)) as pilot:
+        await pilot.press("c")
+        assert app.settings.cleanup and saved == [("cleanup", True)]
+        assert "on · openai/gpt-6-luna" in row(app, "cleanup")
+        await pilot.press("c")
+        assert not app.settings.cleanup and saved[-1] == ("cleanup", False)
+
+
+async def test_engine_events_drive_state_history_and_costs():
+    app, _, holder = make_app()
+    async with app.run_test(size=(110, 32)) as pilot:
+        emit, state = holder["engine"].emit, app.query_one(StateView)
+        holder["engine"].recording = True
+        emit(RecordingStarted())
+        assert state.mode == "recording"
+        holder["engine"].recording = False
+        emit(RecordingStopped(1.0, True))
+        emit(PhaseChanged(Phase.TRANSCRIBING, "microsoft/mai-transcribe-2"))
+        assert state.mode == "working" and "transcribing with microsoft" in state.label
+        emit(PhaseChanged(Phase.CLEANING, "openai/gpt-6-luna"))
+        assert "cleaning up" in state.label
+        emit(dictation())
+        emit(PhaseChanged(Phase.IDLE))
+        await pilot.pause()
+        assert state.mode == "idle"
+        assert app.query_one("#history", DataTable).row_count == 1
+        assert app.costs_text == "last $0.00120 · session $0.0012 · 1 dictation"
+        emit(dictation(stt_cost=None, cleanup_cost=None, inserted=False))
+        assert app.costs_text.startswith("last n/a · session $0.0012 · 2 dictations")
+
+
+async def test_too_short_and_notices_do_not_crash():
+    app, _, holder = make_app()
+    async with app.run_test(size=(110, 32)) as pilot:
+        holder["engine"].emit(RecordingStopped(0.1, False))
+        holder["engine"].emit(Notice("transcription failed: HTTP 429", "error"))
+        holder["engine"].emit(Notice("cleanup timed out; using raw transcript", "warn"))
+        await pilot.pause()
+        assert app.query_one(StateView).mode == "idle"
+
+
+async def test_model_picker_search_and_select():
+    app, saved, _ = make_app()
+    async with app.run_test(size=(110, 32)) as pilot:
+        await pilot.press("m")
+        await pilot.pause()
+        assert isinstance(app.screen, ModelPicker)
+        await pilot.press(*"qwen")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert not isinstance(app.screen, ModelPicker)
+        assert app.settings.model == "qwen/qwen3-asr-0.6b"
+        assert saved == [("model", "qwen/qwen3-asr-0.6b")]
+        assert "qwen/qwen3-asr-0.6b" in row(app, "model")
+
+
+async def test_model_picker_arrow_keys_and_escape():
+    app, saved, _ = make_app()
+    async with app.run_test(size=(110, 32)) as pilot:
+        await pilot.press("m")
+        await pilot.pause()
+        await pilot.press("escape")
+        await pilot.pause()
+        assert saved == [] and app.settings.model == "microsoft/mai-transcribe-2"
+        await pilot.press("m")
+        await pilot.pause()
+        await pilot.press("down", "enter")  # second shortlist entry
+        await pilot.pause()
+        assert app.settings.model == "elevenlabs/scribe-v2"
+
+
+async def test_cleanup_model_picker():
+    app, saved, _ = make_app()
+    async with app.run_test(size=(110, 32)) as pilot:
+        await pilot.press("C")
+        await pilot.pause()
+        assert isinstance(app.screen, ModelPicker) and app.screen.kind == "cleanup"
+        await pilot.press(*"hydrogen", "enter")
+        await pilot.pause()
+        assert app.settings.cleanup_model == "google/gemini-4-hydrogen"
+        assert saved == [("cleanup_model", "google/gemini-4-hydrogen")]
+
+
+async def test_mic_picker_named_device_then_system_default():
+    app, saved, _ = make_app()
+    async with app.run_test(size=(110, 32)) as pilot:
+        await pilot.press("d")
+        await pilot.pause()
+        assert isinstance(app.screen, MicPicker)
+        await pilot.press("down", "down", "enter")  # default, MacBook, USB Mic
+        await pilot.pause()
+        assert app.settings.device == "USB Mic" and saved == [("device", "USB Mic")]
+        await pilot.press("d")
+        await pilot.pause()
+        await pilot.press("enter")  # system default is first
+        await pilot.pause()
+        assert app.settings.device is None and saved[-1] == ("device", "default")
+
+
+async def test_mic_picker_blocked_while_recording():
+    app, _, holder = make_app()
+    async with app.run_test(size=(110, 32)) as pilot:
+        holder["engine"].recording = True
+        await pilot.press("d")
+        await pilot.pause()
+        assert not isinstance(app.screen, MicPicker)
+
+
+async def test_settings_screen_saves_changes_and_restarts_hotkey():
+    app, saved, holder = make_app()
+    async with app.run_test(size=(110, 40)) as pilot:
+        await pilot.press("s")
+        await pilot.pause()
+        assert isinstance(app.screen, SettingsScreen)
+        app.screen.query_one("#language", Input).value = "fi"
+        app.screen.query_one("#hotkey", Input).value = "<f13>"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert app.settings.language == "fi" and app.settings.hotkey == "<f13>"
+        assert ("language", "fi") in saved and ("hotkey", "<f13>") in saved
+        assert holder["engine"].restarts == 1
+        assert "f13" in app.query_one(StateView).hint
+
+
+async def test_settings_bad_hotkey_is_reverted():
+    app, saved, holder = make_app()
+    async with app.run_test(size=(110, 40)) as pilot:
+        holder["engine"].fail_restart = True
+        await pilot.press("s")
+        await pilot.pause()
+        app.screen.query_one("#hotkey", Input).value = "<nope>"
+        app.screen.query_one("#language", Input).value = "en"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert app.settings.hotkey == "<ctrl>+<alt>+<space>"
+        assert not any(k == "hotkey" for k, _ in saved)
+        assert ("language", "en") in saved  # other changes still apply
+
+
+async def test_settings_cancel_changes_nothing():
+    app, saved, _ = make_app()
+    async with app.run_test(size=(110, 40)) as pilot:
+        await pilot.press("s")
+        await pilot.pause()
+        app.screen.query_one("#language", Input).value = "sv"
+        await pilot.press("escape")
+        await pilot.pause()
+        assert saved == [] and app.settings.language is None
+
+
+async def test_failed_engine_start_keeps_app_running():
+    app, _, _ = make_app(fail_start=True)
+    async with app.run_test(size=(110, 32)) as pilot:
+        await pilot.press("c")
+        assert app.settings.cleanup
+
+
+@pytest.mark.parametrize("spec, shown", [("<ctrl>+<alt>+<space>", "ctrl+alt+space"), ("<f13>", "f13")])
+def test_pretty_hotkey(spec, shown):
+    from whisperer.tui.widgets import pretty_hotkey
+    assert pretty_hotkey(spec) == shown
