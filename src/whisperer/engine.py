@@ -143,7 +143,16 @@ def _default_cleanup(*args, **kwargs):
 
 
 def _default_insert(text: str, method: str) -> None:
-    from .typer import insert_text
+    from .permissions import NeedsPermission, accessibility, host_app
+    from .typer import copy_to_clipboard, insert_text
+
+    # Without Accessibility macOS silently drops the simulated keys, and the
+    # paste routine would then restore the old clipboard: the text would be
+    # lost. Leave it on the clipboard instead and say so.
+    if accessibility() is False:
+        copy_to_clipboard(text)
+        raise NeedsPermission("accessibility", "Copied to the clipboard, press ⌘V. To paste automatically, "
+                                               f"give {host_app()} Accessibility permission.")
     insert_text(text, method=method)
 
 
@@ -286,8 +295,17 @@ class Engine:
         self._sound("stop", self.settings.sounds)
         accepted = seconds >= MIN_SECONDS
         self._emit(RecordingStopped(seconds, accepted))
-        if accepted:
-            self._jobs.put((wav, seconds))
+        if not accepted:
+            return
+        if getattr(self._recorder, "peak", None) == 0:
+            # Exactly zero signal: macOS hands out silence when the microphone
+            # permission is missing (or the input is muted). Don't pay for it.
+            from .permissions import host_app
+            self._emit(Notice("The microphone recorded pure silence. If it keeps happening, check that "
+                              f"{host_app()} has Microphone permission and the input isn't muted.", "warn"))
+            self._sound("error", self.settings.sounds)
+            return
+        self._jobs.put((wav, seconds))
 
     def toggle(self) -> None:
         if self.recording:
@@ -351,9 +369,13 @@ class Engine:
 
         inserted = False
         if insert:
+            from .permissions import NeedsPermission
+
             try:
                 self._insert(text + (" " if s.trailing_space else ""), s.insert)
                 inserted = True
+            except NeedsPermission as e:
+                self._emit(Notice(str(e), "warn"))
             except Exception as e:
                 self._emit(Notice(f"could not insert text: {e}", "error"))
                 self._sound("error", s.sounds)

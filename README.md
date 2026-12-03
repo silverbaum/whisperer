@@ -16,27 +16,35 @@ Sound-event tags some models emit (`[pause]`, `[noise]`) and control tokens
 
 ```bash
 uv sync
-uv run whisperer key set     # paste your key from https://openrouter.ai/keys
 uv run whisperer
 ```
 
-`key set` checks the key with OpenRouter and stores it in the macOS Keychain.
+The first run walks you through setup: paste an OpenRouter API key (from
+https://openrouter.ai/keys; it's checked and stored in the macOS Keychain), pick a
+microphone, and grant any macOS permissions that are missing. Run `whisperer setup`
+to go through it again.
+
 `whisperer key` shows which key is in use and how much credit is left;
-`whisperer key delete` removes it. An `OPENROUTER_API_KEY` environment variable,
-if set, takes priority over the Keychain.
+`whisperer key set` / `key delete` change it. An `OPENROUTER_API_KEY` environment
+variable, if set, takes priority over the Keychain.
 
 Or install it as a tool: `uv tool install --editable .` then run `whisperer`.
 
 ### macOS permissions
 
-The app that launches whisperer (Terminal, iTerm, Ghostty, …) needs, in
-System Settings → Privacy & Security:
+whisperer needs **Microphone** (recording), **Input Monitoring** (the hotkey) and
+**Accessibility** (pasting). macOS grants these to the app that runs whisperer
+(Terminal, iTerm, Ghostty, VS Code…), not to whisperer itself, so it names that app.
 
-- **Microphone** — to record
-- **Input Monitoring** — to see the global hotkey
-- **Accessibility** — to send Cmd+V into the focused app
+You only hear about permissions when one is missing: a single warning line in the
+dashboard (press `p` to open the right System Settings pane), which disappears by
+itself once granted. Without Accessibility, transcripts are left on the clipboard
+for ⌘V instead of being lost; a recording of pure silence (what macOS returns
+without microphone access) is flagged and not sent. Input Monitoring may need the
+terminal restarted after granting.
 
-Restart the terminal after granting them.
+Granting these to a terminal applies to everything run in it, which is worth
+knowing before you grant them.
 
 ## Usage
 
@@ -47,6 +55,7 @@ whisperer transcribe FILE [-m MODEL]
 whisperer record [--dir DIR]                 # record bench clips + reference text
 whisperer bench [FILES|DIRS] [-m MODEL ...] [--keyterms-ab] [--workers N]
 whisperer models [--cleanup] [--all] [-s WORDS] [--refresh]
+whisperer setup                              # guided setup again
 whisperer key [status|set|delete]
 whisperer history [-n N] [--raw] [--clear] [--path]
 whisperer devices [list|select|set NAME|clear]

@@ -117,9 +117,17 @@ Each phase ends in a working state and a commit.
    pasting from the dashboard would land in the terminal itself.
    tests/conftest.py now isolates config, history, cache and Keychain for
    every test. 91 tests.
-5. **Onboarding.** First launch with no key or incomplete setup: key (with a link to
+5. ✅ **Onboarding.** First launch with no key or incomplete setup: key (with a link to
    openrouter.ai/keys, checked live), mic, permission checks with "Open System
    Settings" buttons, a test dictation.
+   Done: `permissions.py` (ctypes checks for Accessibility, Input Monitoring,
+   Microphone; names the host terminal app; triggers the system prompts),
+   onboarding screen on first run or `whisperer setup`. Rule from the user:
+   permissions are mentioned only while missing, zero clutter once granted
+   (dashboard warning line + hidden `p` key; plain mode prints one line only if
+   needed). Without Accessibility the text stays on the clipboard; pure-silence
+   recordings are flagged and not sent. The "test dictation" step is the
+   dashboard itself. 109 tests.
 6. **Packaging.** `install.sh`, `whisperer update`, friend-first README, version
    number, and a run on a clean macOS user account to check the whole install.
 

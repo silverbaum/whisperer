@@ -241,3 +241,64 @@ def test_settings_from_args_ignores_missing_fields():
     ns = argparse.Namespace(model="m", cleanup=True, unrelated=1)
     s = Settings.from_args(ns, ["kt"])
     assert s.model == "m" and s.cleanup and s.keyterms == ["kt"] and s.mode == "toggle"
+
+
+# ---------------------------------------------------------------- permissions
+
+
+def test_missing_accessibility_copies_and_warns():
+    from whisperer.permissions import NeedsPermission
+
+    f = Fakes(insert_error=NeedsPermission("accessibility", "Copied to the clipboard, press ⌘V."))
+    d = f.engine().process(b"WAV")
+    assert d is not None and not d.inserted
+    notes = f.of(Notice)
+    assert notes[-1].level == "warn" and "⌘V" in notes[-1].message
+    assert "error" not in f.sounds  # it's a heads-up, not a failure
+
+
+def test_default_insert_copies_instead_of_pasting_without_accessibility(monkeypatch):
+    import pytest as _pytest
+
+    from whisperer import engine, permissions, typer
+    from whisperer.permissions import NeedsPermission
+
+    copied, pasted = [], []
+    monkeypatch.setattr(permissions, "accessibility", lambda prompt=False: False)
+    monkeypatch.setattr(typer, "copy_to_clipboard", copied.append)
+    monkeypatch.setattr(typer, "insert_text", lambda text, method: pasted.append(text))
+    with _pytest.raises(NeedsPermission) as err:
+        engine._default_insert("Hei.", "paste")
+    assert copied == ["Hei."] and pasted == []
+    assert "TestTerm" in str(err.value)
+
+    monkeypatch.setattr(permissions, "accessibility", lambda prompt=False: True)
+    engine._default_insert("Moi.", "paste")
+    assert pasted == ["Moi."]
+
+
+def test_pure_silence_is_not_sent_for_transcription():
+    class SilentRecorder(FakeRecorder):
+        peak = 0
+
+    f = Fakes()
+    e = f.engine(recorder=SilentRecorder())
+    e.start_worker()
+    e.toggle()
+    e.toggle()
+    e.wait_idle()
+    assert f.transcribe_calls == []
+    assert any("pure silence" in n.message and "TestTerm" in n.message for n in f.of(Notice))
+
+
+def test_quiet_but_real_audio_is_transcribed():
+    class QuietRecorder(FakeRecorder):
+        peak = 3  # room noise, not a permission problem
+
+    f = Fakes()
+    e = f.engine(recorder=QuietRecorder())
+    e.start_worker()
+    e.toggle()
+    e.toggle()
+    e.wait_idle()
+    assert len(f.transcribe_calls) == 1

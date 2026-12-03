@@ -14,11 +14,12 @@ from textual.binding import Binding
 from textual.containers import Vertical
 from textual.widgets import DataTable, Footer, Label, Static
 
-from .. import catalog
+from .. import catalog, permissions
 from ..config import env_name, set_value
 from ..history import Entry, History
 from ..engine import (Dictation, Engine, Event, Notice, Phase, PhaseChanged, RecordingStarted,
                       RecordingStopped, Settings)
+from .onboarding import OnboardingScreen
 from .pickers import DEFAULT_ID, MicPicker, ModelPicker
 from .settings import SettingsScreen
 from .widgets import SettingRow, StateView, pretty_hotkey
@@ -57,6 +58,7 @@ class WhispererApp(App):
     #history-title { text-style: bold; padding: 0 1; }
     #history { height: 1fr; border: round $panel; }
     #costs { height: 1; padding: 0 1; color: $text-muted; }
+    #permissions { height: auto; padding: 0 1; background: $warning 15%; color: $warning; }
     """
     BINDINGS = [
         Binding("m", "pick_model", "Model"),
@@ -64,9 +66,10 @@ class WhispererApp(App):
         Binding("C", "pick_cleanup_model", "Cleanup model", key_display="shift+c"),
         Binding("d", "pick_mic", "Mic"),
         Binding("s", "settings", "Settings"),
-        Binding("y", "copy", "Copy"),
+        Binding("y", "copy", "Copy", show=False),  # listed in the History title
         Binding("r", "copy_raw", "Copy raw", show=False),
         Binding("x", "delete_entry", "Delete entry", show=False),
+        Binding("p", "fix_permissions", "Fix permissions", show=False),  # the warning line says so
         Binding("q", "quit", "Quit"),
         Binding("ctrl+c", "quit", "Quit", show=False, priority=True),
     ]
@@ -78,7 +81,11 @@ class WhispererApp(App):
                  device_label: Callable[[str | None], str] = _device_label,
                  list_inputs: Callable | None = None,
                  history: History | None = None,
-                 copy: Callable[[str], None] | None = None) -> None:
+                 copy: Callable[[str], None] | None = None,
+                 check_permissions: Callable[[], list] | None = None,
+                 request_permission: Callable[[str], None] | None = None,
+                 onboarding: bool = False,
+                 onboarding_kwargs: dict | None = None) -> None:
         super().__init__()
         self.settings = settings
         self._engine_factory = engine_factory
@@ -88,6 +95,13 @@ class WhispererApp(App):
         self._list_inputs = list_inputs
         self.history = history if history is not None else History(settings.history_size)
         self._copy = copy
+        # Looked up at call time so tests can stub the module functions.
+        self._check_permissions = check_permissions or (lambda: permissions.missing())
+        self._request_permission = request_permission or (lambda key: permissions.request(key))
+        self.missing: list = []
+        self._permission_timer = None
+        self.onboarding = onboarding
+        self._onboarding_kwargs = onboarding_kwargs or {}
         self.engine: Engine | None = None
         self.entries: list[Entry] = []  # shown in the table, oldest first
         self.session_cost = 0.0
@@ -98,6 +112,7 @@ class WhispererApp(App):
 
     def compose(self) -> ComposeResult:
         yield Static("whisperer · dictate anywhere", id="title")
+        yield Static("", id="permissions")
         with Vertical(id="panel"):
             yield SettingRow(id="row-model")
             yield SettingRow(id="row-cleanup")
@@ -125,6 +140,25 @@ class WhispererApp(App):
         except Exception as e:  # bad hotkey spec, listener failure
             self.notify(f"hotkey listener failed: {e}", severity="error", timeout=15)
         self.show_idle()
+        self.check_permissions()
+        if self.onboarding:
+            self.push_screen(OnboardingScreen(
+                hotkey=self.settings.hotkey, device=self.settings.device, list_inputs=self._list_inputs,
+                check_permissions=self._check_permissions, request_permission=self._request_permission,
+                **self._onboarding_kwargs), self._onboarded)
+
+    def _onboarded(self, result: dict | None) -> None:
+        self.onboarding = False
+        if not result:
+            return
+        device = result["device"]
+        self.settings.device = None if device == "default" else device
+        warning = self._persist("device", device)  # also creates config.toml on first run
+        self.refresh_panel()
+        self.check_permissions()
+        self.notify(f"Ready. Press {pretty_hotkey(self.settings.hotkey)} in any app to dictate.", timeout=6)
+        if warning:
+            self.notify(warning, severity="warning")
 
     def on_unmount(self) -> None:
         if self.engine is not None:
@@ -189,6 +223,46 @@ class WhispererApp(App):
         table.add_row(*self._row(entry), key=str(len(self.entries) - 1))
         table.move_cursor(row=table.row_count - 1)
         self.refresh_history_title()
+
+    # ------------------------------------------------------------ permissions
+
+    def check_permissions(self) -> None:
+        """Show one warning line while something is missing; nothing otherwise.
+        Rechecks every 2 s until all are granted, then stops."""
+        before = {p.key for p in self.missing}
+        self.missing = self._check_permissions()
+        now = {p.key for p in self.missing}
+        line = self.query_one("#permissions", Static)
+        line.display = bool(self.missing)
+        if self.missing:
+            line.update(f"⚠ {permissions.summary(self.missing)} · press p to fix")
+            if self._permission_timer is None:
+                self._permission_timer = self.set_interval(2, self.check_permissions)
+        elif self._permission_timer is not None:
+            self._permission_timer.stop()
+            self._permission_timer = None
+        if "input_monitoring" in before - now and self.engine is not None:
+            try:
+                self.engine.restart_listener()  # a fresh event tap picks up the grant
+            except Exception:
+                pass
+        if before and not now:
+            self.notify("Permissions granted", timeout=3)
+        self.refresh_bindings()
+
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        if action == "fix_permissions":
+            return bool(self.missing)  # hidden from the footer once all are granted
+        return True
+
+    def action_fix_permissions(self) -> None:
+        if not self.missing:
+            return
+        p = self.missing[0]
+        self._request_permission(p.key)
+        extra = " You may need to restart it afterwards." if p.key == "input_monitoring" else ""
+        self.notify(f"Turn on {permissions.host_app()} under {p.name} in System Settings.{extra}",
+                    timeout=10)
 
     # ------------------------------------------------------------ engine events
 
@@ -341,5 +415,5 @@ class WhispererApp(App):
         self.push_screen(SettingsScreen(self.settings), chosen)
 
 
-def run_dashboard(settings: Settings) -> None:
-    WhispererApp(settings).run()
+def run_dashboard(settings: Settings, onboarding: bool = False) -> None:
+    WhispererApp(settings, onboarding=onboarding).run()

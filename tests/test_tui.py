@@ -43,9 +43,9 @@ class FakeEngine:
         self.restarts += 1
 
 
-def make_app(fail_start=False, history_size=200, history=None, **settings):
-    saved, copied = [], []
-    holder = {"copied": copied}
+def make_app(fail_start=False, history_size=200, history=None, missing=None, **settings):
+    saved, copied, requested = [], [], []
+    holder = {"copied": copied, "requested": requested, "missing": list(missing or [])}
 
     def factory(s, emit):
         holder["engine"] = FakeEngine(s, emit, fail_start)
@@ -56,6 +56,7 @@ def make_app(fail_start=False, history_size=200, history=None, **settings):
     holder["history"] = history or History(history_size)  # conftest points it at a temp file
     app = WhispererApp(
         s, engine_factory=factory, history=holder["history"], copy=copied.append,
+        check_permissions=lambda: list(holder["missing"]), request_permission=requested.append,
         persist=lambda k, v: saved.append((k, v)),
         fetch_models=lambda kind: (STT if kind == "stt" else CHAT, "live"),
         device_label=lambda spec: spec or "system default (MacBook Air Microphone)",
@@ -346,3 +347,34 @@ async def test_changing_history_size_in_settings_trims_and_saves():
         assert ("history_size", 2) in saved and app.settings.history_size == 2
         assert [e.text for e in h.load()] == ["c", "d"]
         assert [e.text for e in app.entries] == ["c", "d"]
+
+
+# ---------------------------------------------------------------- permissions
+
+from whisperer.permissions import PERMISSIONS  # noqa: E402
+
+
+async def test_no_permission_clutter_when_all_granted():
+    app, _, _ = make_app()
+    async with app.run_test(size=(110, 32)):
+        assert not app.query_one("#permissions").display
+        assert app.check_action("fix_permissions", ()) is False  # hidden from the footer
+        assert app._permission_timer is None  # not even polling
+
+
+async def test_missing_permissions_shown_then_disappear_when_granted():
+    app, _, holder = make_app(missing=[PERMISSIONS["input_monitoring"], PERMISSIONS["accessibility"]])
+    async with app.run_test(size=(110, 32)) as pilot:
+        line = app.query_one("#permissions")
+        assert line.display
+        text = str(line.render())
+        assert "TestTerm needs Input Monitoring (hotkey) and Accessibility (pasting)" in text
+        assert app.check_action("fix_permissions", ()) is True
+        await pilot.press("p")
+        assert holder["requested"] == ["input_monitoring"]
+        holder["missing"].clear()  # user flips the switches
+        app.check_permissions()
+        await pilot.pause()
+        assert not line.display and app._permission_timer is None
+        assert holder["engine"].restarts == 1  # listener re-created after Input Monitoring grant
+        assert app.check_action("fix_permissions", ()) is False

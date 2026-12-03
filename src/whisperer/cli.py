@@ -104,17 +104,23 @@ def watch_keys(on_key) -> "callable":
 def cmd_run(args: argparse.Namespace) -> int:
     from .credentials import get_api_key
 
-    if not get_api_key():
-        log("no OpenRouter API key: run `whisperer key set`")
-        return 1
     settings = Settings.from_args(args, keyterms_from(args))
     if not args.plain and sys.stdin.isatty() and sys.stdout.isatty():
         from .tui import run_dashboard
 
         settings.device = args.device or resolve("device")[0]  # picked in the dashboard (d)
         settings.history_size = resolve("history_size")[0]
-        run_dashboard(settings)
+        # First run (no key, or no config yet) or `whisperer setup`: walk through setup.
+        first_run = not get_api_key() or not CONFIG_FILE.exists()
+        run_dashboard(settings, onboarding=first_run or getattr(args, "setup", False))
         return 0
+    if not get_api_key():
+        log("no OpenRouter API key: run `whisperer key set` (or just `whisperer` for guided setup)")
+        return 1
+    from . import permissions
+
+    if missing := permissions.missing():  # one line, and only when something is missing
+        log(f"{permissions.summary(missing)}: System Settings → Privacy & Security")
     settings.device = pick_device(args)
 
     from .engine import Dictation
@@ -442,6 +448,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help=h("save_dir"))
     run.set_defaults(func=cmd_run)
 
+    st = sub.add_parser("setup", parents=[single, mic], help="guided setup: API key, microphone, permissions")
+    st.set_defaults(func=cmd_run, setup=True, plain=False, hotkey=d("hotkey"), mode=d("mode"),
+                    insert=d("insert"), trailing_space=d("trailing_space"), sounds=d("sounds"),
+                    save_dir=Path(d("save_dir")).expanduser() if d("save_dir") else None)
+
     tr = sub.add_parser("transcribe", parents=[single], help="transcribe an audio file and print it")
     tr.add_argument("file")
     tr.set_defaults(func=cmd_transcribe)
@@ -493,7 +504,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-COMMANDS = {"run", "transcribe", "record", "bench", "devices", "config", "models", "key", "history"}
+COMMANDS = {"run", "transcribe", "record", "bench", "devices", "config", "models", "key", "history", "setup"}
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -27,6 +27,13 @@ def isolated_files(tmp_path, monkeypatch):
             raise RuntimeError("tests must not touch the real Keychain")
 
     monkeypatch.setattr(credentials, "_keyring", lambda: NoKeychain())
+    # Never query the real TCC state or open System Settings from a test.
+    from whisperer import permissions
+    monkeypatch.setattr(permissions, "CHECKS", {k: (lambda: True) for k in permissions.CHECKS})
+    monkeypatch.setattr(permissions, "request", lambda key: None)
+    monkeypatch.setattr(permissions, "open_settings", lambda key: None)
+    monkeypatch.setattr(permissions, "accessibility", lambda prompt=False: True)
+    monkeypatch.setattr(permissions, "host_app", lambda: "TestTerm")
     for var in list(__import__("os").environ):
         if var.startswith("WHISPERER_"):
             monkeypatch.delenv(var)

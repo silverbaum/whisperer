@@ -20,6 +20,7 @@ class Recorder:
         self._lock = threading.Lock()
         self._stream: sd.InputStream | None = None
         self.level = 0.0  # loudness of the latest audio block, 0..1 (for meters)
+        self.peak = 0  # loudest sample this recording; stays 0 if macOS feeds silence
 
     @property
     def recording(self) -> bool:
@@ -27,6 +28,7 @@ class Recorder:
 
     def _callback(self, indata, frames, time, status) -> None:  # noqa: ARG002
         self.level = float(np.sqrt(np.mean(indata.astype(np.float32) ** 2))) / 32768
+        self.peak = max(self.peak, int(np.abs(indata.astype(np.int32)).max(initial=0)))
         with self._lock:
             self._chunks.append(indata.copy())
 
@@ -34,6 +36,7 @@ class Recorder:
         if self._stream is not None:
             return
         self._chunks = []
+        self.peak = 0
         self._stream = sd.InputStream(
             samplerate=self.sample_rate,
             device=self.device,
