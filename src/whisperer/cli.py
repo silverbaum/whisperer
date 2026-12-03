@@ -125,6 +125,29 @@ def save_clip(directory: Path, wav: bytes) -> Path:
     return path
 
 
+def watch_keys(on_key) -> "callable":
+    """Read single keypresses from the terminal (only while it has focus) in a
+    background thread. Returns a function that restores the terminal."""
+    if not sys.stdin.isatty():
+        return lambda: None
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    tty.setcbreak(fd)  # no Enter needed, no echo; Ctrl+C still works
+
+    def loop() -> None:
+        while True:
+            ch = sys.stdin.read(1)
+            if not ch:
+                return
+            on_key(ch)
+
+    threading.Thread(target=loop, daemon=True).start()
+    return lambda: termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     from .hotkey import ComboListener
     from .indicator import Indicator
@@ -217,14 +240,22 @@ def cmd_run(args: argparse.Namespace) -> int:
     else:
         listener = ComboListener(args.hotkey, on_activate=toggle)
         how = "press to start, press again to stop"
+    def on_key(ch: str) -> None:
+        if ch.lower() == "c":
+            args.cleanup = not args.cleanup  # read per dictation by the worker
+            log(f"cleanup {'on (' + args.cleanup_model + ')' if args.cleanup else 'off'} for this session")
+
     listener.start()
+    restore_terminal = watch_keys(on_key)
     log(f"input: {device_label(device)}")
     log(f"ready — hotkey {args.hotkey} ({how})\nModel: {args.model}"
-        + (f", cleanup {args.cleanup_model} ({args.cleanup_reasoning})" if args.cleanup else "") + ".\nCtrl+C to quit.")
+        + (f", cleanup {args.cleanup_model} ({args.cleanup_reasoning})" if args.cleanup else "") + ".\nPress c to toggle cleanup, Ctrl+C to quit.")
     try:
         listener.join()
     except KeyboardInterrupt:
         pass
+    finally:
+        restore_terminal()
     return 0
 
 

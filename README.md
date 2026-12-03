@@ -51,6 +51,8 @@ hint options (all commands except models):
 
 - Default hotkey: `<ctrl>+<alt>+<space>` (pynput syntax, e.g. `<cmd>+<shift>+e`, `<f13>`).
 - `--mode toggle` (default): press to start, press again to stop. `--mode hold`: record while held.
+- Press `c` in the whisperer terminal to toggle LLM cleanup for the rest of the
+  session (the config isn't changed).
 - While recording, the terminal shows a pulsing dot, the elapsed time and a live
   microphone level meter. After each dictation it logs the cost OpenRouter reported
   (transcription plus cleanup) and a running total for the session.
