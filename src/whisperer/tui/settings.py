@@ -57,7 +57,11 @@ class SettingsScreen(ModalScreen):
                 yield Switch(s.trailing_space, id="trailing_space")
                 yield Label("Sounds")
                 yield Switch(s.sounds, id="sounds")
+                yield Label("Transcripts to keep")
+                yield Input(str(s.history_size), type="integer", placeholder="0 = don't save any",
+                            id="history_size")
             yield Label("Hotkey syntax: <ctrl>, <alt>, <cmd>, <shift>, <space>, <f13>, letters. "
+                        "Transcripts are kept in ~/.local/share/whisperer/history.jsonl; 0 deletes it. "
                         "Changes are saved to config.toml.", classes="help")
             with Horizontal():
                 yield Button("Cancel", id="cancel")
@@ -73,7 +77,15 @@ class SettingsScreen(ModalScreen):
             "insert": q("#insert", Select).value,
             "trailing_space": q("#trailing_space", Switch).value,
             "sounds": q("#sounds", Switch).value,
+            "history_size": self._history_size(),
         }
+
+    def _history_size(self) -> int:
+        raw = self.query_one("#history_size", Input).value.strip()
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return self.s.history_size
 
     def changes(self) -> dict:
         return {k: v for k, v in self.values().items() if getattr(self.s, k) != v}

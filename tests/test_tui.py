@@ -7,6 +7,7 @@ import pytest
 from textual.widgets import DataTable, Input
 
 from whisperer.catalog import ModelInfo
+from whisperer.history import History
 from whisperer.engine import (Dictation, Notice, Phase, PhaseChanged, RecordingStarted, RecordingStopped,
                               Settings)
 from whisperer.tui import WhispererApp
@@ -42,17 +43,19 @@ class FakeEngine:
         self.restarts += 1
 
 
-def make_app(fail_start=False, **settings):
-    saved = []
-    holder = {}
+def make_app(fail_start=False, history_size=200, history=None, **settings):
+    saved, copied = [], []
+    holder = {"copied": copied}
 
     def factory(s, emit):
         holder["engine"] = FakeEngine(s, emit, fail_start)
         return holder["engine"]
 
-    s = Settings(model="microsoft/mai-transcribe-2", cleanup_model="openai/gpt-6-luna", **settings)
+    s = Settings(model="microsoft/mai-transcribe-2", cleanup_model="openai/gpt-6-luna",
+                 history_size=history_size, **settings)
+    holder["history"] = history or History(history_size)  # conftest points it at a temp file
     app = WhispererApp(
-        s, engine_factory=factory,
+        s, engine_factory=factory, history=holder["history"], copy=copied.append,
         persist=lambda k, v: saved.append((k, v)),
         fetch_models=lambda kind: (STT if kind == "stt" else CHAT, "live"),
         device_label=lambda spec: spec or "system default (MacBook Air Microphone)",
@@ -112,9 +115,9 @@ async def test_engine_events_drive_state_history_and_costs():
         await pilot.pause()
         assert state.mode == "idle"
         assert app.query_one("#history", DataTable).row_count == 1
-        assert app.costs_text == "last $0.00120 · session $0.0012 · 1 dictation"
+        assert app.costs_text == "last $0.00120 · session $0.0012 (1 dictation) · today $0.0012"
         emit(dictation(stt_cost=None, cleanup_cost=None, inserted=False))
-        assert app.costs_text.startswith("last n/a · session $0.0012 · 2 dictations")
+        assert app.costs_text == "last n/a · session $0.0012 (2 dictations) · today $0.0012"
 
 
 async def test_too_short_and_notices_do_not_crash():
@@ -247,3 +250,99 @@ async def test_failed_engine_start_keeps_app_running():
 def test_pretty_hotkey(spec, shown):
     from whisperer.tui.widgets import pretty_hotkey
     assert pretty_hotkey(spec) == shown
+
+
+# ---------------------------------------------------------------- history
+
+
+async def test_saved_history_is_loaded_on_start():
+    h = History(200)
+    h.add(dictation(text="from yesterday's session"))
+    h.add(dictation(text="earlier today"))
+    app, _, _ = make_app(history=h)
+    async with app.run_test(size=(110, 32)):
+        table = app.query_one("#history", DataTable)
+        assert table.row_count == 2
+        assert [e.text for e in app.entries] == ["from yesterday's session", "earlier today"]
+        assert "keeping the last 200" in str(app.query_one("#history-title").render())
+
+
+async def test_new_dictations_are_saved_and_trimmed():
+    app, _, holder = make_app(history_size=2)
+    async with app.run_test(size=(110, 32)) as pilot:
+        for t in ("one", "two", "three"):
+            holder["engine"].emit(dictation(text=t))
+        await pilot.pause()
+        assert [e.text for e in holder["history"].load()] == ["two", "three"]
+        assert [e.text for e in app.entries] == ["two", "three"]
+        assert app.query_one("#history", DataTable).row_count == 2
+
+
+async def test_history_size_zero_shows_session_but_saves_nothing():
+    app, _, holder = make_app(history_size=0)
+    async with app.run_test(size=(110, 32)) as pilot:
+        holder["engine"].emit(dictation(text="secret"))
+        await pilot.pause()
+        assert app.query_one("#history", DataTable).row_count == 1
+        assert holder["history"].load() == [] and not holder["history"].path.exists()
+        assert "today" not in app.costs_text
+
+
+async def test_copy_selected_entry_and_raw():
+    app, _, holder = make_app()
+    async with app.run_test(size=(110, 32)) as pilot:
+        holder["engine"].emit(dictation(raw="um first", text="First."))
+        holder["engine"].emit(dictation(raw="um second", text="Second."))
+        await pilot.pause()
+        await pilot.press("y")
+        assert holder["copied"] == ["Second."]  # cursor sits on the newest
+        await pilot.press("r")
+        assert holder["copied"][-1] == "um second"
+        app.query_one("#history", DataTable).move_cursor(row=0)
+        await pilot.press("y")
+        assert holder["copied"][-1] == "First."
+
+
+async def test_enter_on_table_copies():
+    app, _, holder = make_app()
+    async with app.run_test(size=(110, 32)) as pilot:
+        holder["engine"].emit(dictation(text="Enter copies me."))
+        await pilot.pause()
+        app.query_one("#history", DataTable).focus()
+        await pilot.press("enter")
+        assert holder["copied"] == ["Enter copies me."]
+
+
+async def test_delete_entry_removes_it_from_file_and_table():
+    app, _, holder = make_app()
+    async with app.run_test(size=(110, 32)) as pilot:
+        holder["engine"].emit(dictation(text="keep"))
+        holder["engine"].emit(dictation(text="oops, private"))
+        await pilot.pause()
+        await pilot.press("x")
+        await pilot.pause()
+        assert [e.text for e in holder["history"].load()] == ["keep"]
+        assert app.query_one("#history", DataTable).row_count == 1
+
+
+async def test_copy_and_delete_with_empty_history_do_nothing():
+    app, _, holder = make_app()
+    async with app.run_test(size=(110, 32)) as pilot:
+        await pilot.press("y", "r", "x")
+        assert holder["copied"] == []
+
+
+async def test_changing_history_size_in_settings_trims_and_saves():
+    h = History(200)
+    for t in ("a", "b", "c", "d"):
+        h.add(dictation(text=t))
+    app, saved, _ = make_app(history=h)
+    async with app.run_test(size=(110, 44)) as pilot:
+        await pilot.press("s")
+        await pilot.pause()
+        app.screen.query_one("#history_size", Input).value = "2"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert ("history_size", 2) in saved and app.settings.history_size == 2
+        assert [e.text for e in h.load()] == ["c", "d"]
+        assert [e.text for e in app.entries] == ["c", "d"]

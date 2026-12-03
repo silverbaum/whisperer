@@ -66,6 +66,7 @@ class Settings:
     device: str | None = None  # name/index spec, resolved at each recording
     hotkey: str = "<ctrl>+<alt>+<space>"
     mode: str = "toggle"
+    history_size: int = 200  # used by the front ends, not the engine
 
     @classmethod
     def from_args(cls, args, keyterms: list[str]) -> "Settings":

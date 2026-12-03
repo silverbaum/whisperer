@@ -1,0 +1,33 @@
+"""Safety net: no test may read or write the user's real config, history,
+cache or API key, whatever the test itself forgets to stub."""
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def isolated_files(tmp_path, monkeypatch):
+    from whisperer import catalog, config, credentials, history
+
+    cfg = tmp_path / "config"
+    monkeypatch.setattr(config, "CONFIG_DIR", cfg)
+    monkeypatch.setattr(config, "CONFIG_FILE", cfg / "config.toml")
+    monkeypatch.setattr(config, "KEYTERMS_FILE", cfg / "keyterms.txt")
+    monkeypatch.setattr(config, "_LEGACY_SETTINGS", cfg / "settings.json")
+    monkeypatch.setattr(history, "HISTORY_FILE", tmp_path / "data" / "history.jsonl")
+    monkeypatch.setattr(catalog, "CACHE_DIR", tmp_path / "cache")
+
+    class NoKeychain:
+        def get_password(self, *a):
+            return None
+
+        def set_password(self, *a):
+            raise RuntimeError("tests must not write the real Keychain")
+
+        def delete_password(self, *a):
+            raise RuntimeError("tests must not touch the real Keychain")
+
+    monkeypatch.setattr(credentials, "_keyring", lambda: NoKeychain())
+    for var in list(__import__("os").environ):
+        if var.startswith("WHISPERER_"):
+            monkeypatch.delenv(var)
+    return tmp_path

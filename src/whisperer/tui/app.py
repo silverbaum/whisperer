@@ -5,7 +5,7 @@ cleanup and the microphone without editing config.toml."""
 from __future__ import annotations
 
 import os
-from datetime import datetime
+from datetime import date
 from typing import Callable
 
 from rich.text import Text
@@ -16,6 +16,7 @@ from textual.widgets import DataTable, Footer, Label, Static
 
 from .. import catalog
 from ..config import env_name, set_value
+from ..history import Entry, History
 from ..engine import (Dictation, Engine, Event, Notice, Phase, PhaseChanged, RecordingStarted,
                       RecordingStopped, Settings)
 from .pickers import DEFAULT_ID, MicPicker, ModelPicker
@@ -63,6 +64,9 @@ class WhispererApp(App):
         Binding("C", "pick_cleanup_model", "Cleanup model", key_display="shift+c"),
         Binding("d", "pick_mic", "Mic"),
         Binding("s", "settings", "Settings"),
+        Binding("y", "copy", "Copy"),
+        Binding("r", "copy_raw", "Copy raw", show=False),
+        Binding("x", "delete_entry", "Delete entry", show=False),
         Binding("q", "quit", "Quit"),
         Binding("ctrl+c", "quit", "Quit", show=False, priority=True),
     ]
@@ -72,7 +76,9 @@ class WhispererApp(App):
                  persist: Callable[[str, object], str | None] = _persist,
                  fetch_models: Callable = catalog.fetch_models,
                  device_label: Callable[[str | None], str] = _device_label,
-                 list_inputs: Callable | None = None) -> None:
+                 list_inputs: Callable | None = None,
+                 history: History | None = None,
+                 copy: Callable[[str], None] | None = None) -> None:
         super().__init__()
         self.settings = settings
         self._engine_factory = engine_factory
@@ -80,9 +86,13 @@ class WhispererApp(App):
         self._fetch_models = fetch_models
         self._device_label = device_label
         self._list_inputs = list_inputs
+        self.history = history if history is not None else History(settings.history_size)
+        self._copy = copy
         self.engine: Engine | None = None
-        self.dictations: list[tuple[datetime, Dictation]] = []
+        self.entries: list[Entry] = []  # shown in the table, oldest first
         self.session_cost = 0.0
+        self.session_count = 0
+        self.last_cost: float | None = None
 
     # ------------------------------------------------------------ layout
 
@@ -101,9 +111,11 @@ class WhispererApp(App):
 
     def on_mount(self) -> None:
         table = self.query_one("#history", DataTable)
-        table.add_column("time", width=5)
+        table.add_column("when", width=6)
         table.add_column("text", key="text")
         table.add_column("cost", width=9)
+        self.entries = self.history.load()
+        self.rebuild_table()
         self.refresh_panel()
         self.refresh_costs()
         self.engine = self._engine_factory(self.settings, self._from_engine)
@@ -134,22 +146,49 @@ class WhispererApp(App):
         q("#row-hotkey", SettingRow).show("Hotkey", f"{pretty_hotkey(s.hotkey)} ({how})", "s settings")
 
     def refresh_costs(self) -> None:
-        last = self.dictations[-1][1].cost if self.dictations else None
-        n = len(self.dictations)
-        self.costs_text = f"last {money(last)} · session {money(self.session_cost, 4)} · {n} dictation{'s' * (n != 1)}"
+        n = self.session_count
+        parts = [f"last {money(self.last_cost)}", f"session {money(self.session_cost, 4)} ({n} dictation{'s' * (n != 1)})"]
+        if self.history.size:
+            parts.append(f"today {money(self.history.cost_on(date.today()), 4)}")
+        self.costs_text = " · ".join(parts)
         self.query_one("#costs", Static).update(self.costs_text)
 
-    def add_history(self, d: Dictation) -> None:
-        now = datetime.now()
-        self.dictations.append((now, d))
-        table = self.query_one("#history", DataTable)
-        text = Text(d.text)
-        if d.cleanup_model and d.text != d.raw:
+    def _row(self, e: Entry) -> tuple:
+        when = e.when
+        stamp = when.strftime("%H:%M") if when.date() == date.today() else when.strftime("%b %d")
+        text = Text(e.text)
+        if e.cleaned:
             text.append("  ✦", style="dim")  # cleaned up
-        if not d.inserted:
+        if not e.inserted:
             text.append("  (not inserted)", style="red")
-        table.add_row(now.strftime("%H:%M"), text, money(d.cost), key=str(len(self.dictations)))
+        return stamp, text, money(e.cost)
+
+    def rebuild_table(self) -> None:
+        table = self.query_one("#history", DataTable)
+        table.clear()
+        for i, e in enumerate(self.entries):
+            table.add_row(*self._row(e), key=str(i))
+        if self.entries:
+            table.move_cursor(row=len(self.entries) - 1)
+        self.refresh_history_title()
+
+    def refresh_history_title(self) -> None:
+        n = len(self.entries)
+        kept = f"keeping the last {self.history.size}" if self.history.size else "not saved (history_size = 0)"
+        self.query_one("#history-title", Label).update(
+            f"History · {n} shown · {kept} · enter/y copy · r copy raw · x delete")
+
+    def add_history(self, d: Dictation) -> None:
+        entry = self.history.add(d) or Entry.from_dictation(d)
+        self.entries.append(entry)
+        if self.history.size and len(self.entries) > self.history.size:
+            self.entries = self.entries[-self.history.size:]
+            self.rebuild_table()
+            return
+        table = self.query_one("#history", DataTable)
+        table.add_row(*self._row(entry), key=str(len(self.entries) - 1))
         table.move_cursor(row=table.row_count - 1)
+        self.refresh_history_title()
 
     # ------------------------------------------------------------ engine events
 
@@ -177,6 +216,8 @@ class WhispererApp(App):
                 state.working(f"{event.phase.value} with {event.model}…")
         elif isinstance(event, Dictation):
             self.session_cost += event.cost or 0.0
+            self.session_count += 1
+            self.last_cost = event.cost
             self.add_history(event)
             self.refresh_costs()
         elif isinstance(event, Notice):
@@ -229,6 +270,45 @@ class WhispererApp(App):
                 self._apply("device", name, f"Microphone: {name}")
         self.push_screen(MicPicker(self.settings.device, list_inputs=self._list_inputs), chosen)
 
+    def _selected(self) -> Entry | None:
+        table = self.query_one("#history", DataTable)
+        if not self.entries or table.cursor_row is None or not 0 <= table.cursor_row < len(self.entries):
+            return None
+        return self.entries[table.cursor_row]
+
+    def _copy_text(self, text: str, what: str) -> None:
+        try:
+            if self._copy is not None:
+                self._copy(text)
+            else:
+                from ..typer import copy_to_clipboard
+                copy_to_clipboard(text)
+        except Exception as e:
+            self.notify(f"Could not copy: {e}", severity="error")
+            return
+        self.notify(f"Copied {what}. Paste with ⌘V.", timeout=3)
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        self.action_copy()
+
+    def action_copy(self) -> None:
+        if e := self._selected():
+            self._copy_text(e.text, "the transcript")
+
+    def action_copy_raw(self) -> None:
+        if e := self._selected():
+            self._copy_text(e.raw, "the raw transcript" if e.cleaned else "the transcript")
+
+    def action_delete_entry(self) -> None:
+        e = self._selected()
+        if e is None:
+            return
+        self.history.delete(e)
+        self.entries.remove(e)
+        self.rebuild_table()
+        self.refresh_costs()
+        self.notify("Deleted from history", timeout=3)
+
     def action_settings(self) -> None:
         def chosen(changes: dict | None) -> None:
             if not changes:
@@ -245,6 +325,11 @@ class WhispererApp(App):
                             setattr(self.settings, k, old[k])
                             changes.pop(k)
                     self.notify(f"Hotkey not changed: {e}", severity="error", timeout=10)
+            if "history_size" in changes:
+                self.history.resize(changes["history_size"])
+                self.entries = self.history.load() if self.history.size else self.entries
+                self.rebuild_table()
+                self.refresh_costs()
             warnings = [w for k, v in changes.items() if (w := self._persist(k, v))]
             self.refresh_panel()
             if not (self.engine and self.engine.recording):

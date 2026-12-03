@@ -32,6 +32,10 @@ def _set_clipboard(text: str) -> None:
         subprocess.run(["xclip", "-selection", "clipboard"], input=text.encode(), check=True)
 
 
+def copy_to_clipboard(text: str) -> None:
+    _set_clipboard(text)
+
+
 def insert_text(text: str, method: str = "paste") -> None:
     if not text:
         return

@@ -32,7 +32,7 @@ _LEGACY_SETTINGS = CONFIG_DIR / "settings.json"
 
 @dataclass(frozen=True)
 class Option:
-    type: type  # str, bool or list
+    type: type  # str, bool, int or list
     default: object
     help: str
 
@@ -54,6 +54,7 @@ OPTIONS: dict[str, Option] = {
     "cleanup_model": Option(str, DEFAULT_CLEANUP_MODEL, "chat model used for cleanup"),
     "cleanup_reasoning": Option(str, DEFAULT_CLEANUP_REASONING, '"off" or a thinking effort: "minimal", "low", "medium", "high"'),
     "cleanup_instructions": Option(str, None, 'extra cleanup rules, e.g. "use British spelling"'),
+    "history_size": Option(int, 200, "how many dictations to keep in history.jsonl; 0 = keep none"),
     "bench_models": Option(list, BENCH_MODELS, "models `whisperer bench` compares when no -m is given"),
 }
 
@@ -84,6 +85,14 @@ def parse_value(key: str, raw: str):
         if v in ("0", "false", "no", "off"):
             return False
         raise ValueError(f"{key} must be true or false")
+    if t is int:
+        try:
+            n = int(raw.strip())
+        except ValueError:
+            raise ValueError(f"{key} must be a whole number") from None
+        if n < 0:
+            raise ValueError(f"{key} can't be negative")
+        return n
     if t is list:
         return [p.strip() for p in raw.split(",") if p.strip()]
     return raw
@@ -106,6 +115,8 @@ def resolve(key: str, config: dict | None = None) -> tuple[object, str]:
 def _toml(value) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
     if isinstance(value, list):
         return "[" + ", ".join(json.dumps(str(v), ensure_ascii=False) for v in value) + "]"
     return json.dumps(str(value), ensure_ascii=False)

@@ -48,6 +48,7 @@ whisperer record [--dir DIR]                 # record bench clips + reference te
 whisperer bench [FILES|DIRS] [-m MODEL ...] [--keyterms-ab] [--workers N]
 whisperer models [--cleanup] [--all] [-s WORDS] [--refresh]
 whisperer key [status|set|delete]
+whisperer history [-n N] [--raw] [--clear] [--path]
 whisperer devices [list|select|set NAME|clear]
 whisperer config [show|set KEY VALUE|unset KEY|edit|path]
 
@@ -68,10 +69,21 @@ settings with single keys:
 | `c` | turn cleanup on or off |
 | `shift+c` | pick the cleanup model |
 | `d` | pick the microphone |
-| `s` | settings: language, hotkey, hold/toggle, cleanup thinking, paste/type, sounds |
+| `s` | settings: language, hotkey, hold/toggle, cleanup thinking, paste/type, sounds, transcripts to keep |
+| `enter` / `y` | copy the selected transcript (`r` copies it before cleanup) |
+| `x` | delete the selected transcript from history |
 | `q` | quit |
 
-Changes are saved to `config.toml` straight away. `whisperer run --plain` (or running
+Changes are saved to `config.toml` straight away. The cost line shows the last
+dictation, this session and today (including earlier sessions).
+
+### History
+
+The last 200 dictations are kept in `~/.local/share/whisperer/history.jsonl`
+(readable only by your user), with the text before and after cleanup, models and
+cost. Change how many with `s` in the dashboard or `whisperer config set
+history_size 50`; `0` keeps none and deletes the file. `whisperer history` lists
+recent ones, and `whisperer history --clear` deletes them. `whisperer run --plain` (or running
 without a terminal) gives the old scrolling log instead.
 
 ### Options
@@ -103,7 +115,7 @@ whisperer config edit                     # open in $EDITOR
 
 Keys: `model`, `language`, `device`, `hotkey`, `mode`, `insert`, `trailing_space`,
 `sounds`, `save_dir`, `keyterms`, `prompt`, `draft_model`, `cleanup`, `cleanup_model`,
-`cleanup_reasoning`, `cleanup_instructions`, `bench_models`. Each also has an env var
+`cleanup_reasoning`, `cleanup_instructions`, `history_size`, `bench_models`. Each also has an env var
 (`WHISPERER_MODEL`, …) for one-off overrides. The API key is never written to the
 config; it lives in the Keychain or in `OPENROUTER_API_KEY`.
 

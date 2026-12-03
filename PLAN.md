@@ -109,7 +109,14 @@ Each phase ends in a working state and a commit.
    in a terminal, `--plain` keeps the log. Settings save to config.toml; hotkey
    changes restart the listener live. Spike confirmed pynput + Textual coexist.
    15 Pilot tests (69 total). Still to check by hand: the real hotkey and paste.
-4. **History.** JSONL log, history panel, copy and re-paste.
+4. ✅ **History.** JSONL log, history panel, copy and re-paste.
+   Done: `history.py` (JSONL, mode 0600, trimmed to the new `history_size`
+   setting, 0 = keep none), saved history shown on start with date/time, copy
+   (enter/y), copy raw (r), delete (x), "today" cost, size in the settings
+   screen, plain mode saves too, `whisperer history`. Re-paste became copy:
+   pasting from the dashboard would land in the terminal itself.
+   tests/conftest.py now isolates config, history, cache and Keychain for
+   every test. 91 tests.
 5. **Onboarding.** First launch with no key or incomplete setup: key (with a link to
    openrouter.ai/keys, checked live), mic, permission checks with "Open System
    Settings" buttons, a test dictation.

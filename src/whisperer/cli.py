@@ -112,12 +112,23 @@ def cmd_run(args: argparse.Namespace) -> int:
         from .tui import run_dashboard
 
         settings.device = args.device or resolve("device")[0]  # picked in the dashboard (d)
+        settings.history_size = resolve("history_size")[0]
         run_dashboard(settings)
         return 0
     settings.device = pick_device(args)
 
+    from .engine import Dictation
+    from .history import History
+
     ui = PlainUI()
-    engine = Engine(settings, ui.handle)
+    history = History(resolve("history_size")[0])
+
+    def on_event(event) -> None:
+        ui.handle(event)
+        if isinstance(event, Dictation):
+            history.add(event)
+
+    engine = Engine(settings, on_event)
     ui.level = lambda: engine.level
 
     def on_key(ch: str) -> None:
@@ -313,6 +324,36 @@ def cmd_models(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_history(args: argparse.Namespace) -> int:
+    from datetime import date
+
+    from .history import History
+
+    size, _ = resolve("history_size")
+    h = History(size or 1_000_000)  # read whatever is there, even if saving is now off
+    if args.clear:
+        if sys.stdin.isatty() and input(f"Delete all saved transcripts in {h.path}? (y/N) ").strip().lower() != "y":
+            print("Kept.")
+            return 0
+        h.clear()
+        print("History cleared.")
+        return 0
+    if args.path:
+        print(h.path)
+        return 0
+    entries = h.load()[-args.n:] if args.n else h.load()
+    if not entries:
+        print("No saved transcripts." + ("" if size else " Saving is off (history_size = 0)."))
+        return 0
+    for e in entries:
+        stamp = e.when.strftime("%H:%M" if e.when.date() == date.today() else "%b %d %H:%M")
+        cost = "     n/a" if e.cost is None else f"${e.cost:.5f}"
+        print(f"{stamp:>12}  {cost}  {e.raw if args.raw else e.text}")
+    print(f"\n{len(entries)} shown · keeping the last {size} (config history_size) · "
+          f"today ${h.cost_on(date.today()):.4f}")
+    return 0
+
+
 def cmd_key(args: argparse.Namespace) -> int:
     from getpass import getpass
 
@@ -439,13 +480,20 @@ def build_parser() -> argparse.ArgumentParser:
     ms.add_argument("--refresh", action="store_true", help="ignore the 24 h cache")
     ms.set_defaults(func=cmd_models)
 
+    hs = sub.add_parser("history", help="show or clear saved transcripts")
+    hs.add_argument("-n", type=int, default=20, help="how many recent entries (0 = all, default 20)")
+    hs.add_argument("--raw", action="store_true", help="show the transcript before cleanup")
+    hs.add_argument("--clear", action="store_true", help="delete all saved transcripts")
+    hs.add_argument("--path", action="store_true", help="print where history is stored")
+    hs.set_defaults(func=cmd_history)
+
     ky = sub.add_parser("key", help="set, check or remove the OpenRouter API key (macOS Keychain)")
     ky.add_argument("action", nargs="?", choices=["status", "set", "delete"], default="status")
     ky.set_defaults(func=cmd_key)
     return p
 
 
-COMMANDS = {"run", "transcribe", "record", "bench", "devices", "config", "models", "key"}
+COMMANDS = {"run", "transcribe", "record", "bench", "devices", "config", "models", "key", "history"}
 
 
 def main(argv: list[str] | None = None) -> int:
