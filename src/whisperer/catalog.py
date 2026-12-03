@@ -30,7 +30,7 @@ CURATED: dict[str, list[tuple[str, str]]] = {
         ("elevenlabs/scribe-v2", "most accurate in our bench (18% WER) · keeps profanity"),
         ("microsoft/azure-llm-speech", "accurate (19% WER) · masks profanity"),
         ("assemblyai/universal-3-6-pro", "fastest (~0.4 s) · 23% WER"),
-        ("microsoft/mai-transcribe-2.5", "newer MAI · not benchmarked yet"),
+        ("microsoft/mai-transcribe-2.5", "newer MAI · 21% WER, same price · some 5–8 s replies (Dec 2026)"),
     ],
     "cleanup": [
         ("openai/gpt-6-luna", "most accurate in our tests · ~0.8 s"),
