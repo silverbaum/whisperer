@@ -1,0 +1,243 @@
+"""Engine tests with a fake recorder, transcriber, cleanup and inserter."""
+
+import argparse
+import threading
+
+import pytest
+
+from whisperer.engine import (Dictation, Engine, Notice, Phase, PhaseChanged, RecordingStarted,
+                              RecordingStopped, Settings)
+from whisperer.openrouter import Result, TranscriptionError
+
+
+class FakeRecorder:
+    def __init__(self, seconds=1.5):
+        self.recording = False
+        self.device = None
+        self.level = 0.1
+        self.seconds = seconds
+
+    def start(self):
+        self.recording = True
+
+    def stop(self):
+        self.recording = False
+        return b"WAV", self.seconds
+
+
+class Fakes:
+    def __init__(self, text="um hello world", cost=0.001, transcribe_error=None,
+                 cleanup_result=("Hello world.", None), cleanup_cost=0.0002, insert_error=None):
+        self.events, self.inserted, self.sounds = [], [], []
+        self.transcribe_calls, self.cleanup_calls = [], []
+        self.text, self.cost, self.transcribe_error = text, cost, transcribe_error
+        self.cleanup_result, self.cleanup_cost = cleanup_result, cleanup_cost
+        self.insert_error = insert_error
+
+    def transcribe(self, audio, **kw):
+        self.transcribe_calls.append(kw)
+        if self.transcribe_error:
+            raise self.transcribe_error
+        return Result(self.text, {"cost": self.cost})
+
+    def cleanup(self, text, *, usage, **kw):
+        self.cleanup_calls.append(kw)
+        usage["cost"] = self.cleanup_cost
+        return self.cleanup_result
+
+    def insert(self, text, method):
+        if self.insert_error:
+            raise self.insert_error
+        self.inserted.append((text, method))
+
+    def engine(self, recorder=None, **settings):
+        s = Settings(model="stt/model", cleanup_model="chat/model", **settings)
+        return Engine(s, self.events.append, transcribe=lambda *a, **k: self.transcribe(*a, **k),
+                      cleanup=self.cleanup, insert=self.insert, recorder=recorder or FakeRecorder(),
+                      resolve_device=lambda spec: None,
+                      sound=lambda name, enabled: self.sounds.append(name) if enabled else None)
+
+    def of(self, kind):
+        return [e for e in self.events if isinstance(e, kind)]
+
+
+def test_plain_dictation_inserts_raw_text():
+    f = Fakes()
+    d = f.engine().process(b"WAV", seconds=2.0)
+    assert d.text == "um hello world" and d.inserted and d.cleanup_model is None
+    assert f.inserted == [("um hello world", "paste")]
+    assert f.cleanup_calls == []
+    assert [e.phase for e in f.of(PhaseChanged)] == [Phase.TRANSCRIBING, Phase.IDLE]
+    assert d.cost == pytest.approx(0.001)
+
+
+def test_cleanup_applies_text_and_sums_cost():
+    f = Fakes()
+    e = f.engine(cleanup=True, cleanup_reasoning="low", keyterms=["Unisport"], trailing_space=True)
+    d = e.process(b"WAV")
+    assert d.raw == "um hello world" and d.text == "Hello world."
+    assert f.inserted == [("Hello world. ", "paste")]
+    call = f.cleanup_calls[0]
+    assert (call["model"], call["reasoning"], call["keyterms"]) == ("chat/model", "low", ["Unisport"])
+    assert [e.phase for e in f.of(PhaseChanged)] == [Phase.TRANSCRIBING, Phase.CLEANING, Phase.IDLE]
+    assert d.cost == pytest.approx(0.0012) and e.session_cost == pytest.approx(0.0012)
+
+
+def test_cleanup_problem_falls_back_with_warning():
+    f = Fakes(cleanup_result=("um hello world", "timed out after 6s"))
+    d = f.engine(cleanup=True).process(b"WAV")
+    assert d.text == "um hello world"
+    assert any("timed out" in n.message and n.level == "warn" for n in f.of(Notice))
+
+
+def test_settings_change_applies_to_next_dictation():
+    f = Fakes()
+    e = f.engine()
+    e.process(b"WAV")
+    e.settings.cleanup = True  # what pressing "c" does
+    d = e.process(b"WAV")
+    assert len(f.cleanup_calls) == 1 and d.text == "Hello world."
+
+
+def test_transcription_error_notifies_and_returns_none():
+    f = Fakes(transcribe_error=TranscriptionError("HTTP 429: busy", 429))
+    assert f.engine().process(b"WAV") is None
+    assert f.inserted == [] and "error" in f.sounds
+    assert any(n.level == "error" and "429" in n.message for n in f.of(Notice))
+    assert f.of(PhaseChanged)[-1].phase is Phase.IDLE
+
+
+def test_empty_transcript_is_not_inserted():
+    f = Fakes(text="")
+    assert f.engine().process(b"WAV") is None
+    assert f.inserted == []
+
+
+def test_insert_failure_still_reports_dictation():
+    f = Fakes(insert_error=RuntimeError("no accessibility"))
+    d = f.engine().process(b"WAV")
+    assert d is not None and not d.inserted
+    assert any("no accessibility" in n.message for n in f.of(Notice))
+
+
+def test_transcribe_mode_does_not_insert():
+    f = Fakes()
+    d = f.engine().process(b"MP3", audio_format="mp3", insert=False)
+    assert d.text == "um hello world" and not d.inserted and f.inserted == []
+    assert f.transcribe_calls[0]["audio_format"] == "mp3"
+
+
+def test_toggle_records_then_processes_on_worker():
+    f = Fakes()
+    e = f.engine()
+    e.start_worker()
+    e.toggle()
+    assert e.recording and isinstance(f.events[0], RecordingStarted)
+    e.toggle()
+    e.wait_idle()
+    assert not e.recording
+    assert f.of(RecordingStopped)[0].accepted
+    assert f.of(Dictation)[0].seconds == 1.5
+    assert f.sounds[:2] == ["start", "stop"]
+
+
+def test_too_short_recording_is_discarded():
+    f = Fakes()
+    e = f.engine(recorder=FakeRecorder(seconds=0.1))
+    e.start_worker()
+    e.toggle()
+    e.toggle()
+    e.wait_idle()
+    assert f.of(RecordingStopped) == [RecordingStopped(0.1, False)]
+    assert f.transcribe_calls == []
+
+
+def test_recordings_are_processed_in_order():
+    f = Fakes()
+    gate = threading.Event()
+    texts = iter(["first", "second"])
+
+    def slow_transcribe(audio, **kw):
+        gate.wait(2)
+        return Result(next(texts), {})
+
+    f.transcribe = slow_transcribe
+    e = f.engine()
+    e.start_worker()
+    e.toggle()
+    e.toggle()  # first recording queued, worker blocked
+    e.toggle()
+    e.toggle()  # second queued while the first is still busy
+    gate.set()
+    e.wait_idle()
+    assert [t for t, _ in f.inserted] == ["first", "second"]
+
+
+def test_missing_device_warns_and_uses_default():
+    f = Fakes()
+    e = f.engine(device="USB Mic")
+    e.start_recording()
+    assert e.recording
+    assert any("USB Mic" in n.message and n.level == "warn" for n in f.of(Notice))
+
+
+def test_mic_failure_reports_error():
+    class Broken(FakeRecorder):
+        def start(self):
+            raise RuntimeError("permission denied")
+
+    f = Fakes()
+    e = f.engine(recorder=Broken())
+    e.start_recording()
+    assert not e.recording and "error" in f.sounds
+    assert not f.of(RecordingStarted)
+
+
+def test_worker_survives_unexpected_exception():
+    f = Fakes()
+    errors = iter([ValueError("boom"), None])
+
+    def flaky(audio, **kw):
+        err = next(errors)
+        if err:
+            raise err
+        return Result("ok", {})
+
+    f.transcribe = flaky
+    e = f.engine()
+    e.start_worker()
+    for _ in range(2):
+        e.toggle()
+        e.toggle()
+    e.wait_idle()
+    assert any("boom" in n.message for n in f.of(Notice))
+    assert f.inserted == [("ok", "paste")]
+
+
+def test_hold_mode_wires_press_and_release():
+    f = Fakes()
+    made = {}
+
+    def factory(spec, on_activate, on_deactivate=None):
+        made.update(spec=spec, on=on_activate, off=on_deactivate)
+
+        class L:
+            def start(self):
+                pass
+        return L()
+
+    e = f.engine(mode="hold", hotkey="<f13>")
+    e._listener_factory = factory
+    e.start()
+    assert made["spec"] == "<f13>"
+    made["on"]()
+    assert e.recording
+    made["off"]()
+    e.wait_idle()
+    assert not e.recording and f.of(Dictation)
+
+
+def test_settings_from_args_ignores_missing_fields():
+    ns = argparse.Namespace(model="m", cleanup=True, unrelated=1)
+    s = Settings.from_args(ns, ["kt"])
+    assert s.model == "m" and s.cleanup and s.keyterms == ["kt"] and s.mode == "toggle"

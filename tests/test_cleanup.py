@@ -1,0 +1,106 @@
+"""Answer extraction and safety guards in the cleanup step (HTTP mocked)."""
+
+import httpx
+import pytest
+
+from whisperer import cleanup as cl
+from whisperer import openrouter
+
+
+def reply(content, finish="stop", status=200, cost=0.0001):
+    def fake(url, **kw):
+        if status != 200:
+            body = {"error": {"message": "nope"}}
+        else:
+            body = {"choices": [{"message": {"content": content}, "finish_reason": finish}],
+                    "usage": {"cost": cost}}
+        return httpx.Response(status, json=body, request=httpx.Request("POST", url))
+    return fake
+
+
+@pytest.fixture
+def post(monkeypatch):
+    monkeypatch.setattr(openrouter.time, "sleep", lambda s: None)
+
+    def use(fake):
+        monkeypatch.setattr(openrouter.httpx, "post", fake)
+    return use
+
+
+TEXT = "Öö mä meen sitte huomenna, ei vaan ylihuomenna."
+
+
+def test_takes_text_inside_tags(post):
+    post(reply("Thinking aloud...\n<clean>Mä meen sitte ylihuomenna.</clean>"))
+    usage = {}
+    assert cl.cleanup(TEXT, api_key="k", usage=usage) == ("Mä meen sitte ylihuomenna.", None)
+    assert usage["cost"] == 0.0001
+
+
+def test_uses_last_tagged_answer(post):
+    post(reply("<clean>draft</clean> hmm <clean>Mä meen ylihuomenna sinne.</clean>"))
+    assert cl.cleanup(TEXT, api_key="k")[0] == "Mä meen ylihuomenna sinne."
+
+
+def test_unclosed_tag_keeps_raw(post):
+    post(reply("<clean>Mä meen sitte", finish="length"))
+    out, problem = cl.cleanup(TEXT, api_key="k")
+    assert out == TEXT and "cut off" in problem
+
+
+def test_untagged_answer_still_accepted(post):
+    post(reply("Mä meen sitte ylihuomenna."))
+    assert cl.cleanup(TEXT, api_key="k") == ("Mä meen sitte ylihuomenna.", None)
+
+
+def test_length_guard_rejects_answers(post):
+    post(reply("<clean>" + "Here is a long poem about cats. " * 10 + "</clean>"))
+    out, problem = cl.cleanup(TEXT, api_key="k")
+    assert out == TEXT and "length" in problem
+
+
+def test_empty_after_token_limit(post):
+    post(reply(None, finish="length"))
+    out, problem = cl.cleanup(TEXT, api_key="k")
+    assert out == TEXT and "token limit" in problem
+
+
+def test_http_error_keeps_raw(post):
+    post(reply("", status=400))
+    out, problem = cl.cleanup(TEXT, api_key="k")
+    assert out == TEXT and "HTTP 400: nope" in problem
+
+
+def test_retries_once_on_429(post):
+    calls = []
+    ok = reply("<clean>Fine.</clean>")
+
+    def fake(url, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(429, json={"error": {"message": "busy"}}, request=httpx.Request("POST", url))
+        return ok(url, **kw)
+
+    post(fake)
+    assert cl.cleanup("fine", api_key="k") == ("Fine.", None) and len(calls) == 2
+
+
+def test_reasoning_off_falls_back_when_mandatory(post):
+    bodies = []
+    ok = reply("<clean>Fine.</clean>")
+
+    def fake(url, json, **kw):
+        bodies.append(dict(json))
+        if "reasoning" in json:
+            return httpx.Response(400, json={"error": {"message": "Reasoning is mandatory"}},
+                                  request=httpx.Request("POST", url))
+        return ok(url, json=json, **kw)
+
+    post(fake)
+    assert cl.cleanup("fine", api_key="k", reasoning="off") == ("Fine.", None)
+    assert bodies[0]["reasoning"] == {"enabled": False} and "reasoning" not in bodies[1]
+
+
+def test_blank_input_skips_request(post):
+    post(lambda *a, **k: pytest.fail("should not call the API"))
+    assert cl.cleanup("   ", api_key="k") == ("   ", None)

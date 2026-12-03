@@ -1,0 +1,350 @@
+"""The dictation engine: hotkey → record → transcribe → optional cleanup → insert.
+
+It has no terminal or UI code. Everything that happens is reported as an event
+to a single callback, so the plain log mode, the dashboard and a future menu
+bar app can all drive the same engine. Settings are read at the start of each
+dictation, so a UI can change them (e.g. toggle cleanup) while it runs.
+
+Callbacks run on the engine's threads (hotkey listener, worker). A UI must
+hand them over to its own thread if it needs to (Textual: call_from_thread).
+"""
+
+from __future__ import annotations
+
+import enum
+import os
+import queue
+import subprocess
+import sys
+import threading
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Union
+
+from .openrouter import TranscriptionError
+
+MIN_SECONDS = 0.3
+
+SOUNDS = {
+    "start": "/System/Library/Sounds/Tink.aiff",
+    "stop": "/System/Library/Sounds/Pop.aiff",
+    "error": "/System/Library/Sounds/Basso.aiff",
+}
+
+
+def play(name: str, enabled: bool = True) -> None:
+    path = SOUNDS.get(name)
+    if enabled and sys.platform == "darwin" and path and os.path.exists(path):
+        subprocess.Popen(["afplay", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def save_clip(directory: Path, wav: bytes) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{datetime.now():%Y%m%d-%H%M%S}.wav"
+    path.write_bytes(wav)
+    return path
+
+
+# ---------------------------------------------------------------- settings
+
+
+@dataclass
+class Settings:
+    model: str
+    language: str | None = None
+    keyterms: list[str] = field(default_factory=list)
+    prompt: str | None = None
+    cleanup: bool = False
+    cleanup_model: str = ""
+    cleanup_reasoning: str = "low"
+    cleanup_instructions: str | None = None
+    insert: str = "paste"
+    trailing_space: bool = False
+    sounds: bool = True
+    save_dir: Path | None = None
+    device: str | None = None  # name/index spec, resolved at each recording
+    hotkey: str = "<ctrl>+<alt>+<space>"
+    mode: str = "toggle"
+
+    @classmethod
+    def from_args(cls, args, keyterms: list[str]) -> "Settings":
+        """Build from the CLI namespace (fields missing on a subcommand keep defaults)."""
+        values = {f: getattr(args, f) for f in cls.__dataclass_fields__ if hasattr(args, f)}
+        values["keyterms"] = keyterms
+        return cls(**values)
+
+
+# ---------------------------------------------------------------- events
+
+
+class Phase(enum.Enum):
+    IDLE = "idle"
+    TRANSCRIBING = "transcribing"
+    CLEANING = "cleaning up"
+
+
+@dataclass(frozen=True)
+class RecordingStarted:
+    pass
+
+
+@dataclass(frozen=True)
+class RecordingStopped:
+    seconds: float
+    accepted: bool  # False when too short and discarded
+
+
+@dataclass(frozen=True)
+class PhaseChanged:
+    phase: Phase
+    model: str | None = None  # the model doing the work, for display
+
+
+@dataclass(frozen=True)
+class Dictation:
+    """One finished dictation. `text` is what was (or would be) inserted."""
+    raw: str
+    text: str
+    seconds: float
+    model: str
+    cleanup_model: str | None  # None when cleanup was off
+    stt_cost: float | None
+    cleanup_cost: float | None
+    inserted: bool
+
+    @property
+    def cost(self) -> float | None:
+        known = [c for c in (self.stt_cost, self.cleanup_cost) if c is not None]
+        return sum(known) if known else None
+
+
+@dataclass(frozen=True)
+class Notice:
+    message: str
+    level: str = "info"  # info | warn | error
+
+
+Event = Union[RecordingStarted, RecordingStopped, PhaseChanged, Dictation, Notice]
+
+
+# ---------------------------------------------------------------- engine
+
+
+def _default_transcribe(*args, **kwargs):
+    from .openrouter import transcribe_full
+    return transcribe_full(*args, **kwargs)
+
+
+def _default_cleanup(*args, **kwargs):
+    from .cleanup import cleanup
+    return cleanup(*args, **kwargs)
+
+
+def _default_insert(text: str, method: str) -> None:
+    from .typer import insert_text
+    insert_text(text, method=method)
+
+
+def _default_recorder():
+    from .recorder import Recorder
+    return Recorder()
+
+
+def _default_resolve_device(spec: str | None):
+    from .devices import resolve
+    return resolve(spec)
+
+
+def _default_listener(spec, on_activate, on_deactivate=None):
+    from .hotkey import ComboListener
+    return ComboListener(spec, on_activate=on_activate, on_deactivate=on_deactivate)
+
+
+class Engine:
+    """Owns the recorder, the hotkey listener and a worker thread that
+    processes recordings one at a time, in order."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        on_event: Callable[[Event], None],
+        *,
+        transcribe=_default_transcribe,
+        cleanup=_default_cleanup,
+        insert=_default_insert,
+        recorder=None,
+        resolve_device=_default_resolve_device,
+        listener_factory=_default_listener,
+        sound=play,
+    ) -> None:
+        self.settings = settings
+        self._emit = on_event
+        self._transcribe = transcribe
+        self._cleanup = cleanup
+        self._insert = insert
+        self._recorder_obj = recorder  # created on first use: `transcribe` never needs a mic
+        self._resolve_device = resolve_device
+        self._listener_factory = listener_factory
+        self._sound = sound
+        self._lock = threading.Lock()
+        self._jobs: queue.Queue[tuple[bytes, float]] = queue.Queue()
+        self._listener = None
+        self._worker: threading.Thread | None = None
+        self.session_cost = 0.0
+
+    @property
+    def _recorder(self):
+        if self._recorder_obj is None:
+            self._recorder_obj = _default_recorder()
+        return self._recorder_obj
+
+    # ------------------------------------------------------------ lifecycle
+
+    def start(self) -> None:
+        """Start the worker and the global hotkey listener."""
+        self.start_worker()
+        s = self.settings
+        if s.mode == "hold":
+            self._listener = self._listener_factory(s.hotkey, self.start_recording, self.stop_recording)
+        else:
+            self._listener = self._listener_factory(s.hotkey, self.toggle)
+        self._listener.start()
+
+    def start_worker(self) -> None:
+        if self._worker is None:
+            self._worker = threading.Thread(target=self._work, daemon=True, name="whisperer-worker")
+            self._worker.start()
+
+    def wait(self) -> None:
+        """Block until the hotkey listener stops (Ctrl+C raises here)."""
+        if self._listener is not None:
+            self._listener.join()
+
+    def shutdown(self) -> None:
+        if self._listener is not None:
+            self._listener.stop()
+        if self._recorder_obj is not None and self.recording:
+            with self._lock:
+                self._recorder.stop()
+
+    def wait_idle(self) -> None:
+        """Block until every queued recording has been processed (for tests)."""
+        self._jobs.join()
+
+    # ------------------------------------------------------------ recording
+
+    @property
+    def recording(self) -> bool:
+        return self._recorder.recording
+
+    @property
+    def level(self) -> float:
+        """Current microphone loudness, 0..1, for level meters."""
+        return getattr(self._recorder, "level", 0.0)
+
+    def start_recording(self) -> None:
+        s = self.settings
+        with self._lock:
+            if self._recorder.recording:
+                return
+            try:
+                # Resolve per recording so an unplugged/re-plugged mic is handled.
+                dev = self._resolve_device(s.device)
+                if s.device and s.device.casefold() != "default" and dev is None:
+                    self._emit(Notice(f"input '{s.device}' not found, using system default", "warn"))
+                self._recorder.device = dev.index if dev else None
+                self._recorder.start()
+            except Exception as e:  # mic unavailable / permission denied
+                self._emit(Notice(f"could not start recording: {e}", "error"))
+                self._sound("error", s.sounds)
+                return
+        self._sound("start", s.sounds)
+        self._emit(RecordingStarted())
+
+    def stop_recording(self) -> None:
+        with self._lock:
+            if not self._recorder.recording:
+                return
+            wav, seconds = self._recorder.stop()
+        self._sound("stop", self.settings.sounds)
+        accepted = seconds >= MIN_SECONDS
+        self._emit(RecordingStopped(seconds, accepted))
+        if accepted:
+            self._jobs.put((wav, seconds))
+
+    def toggle(self) -> None:
+        if self.recording:
+            self.stop_recording()
+        else:
+            self.start_recording()
+
+    # ------------------------------------------------------------ processing
+
+    def _work(self) -> None:
+        while True:
+            wav, seconds = self._jobs.get()
+            try:
+                self.process(wav, seconds=seconds)
+            except Exception as e:  # never let one bad job kill the worker
+                self._emit(Notice(f"unexpected error: {e}", "error"))
+                self._emit(PhaseChanged(Phase.IDLE))
+            finally:
+                self._jobs.task_done()
+
+    def process(self, audio: bytes, *, seconds: float = 0.0, audio_format: str = "wav",
+                insert: bool = True) -> Dictation | None:
+        """Transcribe (and maybe clean up and insert) one recording.
+        Returns the Dictation, or None if nothing usable came back."""
+        s = self.settings  # read once: changes apply from the next dictation
+        try:
+            return self._process(s, audio, seconds, audio_format, insert)
+        finally:
+            self._emit(PhaseChanged(Phase.IDLE))
+
+    def _process(self, s: Settings, audio: bytes, seconds: float, audio_format: str,
+                 insert: bool) -> Dictation | None:
+        self._emit(PhaseChanged(Phase.TRANSCRIBING, s.model))
+        try:
+            res = self._transcribe(audio, model=s.model, audio_format=audio_format,
+                                   language=s.language, keyterms=s.keyterms, prompt=s.prompt)
+        except TranscriptionError as e:
+            self._emit(Notice(f"transcription failed: {e}", "error"))
+            self._sound("error", s.sounds)
+            return None
+        if res.keyterms_dropped:
+            self._emit(Notice(f"{s.model} rejected keyterms/prompt; transcribed without them", "warn"))
+        if s.save_dir and audio_format == "wav":
+            clip = save_clip(Path(s.save_dir), audio)
+            clip.with_suffix(".draft.txt").write_text(res.text + "\n")
+        if not res.text:
+            self._emit(Notice("empty transcript", "warn"))
+            return None
+
+        text, cleanup_cost = res.text, None
+        if s.cleanup:
+            self._emit(PhaseChanged(Phase.CLEANING, s.cleanup_model))
+            usage: dict = {}
+            text, problem = self._cleanup(res.text, model=s.cleanup_model, keyterms=s.keyterms,
+                                          instructions=s.cleanup_instructions,
+                                          reasoning=s.cleanup_reasoning, usage=usage)
+            if problem:
+                self._emit(Notice(f"cleanup {problem}; using raw transcript", "warn"))
+            if usage.get("cost") is not None:
+                cleanup_cost = float(usage["cost"])
+
+        inserted = False
+        if insert:
+            try:
+                self._insert(text + (" " if s.trailing_space else ""), s.insert)
+                inserted = True
+            except Exception as e:
+                self._emit(Notice(f"could not insert text: {e}", "error"))
+                self._sound("error", s.sounds)
+
+        d = Dictation(raw=res.text, text=text, seconds=seconds, model=s.model,
+                      cleanup_model=s.cleanup_model if s.cleanup else None,
+                      stt_cost=res.cost, cleanup_cost=cleanup_cost, inserted=inserted)
+        self.session_cost += d.cost or 0.0
+        self._emit(d)
+        return d

@@ -4,40 +4,26 @@ from __future__ import annotations
 
 import argparse
 import os
-import queue
 import subprocess
 import sys
 import threading
-from datetime import datetime
 from pathlib import Path
 
-from .config import (CONFIG_FILE, KEYTERMS_FILE, OPTIONS, SAMPLES_DIR, env_name, load_config,
-                     parse_value, resolve, set_value, load_keyterms)
+from .config import (
+    CONFIG_FILE,
+    KEYTERMS_FILE,
+    OPTIONS,
+    SAMPLES_DIR,
+    env_name,
+    load_config,
+    load_keyterms,
+    parse_value,
+    resolve,
+    set_value,
+)
+from .engine import MIN_SECONDS, Engine, Settings, save_clip
 from .openrouter import TranscriptionError, transcribe_full
-
-MIN_SECONDS = 0.3
-
-SOUNDS = {
-    "start": "/System/Library/Sounds/Tink.aiff",
-    "stop": "/System/Library/Sounds/Pop.aiff",
-    "error": "/System/Library/Sounds/Basso.aiff",
-}
-
-
-def log(msg: str) -> None:
-    # \r\033[K wipes a half-drawn recording animation so lines don't mix.
-    clear = "\r\033[K" if sys.stderr.isatty() else ""
-    print(f"{clear}whisperer: {msg}", file=sys.stderr, flush=True)
-
-
-def fmt_cost(cost: float | None) -> str:
-    return "n/a" if cost is None else f"${cost:.5f}"
-
-
-def play(name: str, enabled: bool) -> None:
-    path = SOUNDS.get(name)
-    if enabled and sys.platform == "darwin" and path and os.path.exists(path):
-        subprocess.Popen(["afplay", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+from .plain import PlainUI, log
 
 
 def keyterms_from(args: argparse.Namespace) -> list[str]:
@@ -45,32 +31,6 @@ def keyterms_from(args: argparse.Namespace) -> list[str]:
     if terms:
         log(f"{len(terms)} keyterms loaded")
     return terms
-
-
-def maybe_cleanup(args: argparse.Namespace, text: str, keyterms: list[str]) -> tuple[str, float | None]:
-    """Run the optional LLM cleanup; falls back to the raw text on any problem.
-    Returns (text, cleanup cost in USD or None)."""
-    if not args.cleanup or not text:
-        return text, None
-    from .cleanup import cleanup
-
-    usage: dict = {}
-    out, problem = cleanup(text, model=args.cleanup_model, keyterms=keyterms, usage=usage,
-                           instructions=args.cleanup_instructions, reasoning=args.cleanup_reasoning)
-    if problem:
-        log(f"cleanup {problem}; using raw transcript")
-    elif out != text:
-        log(f"raw: {text}")
-    cost = usage.get("cost")
-    return out, float(cost) if cost is not None else None
-
-
-def cost_line(stt: float | None, cleaned: float | None, cleanup_on: bool) -> str:
-    known = [c for c in (stt, cleaned) if c is not None]
-    total = f"${sum(known):.5f}" if known else "n/a"
-    if not cleanup_on:
-        return f"cost {total}"
-    return f"cost {total} (transcription {fmt_cost(stt)} + cleanup {fmt_cost(cleaned)})"
 
 
 def pick_device(args: argparse.Namespace) -> str | None:
@@ -118,13 +78,6 @@ def device_label(spec: str | None) -> str:
     return f"system default ({default})"
 
 
-def save_clip(directory: Path, wav: bytes) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{datetime.now():%Y%m%d-%H%M%S}.wav"
-    path.write_bytes(wav)
-    return path
-
-
 def watch_keys(on_key) -> "callable":
     """Read single keypresses from the terminal (only while it has focus) in a
     background thread. Returns a function that restores the terminal."""
@@ -149,130 +102,51 @@ def watch_keys(on_key) -> "callable":
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    from .hotkey import ComboListener
-    from .indicator import Indicator
-    from .recorder import Recorder
-    from .typer import insert_text
-
     if not os.environ.get("OPENROUTER_API_KEY"):
         log("OPENROUTER_API_KEY is not set")
         return 1
-    keyterms = keyterms_from(args)
-    device = pick_device(args)
+    settings = Settings.from_args(args, keyterms_from(args))
+    settings.device = pick_device(args)
 
-    recorder = Recorder()
-    indicator = Indicator(lambda: recorder.level)
-    session_cost = 0.0
-    jobs: queue.Queue[bytes] = queue.Queue()
-    lock = threading.Lock()
+    ui = PlainUI()
+    engine = Engine(settings, ui.handle)
+    ui.level = lambda: engine.level
 
-    def start() -> None:
-        with lock:
-            if recorder.recording:
-                return
-            try:
-                # Resolve per recording so an unplugged/re-plugged mic is handled.
-                recorder.device = resolve_device(device)
-                recorder.start()
-            except Exception as e:  # mic unavailable / permission denied
-                log(f"could not start recording: {e}")
-                play("error", args.sounds)
-                return
-        play("start", args.sounds)
-        if indicator.enabled:
-            indicator.start()
-        else:
-            log("recording…")
-
-    def stop() -> None:
-        with lock:
-            if not recorder.recording:
-                return
-            wav, seconds = recorder.stop()
-        indicator.stop()
-        play("stop", args.sounds)
-        if seconds < MIN_SECONDS:
-            log(f"too short ({seconds:.2f}s), ignored")
-            return
-        log(f"captured {seconds:.1f}s, transcribing with {args.model}…")
-        jobs.put(wav)
-
-    def toggle() -> None:
-        if recorder.recording:
-            stop()
-        else:
-            start()
-
-    def worker() -> None:
-        nonlocal session_cost
-        while True:
-            wav = jobs.get()
-            try:
-                res = transcribe_full(wav, model=args.model, language=args.language,
-                                      keyterms=keyterms, prompt=args.prompt)
-            except TranscriptionError as e:
-                log(f"transcription failed: {e}")
-                play("error", args.sounds)
-                continue
-            if res.keyterms_dropped:
-                log(f"{args.model} rejected keyterms/prompt; transcribed without them")
-            if args.save_dir:
-                clip = save_clip(args.save_dir, wav)
-                clip.with_suffix(".draft.txt").write_text(res.text + "\n")
-            if not res.text:
-                log("empty transcript")
-                continue
-            text, cleanup_cost = maybe_cleanup(args, res.text, keyterms)
-            log(f"→ {text}")
-            session_cost += (res.cost or 0) + (cleanup_cost or 0)
-            log(cost_line(res.cost, cleanup_cost, args.cleanup) + f", session ${session_cost:.4f}")
-            try:
-                insert_text(text + (" " if args.trailing_space else ""), method=args.insert)
-            except Exception as e:
-                log(f"could not insert text: {e}")
-                play("error", args.sounds)
-
-    threading.Thread(target=worker, daemon=True).start()
-
-    if args.mode == "hold":
-        listener = ComboListener(args.hotkey, on_activate=start, on_deactivate=stop)
-        how = "hold"
-    else:
-        listener = ComboListener(args.hotkey, on_activate=toggle)
-        how = "press to start, press again to stop"
     def on_key(ch: str) -> None:
         if ch.lower() == "c":
-            args.cleanup = not args.cleanup  # read per dictation by the worker
-            log(f"cleanup {'on (' + args.cleanup_model + ')' if args.cleanup else 'off'} for this session")
+            settings.cleanup = not settings.cleanup  # applies from the next dictation
+            log(f"cleanup {'on (' + settings.cleanup_model + ')' if settings.cleanup else 'off'} for this session")
 
-    listener.start()
+    engine.start()
     restore_terminal = watch_keys(on_key)
-    log(f"input: {device_label(device)}")
-    log(f"ready — hotkey {args.hotkey} ({how})\nModel: {args.model}"
-        + (f", cleanup {args.cleanup_model} ({args.cleanup_reasoning})" if args.cleanup else "") + ".\nPress c to toggle cleanup, Ctrl+C to quit.")
+    how = "hold" if settings.mode == "hold" else "press to start, press again to stop"
+    log(f"input: {device_label(settings.device)}")
+    log(f"ready — hotkey {settings.hotkey} ({how})\nModel: {settings.model}"
+        + (f", cleanup {settings.cleanup_model} ({settings.cleanup_reasoning})" if settings.cleanup else "")
+        + ".\nPress c to toggle cleanup, Ctrl+C to quit.")
     try:
-        listener.join()
+        engine.wait()
     except KeyboardInterrupt:
         pass
     finally:
         restore_terminal()
+        engine.shutdown()
+        ui.close()
     return 0
 
 
 def cmd_transcribe(args: argparse.Namespace) -> int:
     path = Path(args.file)
+    ui = PlainUI(show_session_cost=False, echo_text=False)
+    engine = Engine(Settings.from_args(args, keyterms_from(args)), ui.handle)
     try:
-        res = transcribe_full(path.read_bytes(), model=args.model,
-                              audio_format=path.suffix.lstrip(".").lower() or "wav",
-                              language=args.language, keyterms=(keyterms := keyterms_from(args)), prompt=args.prompt)
-    except TranscriptionError as e:
-        log(str(e))
+        d = engine.process(path.read_bytes(), audio_format=path.suffix.lstrip(".").lower() or "wav",
+                           insert=False)
+    finally:
+        ui.close()
+    if d is None:
         return 1
-    if res.keyterms_dropped:
-        log(f"{args.model} rejected keyterms/prompt; transcribed without them")
-    text, cleanup_cost = maybe_cleanup(args, res.text, keyterms)
-    print(text, flush=True)
-    log(cost_line(res.cost, cleanup_cost, args.cleanup))
+    print(d.text, flush=True)
     return 0
 
 
