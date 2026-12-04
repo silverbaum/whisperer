@@ -38,7 +38,8 @@ and run `whisperer`.
 
 **With a coding agent:** ask it to "install whisperer from
 https://github.com/silverbaum/whisperer with `uv tool install`, installing uv first if
-needed, then run `uv tool update-shell`".
+needed, then run `uv tool update-shell`". [AGENTS.md](AGENTS.md) tells the agent what
+the user has to do themselves (API key, macOS permissions).
 
 **From source:**
 
