@@ -22,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Union
 
-from .openrouter import TranscriptionError
+from .openrouter import TranscriptionError, usage_cost
 
 MIN_SECONDS = 0.3
 
@@ -364,8 +364,7 @@ class Engine:
                                           reasoning=s.cleanup_reasoning, usage=usage)
             if problem:
                 self._emit(Notice(f"cleanup {problem}; using raw transcript", "warn"))
-            if usage.get("cost") is not None:
-                cleanup_cost = float(usage["cost"])
+            cleanup_cost = usage_cost(usage)
 
         inserted = False
         if insert:

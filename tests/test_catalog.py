@@ -113,4 +113,4 @@ def test_offline_without_cache_falls_back_to_curated(cache_dir, monkeypatch):
     models, source = cat.fetch_models("cleanup")
     assert source == "offline"
     assert [m.id for m in models] == [i for i, _ in cat.CURATED["cleanup"]]
-    assert all(m.curated for m in models) and models[0].default
+    assert all(m.curated for m in models) and [m.id for m in models if m.default] == [cat.DEFAULTS["cleanup"]]

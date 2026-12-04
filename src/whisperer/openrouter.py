@@ -27,8 +27,18 @@ class Result:
 
     @property
     def cost(self) -> float | None:
-        c = self.usage.get("cost")
-        return float(c) if c is not None else None
+        return usage_cost(self.usage)
+
+
+def usage_cost(usage: dict) -> float | None:
+    """What a request really cost. With BYOK (your own provider key) OpenRouter
+    reports cost 0 (or just its fee) and puts the provider's charge in
+    cost_details.upstream_inference_cost."""
+    c = usage.get("cost")
+    if c is None:
+        return None
+    upstream = (usage.get("cost_details") or {}).get("upstream_inference_cost") if usage.get("is_byok") else None
+    return float(c) + float(upstream or 0)
 
 
 # Rate limits and brief provider outages: worth a quick retry.

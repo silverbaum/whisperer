@@ -105,7 +105,7 @@ log instead. In plain mode, `c` toggles cleanup for the session without changing
 | Role | Default | Notes |
 |---|---|---|
 | Transcription | `microsoft/mai-transcribe-2` | fast and cheap, good on Finnish; masks profanity |
-| Cleanup | `amazon/nova-micro-v1` | cheapest; ~0.5–0.9 s; may leave some fillers |
+| Cleanup | `amazon/nova-micro-v1` | cheapest; ~0.5 s; 10/21 in the cleanup test |
 
 `whisperer models` lists the transcription shortlist with price per hour of audio and
 notes from a Finnish/English bench (one speaker, so take it as indicative).
@@ -113,7 +113,12 @@ notes from a Finnish/English bench (one speaker, so take it as indicative).
 first), and `-s WORDS` searches. Lists are cached for 24 h; `--refresh` re-fetches them.
 
 Shortlist highlights: `elevenlabs/scribe-v2` was the most accurate (18% WER) and keeps
-profanity. `openai/gpt-6-luna` was the most accurate cleanup model in testing (~0.8 s).
+profanity. In the cleanup test (7 tricky sentences × 3), `openai/gpt-6-luna` scored
+21/21 (~0.9 s) and `mistralai/ministral-3b-2512` 18/21 at ~0.3 s.
+
+Append `@provider` to a cleanup model to pin one OpenRouter provider with no
+fallback, e.g. `openai/gpt-oss-20b@groq`. This uses OpenRouter's `provider.order`
+routing.
 
 Sound-event tags (`[pause]`, `[noise]`) and control tokens (`<|speaker:0|>`) are
 stripped from transcripts before insertion.

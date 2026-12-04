@@ -51,7 +51,7 @@ OPTIONS: dict[str, Option] = {
     "prompt": Option(str, None, "free-text context hint for models that support it"),
     "draft_model": Option(str, DRAFT_MODEL, "model that pre-fills `whisperer record` references"),
     "cleanup": Option(bool, False, "tidy transcripts with an LLM before inserting (adds ~1-2s)"),
-    "cleanup_model": Option(str, DEFAULT_CLEANUP_MODEL, "chat model used for cleanup"),
+    "cleanup_model": Option(str, DEFAULT_CLEANUP_MODEL, "chat model used for cleanup; append @provider to pin one, e.g. openai/gpt-oss-20b@groq"),
     "cleanup_reasoning": Option(str, DEFAULT_CLEANUP_REASONING, '"off" or a thinking effort: "minimal", "low", "medium", "high"'),
     "cleanup_instructions": Option(str, None, 'extra cleanup rules, e.g. "use British spelling"'),
     "history_size": Option(int, 200, "how many dictations to keep in history.jsonl; 0 = keep none"),

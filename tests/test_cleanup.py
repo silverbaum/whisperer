@@ -37,6 +37,28 @@ def test_takes_text_inside_tags(post):
     assert usage["cost"] == 0.0001
 
 
+@pytest.mark.parametrize("usage, cost", [
+    ({"cost": 0.0001}, 0.0001),
+    ({}, None),
+    ({"cost": 0, "is_byok": True, "cost_details": {"upstream_inference_cost": 4.79e-05}}, 4.79e-05),
+    ({"cost": 0.000002, "is_byok": False, "cost_details": {"upstream_inference_cost": 4.79e-05}}, 0.000002),
+])
+def test_usage_cost_includes_byok_upstream_charge(usage, cost):
+    assert openrouter.usage_cost(usage) == pytest.approx(cost) if cost is not None else openrouter.usage_cost(usage) is None
+
+
+@pytest.mark.parametrize("model, sent, provider", [
+    ("openai/gpt-oss-20b@groq", "openai/gpt-oss-20b", {"order": ["groq"], "allow_fallbacks": False}),
+    ("amazon/nova-micro-v1", "amazon/nova-micro-v1", None),
+])
+def test_at_suffix_pins_one_provider(post, model, sent, provider):
+    bodies = []
+    fake = reply("<clean>Mä meen sitte ylihuomenna.</clean>")
+    post(lambda url, **kw: bodies.append(kw["json"]) or fake(url, **kw))
+    cl.cleanup(TEXT, model=model, api_key="k")
+    assert bodies[0]["model"] == sent and bodies[0].get("provider") == provider
+
+
 def test_uses_last_tagged_answer(post):
     post(reply("<clean>draft</clean> hmm <clean>Mä meen ylihuomenna sinne.</clean>"))
     assert cl.cleanup(TEXT, api_key="k")[0] == "Mä meen ylihuomenna sinne."
