@@ -2,7 +2,7 @@
 model OpenRouter offers, fetched live and cached for a day.
 
 Notes on curated models come from one person's Finnish/English bench
-(7 dictation clips for STT, 7 sentences × 3 rounds for cleanup), not from
+(10 Finnish/English dictation clips for STT, 7 sentences × 3 rounds for cleanup), not from
 any general benchmark.
 """
 
@@ -26,11 +26,9 @@ MAX_AGE = 24 * 3600
 # (model id, note). Order is display order.
 CURATED: dict[str, list[tuple[str, str]]] = {
     "stt": [
-        ("microsoft/mai-transcribe-2", "fast, cheap · 23% WER in our bench · masks profanity"),
-        ("elevenlabs/scribe-v2", "most accurate in our bench (18% WER) · keeps profanity"),
-        ("microsoft/azure-llm-speech", "accurate (19% WER) · masks profanity"),
-        ("assemblyai/universal-3-6-pro", "fastest (~0.4 s) · 23% WER"),
-        ("microsoft/mai-transcribe-2.5", "newer MAI · 21% WER, same price · some 5–8 s replies (Dec 2026)"),
+        ("microsoft/mai-transcribe-2.5", "accurate enough to skip cleanup (17% WER) · fast · masks profanity"),
+        ("elevenlabs/scribe-v2", "most accurate (15% WER) · use when MAI doesn't answer · keeps profanity"),
+        ("openai/whisper-large-v3", "cheapest usable (32% WER) · turn cleanup on · ignores key terms"),
     ],
     "cleanup": [
         ("mistralai/ministral-3b-2512", "21/21 with the guide · fastest, ~0.4 s · $0.016 per 1000"),

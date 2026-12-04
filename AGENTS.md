@@ -87,7 +87,7 @@ User files: `~/.config/whisperer/config.toml`, `~/.config/whisperer/keyterms.txt
 
 - New config options go in `config.OPTIONS` (default + help text); precedence is
   flag > `WHISPERER_*` env > config file > default. Add them to the README table.
-- Defaults: transcription `microsoft/mai-transcribe-2`, cleanup
+- Defaults: transcription `microsoft/mai-transcribe-2.5`, cleanup
   `mistralai/ministral-3b-2512` with the guide on. Change them in
   `whisperer.DEFAULT_MODEL` / `cleanup.DEFAULT_CLEANUP_MODEL` and update the
   shortlist notes in `catalog.py` and the README.
@@ -120,7 +120,11 @@ cached 24 h in `~/.cache/whisperer`. Sound-event tags (`[pause]`) and control to
 (`DEFAULT_GUIDE`: a self-correction rule and five examples; config `cleanup_guide`
 on/off, `cleanup_guide_text` unset = built-in; `--no-cleanup-guide` for one run) +
 `cleanup_instructions` + key terms as preferred spellings. The guide took Ministral 3B
-from 18/21 to 21/21 on the test set. The model must answer inside `<clean>…</clean>`;
+from 18/21 to 21/21 on the test set. On long dictations (500–1000 chars) Ministral
+summarises, keeping 55–80% of the text where Luna keeps 92–98%, and about a third of
+the time it omits `</clean>`. So an unclosed tag is accepted when the model finished
+normally, and above `LONG_CHARS` (400) output shorter than `LONG_MIN_RATIO` (0.7) is
+rejected. The model must answer inside `<clean>…</clean>`;
 reasoning is requested with `exclude: true` (`cleanup_reasoning`: off…high). On error,
 a timeout over 6 s, or output whose length differs a lot from the input, the raw
 transcript is inserted and the reason logged. Rules: keep the language mix, never
@@ -129,7 +133,7 @@ translate, treat dictated questions as text, not prompts.
 **Key terms.** From `keyterms.txt` (`#` comments), the `keyterms` config list and
 `--keyterm`/`--keyterms-file`. Sent to STT as `keyterms`; if a provider answers 400,
 whisperer retries without them and says so. `whisperer keyterms [list|edit|path]`.
-A/B with synthetic EN/FI clips and four invented names: MAI 2, MAI 2.5, Scribe v2,
+Whisper and Parakeet models reject key terms. A/B with synthetic EN/FI clips and four invented names: MAI 2, MAI 2.5, Scribe v2,
 Azure LLM Speech and AssemblyAI Universal all went from 1–4/5 to 5/5.
 
 **Microphone.** `whisperer devices [list|select|set NAME|clear]`, `-d NAME` per run.

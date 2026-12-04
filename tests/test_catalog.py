@@ -9,7 +9,7 @@ import pytest
 from whisperer import catalog as cat
 
 STT_RAW = [
-    {"id": "microsoft/mai-transcribe-2", "name": "MAI 2", "pricing": {"prompt": "0.1", "completion": "0"}},
+    {"id": "microsoft/mai-transcribe-2.5", "name": "MAI 2.5", "pricing": {"prompt": "0.1", "completion": "0"}},
     {"id": "elevenlabs/scribe-v2", "name": "Scribe", "pricing": {"prompt": "0.0000611111", "completion": "0"}},
     {"id": "fish-audio/transcribe-2-pro:free", "name": "Fish", "pricing": {"prompt": "0", "completion": "0"}},
     {"id": "openai/gpt-4o-transcribe", "name": "4o", "pricing": {"prompt": "0.0000025", "completion": "0.00001"}},
@@ -46,7 +46,7 @@ def test_chat_price():
 
 def test_parse_marks_curated_and_default():
     models = {m.id: m for m in cat._parse("stt", STT_RAW)}
-    mai = models["microsoft/mai-transcribe-2"]
+    mai = models["microsoft/mai-transcribe-2.5"]
     assert mai.curated and mai.default and "WER" in mai.note
     assert not models["qwen/qwen3-asr-0.6b"].curated
 
@@ -59,7 +59,7 @@ def test_cleanup_list_drops_non_text_and_batch_models():
 def test_shortlist_first_orders_curated_then_current_then_cheapest():
     models = cat._parse("stt", STT_RAW)
     ordered = [m.id for m in cat.shortlist_first("stt", models, current="openai/gpt-4o-transcribe")]
-    assert ordered[:2] == ["microsoft/mai-transcribe-2", "elevenlabs/scribe-v2"]  # curated order
+    assert ordered[:2] == ["microsoft/mai-transcribe-2.5", "elevenlabs/scribe-v2"]  # curated order
     assert ordered[2] == "openai/gpt-4o-transcribe"  # current, though not curated
     assert ordered[3:] == ["fish-audio/transcribe-2-pro:free", "qwen/qwen3-asr-0.6b"]  # by price
 

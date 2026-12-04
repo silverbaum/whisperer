@@ -70,6 +70,18 @@ def test_unclosed_tag_keeps_raw(post):
     assert out == TEXT and "cut off" in problem
 
 
+def test_forgotten_closing_tag_accepted_when_model_finished(post):
+    post(reply("<clean>Mä meen sitte ylihuomenna.\n", finish="stop"))
+    assert cl.cleanup(TEXT, api_key="k") == ("Mä meen sitte ylihuomenna.", None)
+
+
+def test_summary_of_long_dictation_keeps_raw(post):
+    long = "So um I think we should uh look at the release plan again next week. " * 8
+    post(reply("<clean>" + "We should look at the release plan next week. " * 5 + "</clean>"))
+    out, problem = cl.cleanup(long, api_key="k")
+    assert out == long and "length" in problem
+
+
 def test_untagged_answer_still_accepted(post):
     post(reply("Mä meen sitte ylihuomenna."))
     assert cl.cleanup(TEXT, api_key="k") == ("Mä meen sitte ylihuomenna.", None)

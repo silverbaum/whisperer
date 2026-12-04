@@ -67,13 +67,16 @@ The keys are listed on screen; the main ones:
 | `v` / `enter` | show / copy the selected dictation |
 
 **Key terms** make a big difference for names. In a test with made-up names, every
-model got them all right with key terms and missed some without. They're saved in
+model that supports them got them all right with key terms and missed some without. They're saved in
 `~/.config/whisperer/keyterms.txt` if you'd rather edit the file.
 
-**Cleanup** is off by default. The default cleanup model is fast (about 0.4 s) and
-costs a fraction of a cent per hundred dictations, but it sometimes turns casual
-Finnish into standard Finnish. Settings → Cleanup guide lets you edit the examples
-it follows.
+**Cleanup** is off by default, and with the default transcription model you
+usually won't need it. Turn it on with a cheaper model like Whisper. The default
+cleanup model is fast (about 0.4 s) and costs a fraction of a cent per hundred
+dictations, but it can turn casual Finnish into standard Finnish, and on long
+dictations it tends to summarise, so whisperer then inserts the raw transcript.
+`openai/gpt-6-luna` handles long dictations well. Settings → Cleanup guide lets
+you edit the examples it follows.
 
 ## Models
 
@@ -81,8 +84,12 @@ The model pickers start with a shortlist with prices and notes from a small
 Finnish/English test (one speaker, so treat it as a rough guide), and you can type to
 search everything OpenRouter offers.
 
-- `microsoft/mai-transcribe-2`, the default: fast and cheap, good on Finnish, masks profanity
-- `elevenlabs/scribe-v2`: the most accurate in that test, keeps profanity
+- `microsoft/mai-transcribe-2.5`, the default: fast, $0.10 per hour, accurate enough
+  that cleanup is usually unnecessary; masks profanity
+- `elevenlabs/scribe-v2`: the most accurate, about twice the price; a good backup when
+  Microsoft's endpoint doesn't answer; keeps profanity
+- `openai/whisper-large-v3`: about a third of the price, but noticeably less
+  accurate and it ignores key terms, so use it with cleanup on
 
 `whisperer models` lists them in the terminal.
 

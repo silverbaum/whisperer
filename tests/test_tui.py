@@ -15,7 +15,7 @@ from whisperer.tui.pickers import MicPicker, ModelPicker
 from whisperer.tui.settings import SettingsScreen
 from whisperer.tui.widgets import StateView
 
-STT = [ModelInfo("microsoft/mai-transcribe-2", price="$0.10/h", curated=True, default=True),
+STT = [ModelInfo("microsoft/mai-transcribe-2.5", price="$0.10/h", curated=True, default=True),
        ModelInfo("elevenlabs/scribe-v2", price="$0.22/h", curated=True),
        ModelInfo("qwen/qwen3-asr-0.6b", price="$0.01/h")]
 CHAT = [ModelInfo("openai/gpt-6-luna", price="$0.10 in / $0.50 out per M", curated=True, default=True),
@@ -51,7 +51,7 @@ def make_app(fail_start=False, history_size=200, history=None, missing=None, **s
         holder["engine"] = FakeEngine(s, emit, fail_start)
         return holder["engine"]
 
-    s = Settings(model="microsoft/mai-transcribe-2", cleanup_model="openai/gpt-6-luna",
+    s = Settings(model="microsoft/mai-transcribe-2.5", cleanup_model="openai/gpt-6-luna",
                  history_size=history_size, **settings)
     holder["history"] = history or History(history_size)  # conftest points it at a temp file
     app = WhispererApp(
@@ -78,7 +78,7 @@ def dictation(**kw):
 async def test_mount_shows_settings_and_idle_hint():
     app, _, holder = make_app(hotkey="<cmd>+<shift>+e")
     async with app.run_test(size=(110, 32)):
-        assert "microsoft/mai-transcribe-2" in row(app, "model")
+        assert "microsoft/mai-transcribe-2.5" in row(app, "model")
         assert "Cleanup off" in row(app, "cleanup")
         assert "system default" in row(app, "mic")
         assert "cmd+shift+e" in row(app, "hotkey")
@@ -107,7 +107,7 @@ async def test_engine_events_drive_state_history_and_costs():
         assert state.mode == "recording"
         holder["engine"].recording = False
         emit(RecordingStopped(1.0, True))
-        emit(PhaseChanged(Phase.TRANSCRIBING, "microsoft/mai-transcribe-2"))
+        emit(PhaseChanged(Phase.TRANSCRIBING, "microsoft/mai-transcribe-2.5"))
         assert state.mode == "working" and "transcribing with microsoft" in state.label
         emit(PhaseChanged(Phase.CLEANING, "openai/gpt-6-luna"))
         assert "cleaning up" in state.label
@@ -153,7 +153,7 @@ async def test_model_picker_arrow_keys_and_escape():
         await pilot.pause()
         await pilot.press("escape")
         await pilot.pause()
-        assert saved == [] and app.settings.model == "microsoft/mai-transcribe-2"
+        assert saved == [] and app.settings.model == "microsoft/mai-transcribe-2.5"
         await pilot.press("m")
         await pilot.pause()
         await pilot.press("down", "enter")  # second shortlist entry
