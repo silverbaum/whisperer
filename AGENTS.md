@@ -146,6 +146,8 @@ cleanup for the session without saving.
 and asks for a reference transcript (drafted by `draft_model`, kept separate from
 `model` to avoid bias). Nothing is written until you answer: Enter keeps the draft as
 reference, typed text replaces it, `-` saves the audio only, `x` deletes the clip.
+`d` at the "Enter to record" prompt switches the microphone for that session
+(`-d NAME` / `--choose-device` at launch also work); the config is not changed.
 Alternatively use `--save-dir` and rename the corrected `*.draft.txt` to
 `*.txt`. `whisperer bench [FILES|DIRS] [-m MODEL ...] [--keyterms-ab] [--workers N]`
 prints transcript, latency, WER and cost. WER ignores case, punctuation and

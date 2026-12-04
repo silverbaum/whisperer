@@ -186,10 +186,15 @@ def cmd_record(args: argparse.Namespace) -> int:
     out: Path = args.dir
     rec = Recorder()
     print(f"Input: {device_label(device)}\nSaving to {out}\nDrafts by {args.draft_model}: correct them to "
-          "exactly what you said.\nEnter starts, Enter stops. Ctrl+C to quit.\n")
+          "exactly what you said.\nEnter starts, Enter stops, 'd' changes the microphone. Ctrl+C to quit.\n")
     try:
         while True:
-            input("▶ Enter to record… ")
+            if input("▶ Enter to record, 'd' + Enter changes the microphone… ").strip().lower() == "d":
+                from .devices import choose_interactive
+
+                device = choose_interactive(device) or device
+                print(f"Input: {device_label(device)} (this session only)\n")
+                continue
             rec.device = resolve_device(device)
             rec.start()
             input("● recording — Enter to stop ")
