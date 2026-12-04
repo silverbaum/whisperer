@@ -17,8 +17,8 @@ BENCH_MODELS = [
     "microsoft/azure-llm-speech",
     "microsoft/mai-transcribe-2.5",
     "elevenlabs/scribe-v2",
-    "openai/whisper-large-v3",
-    "x-ai/grok-stt-2.0",
+    "nvidia/parakeet-tdt-0.6b-v3",
+    "openai/whisper-large-v3-turbo",
     "openai/gpt-transcribe",
     "assemblyai/universal-3-6-pro",
 ]

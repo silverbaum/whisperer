@@ -134,7 +134,18 @@ Cleanup bench (Dec 2026, new prompt; 26 short checks, 5 long dictations graded 1
 meaning by Claude Sonnet 5.5): DeepSeek V4.1 Flash (off) 25/26, 4.8, $0.04/1000;
 Luna (low) 26/26, 4.6, $0.07; Qwen 3.7 Flash (off) 26/26, 4.4, $0.02; Haiku 5.5 (off)
 24/26, 4.4, $0.10; Nova Micro 20/26, 3.6 (translates, obeys dictated requests);
-Ministral 3B/8B/14B 20–22/26, 2.3–2.9.
+Ministral 3B/8B/14B 20–22/26, 2.3–2.9. Open-weight rerun with throughput on long
+dictations: DeepSeek V4.1 Flash 4.8, ~150 tok/s; Gemma 4 26B-A4B 4.2, ~240 tok/s;
+Qwen4 35B-A3B 4.5 but misses self-corrections; Gemma 4 31B 4.2; gpt-oss 20B/120B
+17–21/26; Mistral Small 3.2 39 tok/s (over the 6 s timeout); GLM 5.3 Flash can't turn
+thinking off. On Parakeet transcripts only Luna repaired misheard Finnish (WER 51% →
+32%); the open models stayed at 45–52%.
+
+STT bench (Dec 2026, 11 clips, 6 EN / 5 FI): Scribe v2 13%, MAI 2/2.5 14%, Parakeet v3
+25% (EN 3%, FI 51%), Whisper large-v3 and turbo 25–30%, Muse Voice 25%, Parakeet Ultra
+27%, Nemotron 3.5 / Qwen3 ASR 1.7B / Fish free / Grok STT 2.0 32–34%, Voxtral and the
+0.6B models 38–50%. Whisper turbo translated one mixed EN/FI clip. MAI 2.5's $0.10/h is
+promotional.
 
 **Key terms.** From `keyterms.txt` (`#` comments), the `keyterms` config list and
 `--keyterm`/`--keyterms-file`. Sent to STT as `keyterms`; if a provider answers 400,

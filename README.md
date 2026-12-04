@@ -89,8 +89,13 @@ search everything OpenRouter offers.
   that cleanup is usually unnecessary; masks profanity
 - `elevenlabs/scribe-v2`: the most accurate, about twice the price; a good backup when
   Microsoft's endpoint doesn't answer; keeps profanity
-- `openai/whisper-large-v3`: about a third of the price, but noticeably less
-  accurate and it ignores key terms, so use it with cleanup on
+- `nvidia/parakeet-tdt-0.6b-v3`: $0.06 per hour; English almost as good as Scribe,
+  other languages much weaker, so turn cleanup on; ignores key terms
+- `openai/whisper-large-v3-turbo`: $0.01 per hour, the cheapest usable one. It needs
+  cleanup, ignores key terms, and can translate when you mix languages in one clip
+
+MAI 2.5's price is promotional; if it goes up, Parakeet with cleanup is the cheap
+alternative and Scribe the accurate one.
 
 `whisperer models` lists them in the terminal.
 

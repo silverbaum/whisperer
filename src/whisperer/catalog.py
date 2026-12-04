@@ -27,16 +27,20 @@ MAX_AGE = 24 * 3600
 # (model id, note). Order is display order.
 CURATED: dict[str, list[tuple[str, str]]] = {
     "stt": [
-        ("microsoft/mai-transcribe-2.5", "accurate enough to skip cleanup (17% WER) · fast · masks profanity"),
-        ("elevenlabs/scribe-v2", "most accurate (15% WER) · use when MAI doesn't answer · keeps profanity"),
-        ("openai/whisper-large-v3", "cheapest usable (32% WER) · turn cleanup on · ignores key terms"),
+        ("microsoft/mai-transcribe-2.5", "accurate enough to skip cleanup (14% WER) · fast · masks profanity"),
+        ("elevenlabs/scribe-v2", "most accurate (13% WER) · use when MAI doesn't answer · keeps profanity"),
+        ("nvidia/parakeet-tdt-0.6b-v3", "cheap (25% WER) · English as good as Scribe, Finnish weak: "
+                                        "use Luna cleanup · ignores key terms"),
+        ("openai/whisper-large-v3-turbo", "dirt cheap (25% WER) · needs cleanup · may translate "
+                                          "mixed-language speech · ignores key terms"),
     ],
     "cleanup": [
-        ("openai/gpt-6-luna", "26/26 · meaning 4.6/5 on long dictations · ~0.9 s · $0.07 per 1000"),
-        ("deepseek/deepseek-v4.1-flash-1017", "25/26 · best meaning, 4.8/5 · ~0.9 s · $0.04 per 1000"),
-        ("qwen/qwen3.7-flash", "26/26 · meaning 4.4/5 · ~0.8 s · cheapest good one, $0.02 per 1000"),
-        ("anthropic/claude-haiku-5.5", "24/26 · meaning 4.4/5 · ~0.7 s · $0.10 per 1000"),
-        ("mistralai/ministral-3b-2512", "22/26 · loses meaning on long dictations · $0.015 per 1000"),
+        ("openai/gpt-6-luna", "26/26 · meaning 4.5/5 · ~120 tok/s · the only one that also repairs "
+                              "misheard Finnish · $0.08 per 1000"),
+        ("deepseek/deepseek-v4.1-flash-1017", "open · 26/26 · best meaning, 4.8/5 · ~150 tok/s · $0.04 per 1000"),
+        ("google/gemma-4-26b-a4b-it", "open · 25/26 · meaning 4.2/5 · fastest, ~240 tok/s · $0.04 per 1000"),
+        ("qwen/qwen3.7-flash", "26/26 · meaning 4.4/5 · cheapest good one, $0.02 per 1000"),
+        ("anthropic/claude-haiku-5.5", "24/26 · meaning 4.4/5 · $0.10 per 1000"),
     ],
 }
 DEFAULTS = {"stt": DEFAULT_MODEL, "cleanup": DEFAULT_CLEANUP_MODEL}
