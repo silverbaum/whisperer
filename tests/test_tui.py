@@ -520,3 +520,24 @@ async def test_escape_stops_the_dictation_in_progress():
     async with app.run_test(size=(110, 40)) as pilot:
         await pilot.press("escape")
         assert getattr(holder["engine"], "cancelled", False)
+
+
+async def test_keyterms_switch_off_saves_config_and_shows_in_panel():
+    from textual.widgets import Switch
+
+    from whisperer import config
+
+    config.KEYTERMS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    config.KEYTERMS_FILE.write_text("Kvasir\n")
+    app, saved, _ = make_app(keyterms=["Kvasir"])
+    async with app.run_test(size=(110, 44)) as pilot:
+        await pilot.press("k")
+        await pilot.pause()
+        app.screen.query_one("#enabled", Switch).value = False
+        await pilot.pause()
+        assert "Off: not sent" in str(app.screen.query_one("#state").render())
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert app.settings.use_keyterms is False and ("use_keyterms", False) in saved
+        assert "off (1 term kept)" in row(app, "keyterms")
+        assert config.KEYTERMS_FILE.read_text() == "Kvasir\n"

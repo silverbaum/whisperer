@@ -354,3 +354,21 @@ def test_cancel_during_slow_transcription_drops_result_and_frees_worker():
     assert not old.is_alive()  # the abandoned worker exits instead of taking more jobs
     assert f.inserted == [("fresh text", "paste")]
     assert [d.text for d in f.of(Dictation)] == ["fresh text"]
+
+
+def test_keyterms_switch_off_sends_none_anywhere():
+    f = Fakes()
+    f.engine(keyterms=["Kvasir"], use_keyterms=False, cleanup=True).process(b"WAV", seconds=1.0)
+    assert f.transcribe_calls[0]["keyterms"] == [] and f.cleanup_calls[0]["keyterms"] == []
+    f = Fakes()
+    f.engine(keyterms=["Kvasir"], cleanup=True).process(b"WAV", seconds=1.0)
+    assert f.transcribe_calls[0]["keyterms"] == ["Kvasir"] and f.cleanup_calls[0]["keyterms"] == ["Kvasir"]
+
+
+def test_warns_when_model_rejects_keyterms():
+    f = Fakes()
+    f.transcribe = lambda audio, **kw: Result("hello", {}, keyterms_dropped=True)
+    d = f.engine(keyterms=["Kvasir"]).process(b"WAV", seconds=1.0)
+    assert d.text == "hello"
+    warn = [n for n in f.of(Notice) if n.level == "warn"]
+    assert len(warn) == 1 and "doesn't accept key terms" in warn[0].message and "off" in warn[0].message

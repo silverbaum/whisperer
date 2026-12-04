@@ -48,6 +48,7 @@ OPTIONS: dict[str, Option] = {
     "sounds": Option(bool, True, "play start/stop/error sounds"),
     "save_dir": Option(str, None, "keep every dictated clip here, with <clip>.draft.txt"),
     "keyterms": Option(list, [], "vocabulary hints, merged with keyterms.txt"),
+    "use_keyterms": Option(bool, True, "send key terms to the transcription model (if it accepts them) and to cleanup"),
     "prompt": Option(str, None, "free-text context hint for models that support it"),
     "draft_model": Option(str, DRAFT_MODEL, "model that pre-fills `whisperer record` references"),
     "cleanup": Option(bool, False, "tidy transcripts with an LLM before inserting (adds ~1-2s)"),

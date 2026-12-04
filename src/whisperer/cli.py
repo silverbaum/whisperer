@@ -30,7 +30,9 @@ from .plain import PlainUI, log
 
 def keyterms_from(args: argparse.Namespace) -> list[str]:
     terms = load_keyterms(args.keyterm, args.keyterms_file, resolve("keyterms")[0])
-    if terms:
+    if terms and not args.use_keyterms:
+        log(f"{len(terms)} keyterms loaded but switched off (config `use_keyterms`)")
+    elif terms:
         log(f"{len(terms)} keyterms loaded")
     return terms
 
@@ -185,6 +187,7 @@ def cmd_record(args: argparse.Namespace) -> int:
     from .recorder import Recorder
 
     keyterms = keyterms_from(args)
+    keyterms = keyterms if args.use_keyterms else []
     device = pick_device(args)
     out: Path = args.dir
     rec = Recorder()
@@ -239,6 +242,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         return 1
     models = args.model or resolve("bench_models")[0]
     keyterms = keyterms_from(args)
+    keyterms = keyterms if args.use_keyterms else []
     if args.keyterms_ab and not (keyterms or args.prompt):
         log("--keyterms-ab needs keyterms or --prompt")
         return 1
@@ -482,6 +486,8 @@ def build_parser() -> argparse.ArgumentParser:
     hints.add_argument("--keyterms-file", type=Path, default=None,
                        help=f"one keyterm per line (default {KEYTERMS_FILE}, used if it exists)")
     hints.add_argument("--prompt", default=d("prompt"), help=h("prompt"))
+    hints.add_argument("--use-keyterms", action=argparse.BooleanOptionalAction, default=d("use_keyterms"),
+                       help=h("use_keyterms"))
 
     single = argparse.ArgumentParser(add_help=False, parents=[hints])
     single.add_argument("-m", "--model", default=d("model"), help=h("model"))

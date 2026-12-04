@@ -149,7 +149,8 @@ promotional.
 
 **Key terms.** From `keyterms.txt` (`#` comments), the `keyterms` config list and
 `--keyterm`/`--keyterms-file`. Sent to STT as `keyterms`; if a provider answers 400,
-whisperer retries without them and says so. `whisperer keyterms [list|edit|path]`.
+whisperer retries without them and warns each time. `use_keyterms` (switch on the key
+terms screen, `--no-use-keyterms`) turns them off for both STT and cleanup. `whisperer keyterms [list|edit|path]`.
 Whisper and Parakeet models reject key terms. A/B with synthetic EN/FI clips and four invented names: MAI 2, MAI 2.5, Scribe v2,
 Azure LLM Speech and AssemblyAI Universal all went from 1–4/5 to 5/5.
 

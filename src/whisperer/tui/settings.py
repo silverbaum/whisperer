@@ -90,17 +90,18 @@ class SettingsScreen(ModalScreen):
 
     def _keyterms_label(self) -> str:
         n = len(self.s.keyterms)
-        return f"{n} term{'s' * (n != 1)} · edit…"
+        state = "" if self.s.use_keyterms else "off, "
+        return f"{state}{n} term{'s' * (n != 1)} · edit…"
 
     @on(Button.Pressed, "#edit-keyterms")
     def _edit_keyterms(self) -> None:
         from .keyterms import KeytermsScreen
 
-        def done(changed: bool | None) -> None:
-            if changed and hasattr(self.app, "reload_keyterms"):
-                self.app.reload_keyterms()  # saved straight to keyterms.txt, not on Settings save
+        def done(result) -> None:
+            if hasattr(self.app, "keyterms_edited"):
+                self.app.keyterms_edited(result)  # applied now, not on Settings save
             self.query_one("#edit-keyterms", Button).label = self._keyterms_label()
-        self.app.push_screen(KeytermsScreen(), done)
+        self.app.push_screen(KeytermsScreen(enabled=self.s.use_keyterms), done)
 
     def _guide_label(self) -> str:
         g = self.guide

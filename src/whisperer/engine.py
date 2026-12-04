@@ -54,6 +54,7 @@ class Settings:
     model: str
     language: str | None = None
     keyterms: list[str] = field(default_factory=list)
+    use_keyterms: bool = True
     prompt: str | None = None
     cleanup: bool = False
     cleanup_model: str = ""
@@ -69,6 +70,9 @@ class Settings:
     hotkey: str = "<ctrl>+<alt>+<space>"
     mode: str = "toggle"
     history_size: int = 200  # used by the front ends, not the engine
+
+    def active_keyterms(self) -> list[str]:
+        return self.keyterms if self.use_keyterms else []
 
     def guide(self) -> str | None:
         """The guide text sent with cleanup, or None when switched off."""
@@ -402,8 +406,8 @@ class Engine:
                  insert: bool) -> Dictation | None:
         self._emit(PhaseChanged(Phase.TRANSCRIBING, s.model))
         try:
-            res = self._transcribe(audio, model=s.model, audio_format=audio_format,
-                                   language=s.language, keyterms=s.keyterms, prompt=s.prompt)
+            res = self._transcribe(audio, model=s.model, audio_format=audio_format, language=s.language,
+                                   keyterms=s.active_keyterms(), prompt=s.prompt)
         except TranscriptionError as e:
             self._emit(Notice(f"transcription failed: {e}", "error"))
             self._sound("error", s.sounds)
@@ -411,7 +415,12 @@ class Engine:
         if self._stale():
             return None
         if res.keyterms_dropped:
-            self._emit(Notice(f"{s.model} rejected keyterms/prompt; transcribed without them", "warn"))
+            if s.active_keyterms():
+                msg = (f"{s.model} doesn't accept key terms; transcribed without them. "
+                       "Turn key terms off (k) to skip the retry.")
+            else:
+                msg = f"{s.model} doesn't accept the prompt hint; transcribed without it"
+            self._emit(Notice(msg, "warn"))
         if s.save_dir and audio_format == "wav":
             clip = save_clip(Path(s.save_dir), audio)
             clip.with_suffix(".draft.txt").write_text(res.text + "\n")
@@ -423,7 +432,7 @@ class Engine:
         if s.cleanup:
             self._emit(PhaseChanged(Phase.CLEANING, s.cleanup_model))
             usage: dict = {}
-            text, problem = self._cleanup(res.text, model=s.cleanup_model, keyterms=s.keyterms,
+            text, problem = self._cleanup(res.text, model=s.cleanup_model, keyterms=s.active_keyterms(),
                                           instructions=s.cleanup_instructions, guide=s.guide(),
                                           reasoning=s.cleanup_reasoning, usage=usage)
             if problem:

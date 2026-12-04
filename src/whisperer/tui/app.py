@@ -182,6 +182,8 @@ class WhispererApp(App):
         q("#row-mic", SettingRow).show("Mic", self._device_label(s.device), "d change")
         n = len(s.keyterms)
         terms = f"{n} term{'s' * (n != 1)}: " + ", ".join(s.keyterms) if n else "none"
+        if n and not s.use_keyterms:
+            terms = f"off ({n} term{'s' * (n != 1)} kept)"
         if len(terms) > 50:
             terms = terms[:49] + "…"
         q("#row-keyterms", SettingRow).show("Terms", terms, "k edit")
@@ -383,10 +385,16 @@ class WhispererApp(App):
         self.push_screen(MicPicker(self.settings.device, list_inputs=self._list_inputs), chosen)
 
     def action_edit_keyterms(self) -> None:
-        def done(changed: bool | None) -> None:
-            if changed:
-                self.reload_keyterms()
-        self.push_screen(KeytermsScreen(), done)
+        self.push_screen(KeytermsScreen(enabled=self.settings.use_keyterms), self.keyterms_edited)
+
+    def keyterms_edited(self, result) -> None:
+        """Apply a KeytermsResult: the file is already saved, the switch goes to config."""
+        if result is None:
+            return
+        if result.enabled != self.settings.use_keyterms:
+            self._apply("use_keyterms", result.enabled, f"Key terms {'on' if result.enabled else 'off'}")
+        if result.file_changed:
+            self.reload_keyterms()
 
     def reload_keyterms(self) -> None:
         """Re-read keyterms.txt plus the config list; used from the next dictation."""

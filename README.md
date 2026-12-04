@@ -69,7 +69,9 @@ The keys are listed on screen; the main ones:
 
 **Key terms** make a big difference for names. In a test with made-up names, every
 model that supports them got them all right with key terms and missed some without. They're saved in
-`~/.config/whisperer/keyterms.txt` if you'd rather edit the file.
+`~/.config/whisperer/keyterms.txt` if you'd rather edit the file. Whisper and Parakeet
+don't accept them: whisperer warns you, and the switch on the key terms screen turns
+them off.
 
 **Cleanup** is off by default, and with the default transcription model you
 usually won't need it. It's worth turning on with a cheaper, less accurate model like
