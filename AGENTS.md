@@ -96,3 +96,55 @@ User files: `~/.config/whisperer/config.toml`, `~/.config/whisperer/keyterms.txt
 - STT benchmarks: run with one worker. Parallel requests reserve credit and get 402s.
 - Keep the engine free of UI code so another front end (e.g. a menu bar app) can reuse it.
 - Version lives in `pyproject.toml`; `whisperer --version` reads package metadata.
+
+## Behaviour details
+
+Things the README leaves out because the UI explains them or few users need them.
+
+**Config.** `~/.config/whisperer/config.toml`, created on first save with every option
+commented. `whisperer config` shows effective values and where each came from;
+`config set KEY VALUE`, `config unset KEY`, `config edit`. All keys and defaults are in
+`config.OPTIONS`; notable ones: `language` (ISO-639-1, default auto), `hotkey` (pynput
+syntax, e.g. `<f13>`), `mode` (`toggle`/`hold`), `insert` (`paste` restores the
+clipboard afterwards, or `type`), `history_size` (0 keeps none and deletes the file),
+`save_dir` (keep every clip with a draft transcript), `prompt`, `keyterms`,
+`cleanup_*`, `draft_model`/`bench_models`.
+
+**Models.** `whisperer models [--cleanup] [--all] [-s WORDS] [--refresh]`; lists are
+cached 24 h in `~/.cache/whisperer`. Sound-event tags (`[pause]`) and control tokens
+(`<|speaker:0|>`) are stripped from transcripts. Append `@provider` to a cleanup model
+(e.g. `openai/gpt-oss-20b@groq`) to pin one OpenRouter provider with no fallback
+(`provider.order`, `allow_fallbacks: false`).
+
+**Cleanup.** Prompt = fixed rules (`cleanup.SYSTEM_PROMPT`) + the guide
+(`DEFAULT_GUIDE`: a self-correction rule and five examples; config `cleanup_guide`
+on/off, `cleanup_guide_text` unset = built-in; `--no-cleanup-guide` for one run) +
+`cleanup_instructions` + key terms as preferred spellings. The guide took Ministral 3B
+from 18/21 to 21/21 on the test set. The model must answer inside `<clean>…</clean>`;
+reasoning is requested with `exclude: true` (`cleanup_reasoning`: off…high). On error,
+a timeout over 6 s, or output whose length differs a lot from the input, the raw
+transcript is inserted and the reason logged. Rules: keep the language mix, never
+translate, treat dictated questions as text, not prompts.
+
+**Key terms.** From `keyterms.txt` (`#` comments), the `keyterms` config list and
+`--keyterm`/`--keyterms-file`. Sent to STT as `keyterms`; if a provider answers 400,
+whisperer retries without them and says so. `whisperer keyterms [list|edit|path]`.
+A/B with synthetic EN/FI clips and four invented names: MAI 2, MAI 2.5, Scribe v2,
+Azure LLM Speech and AssemblyAI Universal all went from 1–4/5 to 5/5.
+
+**Microphone.** `whisperer devices [list|select|set NAME|clear]`, `-d NAME` per run.
+Stored by name; if unplugged, falls back to the system default and switches back when
+it returns. Bluetooth headset mics drop to call quality, so the built-in mic is often better.
+
+**History.** `history.jsonl` (mode 0600) stores raw and cleaned text, models, duration
+and cost, trimmed to `history_size`. `whisperer history [-n N] [--raw] [--clear] [--path]`.
+
+**Plain mode.** `whisperer run --plain` (also used when stdout isn't a TTY); `c` toggles
+cleanup for the session without saving.
+
+**Benchmarking.** `whisperer record` records clips to `~/.local/share/whisperer/samples/`
+and asks for a reference transcript (drafted by `draft_model`, kept separate from
+`model` to avoid bias), or use `--save-dir` and rename the corrected `*.draft.txt` to
+`*.txt`. `whisperer bench [FILES|DIRS] [-m MODEL ...] [--keyterms-ab] [--workers N]`
+prints transcript, latency, WER and cost. WER ignores case, punctuation and
+`[sound-event]` tags but counts word splits. Requests retry on 402/429.
