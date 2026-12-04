@@ -37,6 +37,10 @@ class FakeEngine:
     def shutdown(self):
         self.stopped = True
 
+    def cancel(self):
+        self.cancelled = True
+        return True
+
     def restart_listener(self):
         if self.fail_restart:
             raise ValueError("unknown key 'nope'")
@@ -509,3 +513,10 @@ async def test_keyterms_reachable_from_settings_and_cancel_keeps_file():
         await pilot.pause()
         assert isinstance(app.screen, SettingsScreen)
         assert config.KEYTERMS_FILE.read_text() == "Hexbloom\n"
+
+
+async def test_escape_stops_the_dictation_in_progress():
+    app, saved, holder = make_app()
+    async with app.run_test(size=(110, 40)) as pilot:
+        await pilot.press("escape")
+        assert getattr(holder["engine"], "cancelled", False)

@@ -63,6 +63,7 @@ class WhispererApp(App):
     #permissions { height: auto; padding: 0 1; background: $warning 15%; color: $warning; }
     """
     BINDINGS = [
+        Binding("escape", "stop", "Stop", show=False),  # the status line says so while busy
         Binding("m", "pick_model", "Model"),
         Binding("c", "toggle_cleanup", "Cleanup on/off"),
         Binding("C", "pick_cleanup_model", "Cleanup model", key_display="shift+c"),
@@ -331,6 +332,11 @@ class WhispererApp(App):
             self.notify(event.message, severity=severity, timeout=8 if severity != "information" else 4)
 
     # ------------------------------------------------------------ actions
+
+    def action_stop(self) -> None:
+        """Esc: abandon the recording or the transcription in progress."""
+        if self.engine is not None:
+            self.engine.cancel()
 
     def _apply(self, key: str, value, label: str | None = None) -> None:
         setattr(self.settings, key, value)

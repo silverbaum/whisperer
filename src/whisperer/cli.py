@@ -140,7 +140,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     ui.level = lambda: engine.level
 
     def on_key(ch: str) -> None:
-        if ch.lower() == "c":
+        if ch.lower() == "s" or ch == "\x1b":
+            if not engine.cancel():
+                log("nothing to stop")
+        elif ch.lower() == "c":
             settings.cleanup = not settings.cleanup  # applies from the next dictation
             log(f"cleanup {'on (' + settings.cleanup_model + ')' if settings.cleanup else 'off'} for this session")
 
@@ -150,7 +153,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     log(f"input: {device_label(settings.device)}")
     log(f"ready — hotkey {settings.hotkey} ({how})\nModel: {settings.model}"
         + (f", cleanup {settings.cleanup_model} ({settings.cleanup_reasoning})" if settings.cleanup else "")
-        + ".\nPress c to toggle cleanup, Ctrl+C to quit.")
+        + ".\nPress c to toggle cleanup, s to stop a recording or transcription, Ctrl+C to quit.")
     try:
         engine.wait()
     except KeyboardInterrupt:

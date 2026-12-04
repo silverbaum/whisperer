@@ -198,7 +198,7 @@ class Engine:
         sound=play,
     ) -> None:
         self.settings = settings
-        self._emit = on_event
+        self._emit_raw = on_event
         self._transcribe = transcribe
         self._cleanup = cleanup
         self._insert = insert
@@ -211,6 +211,19 @@ class Engine:
         self._listener = None
         self._worker: threading.Thread | None = None
         self.session_cost = 0.0
+        # cancel() bumps the generation; a worker still waiting on a request
+        # from an older generation drops its result and exits.
+        self._gen = 0
+        self._busy = False  # the worker is processing a recording
+        self._local = threading.local()
+
+    def _stale(self) -> bool:
+        gen = getattr(self._local, "gen", None)
+        return gen is not None and gen != self._gen
+
+    def _emit(self, event: Event) -> None:
+        if not self._stale():
+            self._emit_raw(event)
 
     @property
     def _recorder(self):
@@ -247,8 +260,40 @@ class Engine:
 
     def start_worker(self) -> None:
         if self._worker is None:
-            self._worker = threading.Thread(target=self._work, daemon=True, name="whisperer-worker")
+            self._worker = threading.Thread(target=self._work, args=(self._gen,), daemon=True,
+                                            name="whisperer-worker")
             self._worker.start()
+
+    def cancel(self) -> bool:
+        """Stop everything in flight: discard the recording, queued recordings
+        and the result of a running transcription or cleanup (the request may
+        still finish in the background, but nothing is inserted or saved).
+        Returns True if there was something to stop."""
+        stopped = False
+        with self._lock:
+            if self._recorder_obj is not None and self._recorder.recording:
+                self._recorder.stop()
+                stopped = True
+        while True:
+            try:
+                self._jobs.get_nowait()
+                self._jobs.task_done()
+                stopped = True
+            except queue.Empty:
+                break
+        if self._busy:
+            stopped = True
+            self._gen += 1
+            self._busy = False
+            self._jobs.task_done()  # the abandoned job; its worker won't count it again
+            if self._worker is not None:
+                self._worker = None  # the old one exits after its request returns
+                self.start_worker()
+        if stopped:
+            self._sound("stop", self.settings.sounds)
+            self._emit(Notice("stopped; nothing inserted", "info"))
+            self._emit(PhaseChanged(Phase.IDLE))
+        return stopped
 
     def wait(self) -> None:
         """Block until the hotkey listener stops (Ctrl+C raises here)."""
@@ -324,16 +369,24 @@ class Engine:
 
     # ------------------------------------------------------------ processing
 
-    def _work(self) -> None:
-        while True:
+    def _work(self, gen: int) -> None:
+        self._local.gen = gen
+        while not self._stale():
             wav, seconds = self._jobs.get()
+            if self._stale():  # cancelled while waiting: hand the job to the new worker
+                self._jobs.put((wav, seconds))
+                self._jobs.task_done()
+                return
+            self._busy = True
             try:
                 self.process(wav, seconds=seconds)
             except Exception as e:  # never let one bad job kill the worker
                 self._emit(Notice(f"unexpected error: {e}", "error"))
                 self._emit(PhaseChanged(Phase.IDLE))
             finally:
-                self._jobs.task_done()
+                if not self._stale():  # if stale, cancel() already marked the job done
+                    self._busy = False
+                    self._jobs.task_done()
 
     def process(self, audio: bytes, *, seconds: float = 0.0, audio_format: str = "wav",
                 insert: bool = True) -> Dictation | None:
@@ -355,6 +408,8 @@ class Engine:
             self._emit(Notice(f"transcription failed: {e}", "error"))
             self._sound("error", s.sounds)
             return None
+        if self._stale():
+            return None
         if res.keyterms_dropped:
             self._emit(Notice(f"{s.model} rejected keyterms/prompt; transcribed without them", "warn"))
         if s.save_dir and audio_format == "wav":
@@ -375,6 +430,8 @@ class Engine:
                 self._emit(Notice(f"cleanup {problem}; using raw transcript", "warn"))
             cleanup_cost = usage_cost(usage)
 
+        if self._stale():
+            return None
         inserted = False
         if insert:
             from .permissions import NeedsPermission

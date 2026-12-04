@@ -75,10 +75,12 @@ class StateView(Widget):
         if self.mode == "recording":
             dot = "●" if int(t * 2) % 2 == 0 else "○"
             return Text.assemble((dot, "bold red"), f" recording {t:4.1f}s  ",
-                                 ("│", "dim"), ("".join(self._history), "red"), ("│", "dim"))
+                                 ("│", "dim"), ("".join(self._history), "red"), ("│", "dim"),
+                                 ("   esc discards", "dim"))
         if self.mode == "working":
             ch = SPINNER[int(t * 15) % len(SPINNER)]
-            return Text.assemble((ch, "bold cyan"), f" {self.label} ", (f"{t:.1f}s", "dim"))
+            return Text.assemble((ch, "bold cyan"), f" {self.label} ", (f"{t:.1f}s", "dim"),
+                                 ("   esc stops", "dim"))
         return Text(self.hint, style="dim")
 
 

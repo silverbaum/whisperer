@@ -312,3 +312,45 @@ def test_quiet_but_real_audio_is_transcribed():
     e.toggle()
     e.wait_idle()
     assert len(f.transcribe_calls) == 1
+
+
+def test_cancel_while_recording_discards_it():
+    f = Fakes()
+    rec = FakeRecorder()
+    e = f.engine(recorder=rec)
+    e.start_worker()
+    e.start_recording()
+    assert e.cancel() is True
+    assert not rec.recording and f.transcribe_calls == [] and f.inserted == []
+    assert f.of(PhaseChanged)[-1].phase is Phase.IDLE
+    assert e.cancel() is False  # nothing left to stop
+
+
+def test_cancel_during_slow_transcription_drops_result_and_frees_worker():
+    f = Fakes()
+    release, started = threading.Event(), threading.Event()
+    calls = []
+
+    def slow_then_fast(audio, **kw):
+        calls.append(audio)
+        if len(calls) == 1:  # first request hangs, like an endpoint that never answers
+            started.set()
+            release.wait(5)
+            return Result("stale text", {"cost": 0.001})
+        return Result("fresh text", {"cost": 0.001})
+
+    e = f.engine()
+    e._transcribe = slow_then_fast
+    e.start_worker()
+    e._jobs.put((b"WAV1", 2.0))
+    assert started.wait(2)
+    old = e._worker
+    assert e.cancel() is True
+    e._jobs.put((b"WAV2", 2.0))  # the next dictation runs at once on a new worker
+    e.wait_idle()
+    assert f.inserted == [("fresh text", "paste")]
+    release.set()  # the abandoned request finally returns: nothing inserted or emitted
+    old.join(2)
+    assert not old.is_alive()  # the abandoned worker exits instead of taking more jobs
+    assert f.inserted == [("fresh text", "paste")]
+    assert [d.text for d in f.of(Dictation)] == ["fresh text"]
