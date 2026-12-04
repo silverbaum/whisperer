@@ -87,6 +87,7 @@ Accessibility, transcripts stay on the clipboard for ⌘V. A recording of pure s
 | `m` | transcription model (shortlist with prices; type to search every OpenRouter model) |
 | `c` / `shift+c` | cleanup on/off / cleanup model |
 | `d` | microphone |
+| `k` | key terms (names the model should spell exactly) |
 | `s` | settings: language, hotkey, toggle/hold, cleanup thinking, paste/type, sounds, history size |
 | `v` | show the full text of the selected transcript, cleaned and raw |
 | `enter` / `y` | copy the selected transcript (`r`: the raw transcript, before cleanup) |
@@ -204,13 +205,21 @@ Each entry stores the raw and cleaned text, models, duration and cost, and the f
 trimmed to `history_size`. `whisperer history [-n N] [--raw]` lists entries and
 `--clear` deletes them.
 
-## Keyterms
+## Key terms
 
-Put names and jargon one per line in `~/.config/whisperer/keyterms.txt` (`#` comments
-allowed). The `keyterms` config option and `--keyterm` add more. Provider support
-varies: if a provider rejects them with HTTP 400, whisperer retries without them.
-Some providers accept them but seem to ignore them. `bench --keyterms-ab` shows
-whether they help.
+Project names, people and jargon the transcription model should spell exactly. Press
+`k` in the dashboard (or Settings → Key terms) to edit them, one per line. They're
+saved to `~/.config/whisperer/keyterms.txt` (`#` comments allowed), so you can also edit
+that file directly: `whisperer keyterms edit` opens it in `$EDITOR`, and the editor
+screen has an "Open in $EDITOR" button. `whisperer keyterms` lists the terms in use.
+The `keyterms` config list and `--keyterm` add more for one run.
+
+Terms go to the transcription model as `keyterms` hints and to cleanup as preferred
+spellings. In a test with synthetic speech containing four made-up names (English
+and Finnish), every shortlisted model (MAI 2, MAI 2.5, Scribe v2, Azure LLM Speech,
+AssemblyAI Universal) got 5/5 right with key terms, against 1–4 without. If a provider
+rejects them with HTTP 400, whisperer retries without them and says so.
+`bench --keyterms-ab` compares results on your own clips.
 
 ## Benchmarking
 
@@ -234,6 +243,7 @@ whisperer [run] [--plain] [-m MODEL] [-k HOTKEY] [--mode toggle|hold] [--insert 
 whisperer setup
 whisperer update | --version
 whisperer key [status|set|delete]
+whisperer keyterms [list|edit|path]
 whisperer models [--cleanup] [--all] [-s WORDS] [--refresh]
 whisperer history [-n N] [--raw] [--clear] [--path]
 whisperer devices [list|select|set NAME|clear]

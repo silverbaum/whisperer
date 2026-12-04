@@ -52,6 +52,8 @@ class SettingsScreen(ModalScreen):
                 yield Label("Cleanup thinking")
                 yield Select([(r, r) for r in REASONING], value=s.cleanup_reasoning,
                              allow_blank=False, id="cleanup_reasoning")
+                yield Label("Key terms")
+                yield Button(self._keyterms_label(), id="edit-keyterms")
                 yield Label("Cleanup guide")
                 yield Button(self._guide_label(), id="edit-guide")
                 yield Label("Insert text by")
@@ -85,6 +87,20 @@ class SettingsScreen(ModalScreen):
             "cleanup_guide": self.guide.enabled,
             "cleanup_guide_text": self.guide.text,
         }
+
+    def _keyterms_label(self) -> str:
+        n = len(self.s.keyterms)
+        return f"{n} term{'s' * (n != 1)} · edit…"
+
+    @on(Button.Pressed, "#edit-keyterms")
+    def _edit_keyterms(self) -> None:
+        from .keyterms import KeytermsScreen
+
+        def done(changed: bool | None) -> None:
+            if changed and hasattr(self.app, "reload_keyterms"):
+                self.app.reload_keyterms()  # saved straight to keyterms.txt, not on Settings save
+            self.query_one("#edit-keyterms", Button).label = self._keyterms_label()
+        self.app.push_screen(KeytermsScreen(), done)
 
     def _guide_label(self) -> str:
         g = self.guide

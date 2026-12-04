@@ -460,3 +460,49 @@ async def test_show_more_opens_full_text_and_copies():
         await pilot.press("escape")
         await pilot.pause()
         assert not isinstance(app.screen, FullTextScreen)
+
+
+async def test_keyterms_editor_saves_file_and_updates_settings():
+    from textual.widgets import TextArea
+
+    from whisperer import config
+    from whisperer.tui.keyterms import KeytermsScreen
+
+    app, _, _ = make_app()
+    async with app.run_test(size=(110, 44)) as pilot:
+        await pilot.pause()
+        assert "Terms" in row(app, "keyterms") and "none" in row(app, "keyterms")
+        await pilot.press("k")
+        await pilot.pause()
+        editor = app.screen
+        assert isinstance(editor, KeytermsScreen) and "# whisperer key terms" in editor.query_one(TextArea).text
+        editor.query_one(TextArea).text = "# mine\nKvasir\nJyrki Väänänen  # a person\n"
+        await pilot.pause()
+        assert "2 terms" in str(editor.query_one("#count").render())
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert config.KEYTERMS_FILE.read_text() == "# mine\nKvasir\nJyrki Väänänen  # a person\n"
+        assert app.settings.keyterms == ["Kvasir", "Jyrki Väänänen"]
+        assert "2 terms: Kvasir, Jyrki Väänänen" in row(app, "keyterms")
+
+
+async def test_keyterms_reachable_from_settings_and_cancel_keeps_file():
+    from textual.widgets import TextArea
+
+    from whisperer import config
+    from whisperer.tui.keyterms import KeytermsScreen
+
+    config.KEYTERMS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    config.KEYTERMS_FILE.write_text("Hexbloom\n")
+    app, _, _ = make_app()
+    async with app.run_test(size=(110, 44)) as pilot:
+        await pilot.press("s")
+        await pilot.pause()
+        await pilot.click("#edit-keyterms")
+        await pilot.pause()
+        assert isinstance(app.screen, KeytermsScreen)
+        app.screen.query_one(TextArea).text = "changed"
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(app.screen, SettingsScreen)
+        assert config.KEYTERMS_FILE.read_text() == "Hexbloom\n"

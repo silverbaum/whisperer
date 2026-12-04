@@ -403,6 +403,29 @@ def cmd_key(args: argparse.Namespace) -> int:
     return 0 if check.ok else 1
 
 
+def cmd_keyterms(args: argparse.Namespace) -> int:
+    from . import config
+    from .tui.keyterms import TEMPLATE, write_file
+
+    path = config.KEYTERMS_FILE
+    if args.action == "path":
+        print(path)
+        return 0
+    if args.action == "edit":
+        if not path.exists():
+            write_file(path, TEMPLATE)
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+        import shlex
+        return subprocess.run([*shlex.split(editor), str(path)]).returncode
+    terms = load_keyterms(None, None, resolve("keyterms")[0])
+    print(f"{len(terms)} key term{'s' * (len(terms) != 1)} (from {path} and config `keyterms`):")
+    for t in terms:
+        print(f"  {t}")
+    if not terms:
+        print("  none yet: `whisperer keyterms edit`, or press k in the dashboard")
+    return 0
+
+
 def is_uv_tool() -> bool:
     """Installed with `uv tool install` (lives under ~/.local/share/uv/tools)."""
     return f"{os.sep}uv{os.sep}tools{os.sep}" in sys.prefix + os.sep
@@ -535,12 +558,17 @@ def build_parser() -> argparse.ArgumentParser:
     ky.add_argument("action", nargs="?", choices=["status", "set", "delete"], default="status")
     ky.set_defaults(func=cmd_key)
 
+    kt = sub.add_parser("keyterms", help="list or edit key terms (names the model should spell exactly)")
+    kt.add_argument("action", nargs="?", choices=["list", "edit", "path"], default="list",
+                    help="list (default) | edit: open keyterms.txt in $EDITOR | path")
+    kt.set_defaults(func=cmd_keyterms)
+
     up = sub.add_parser("update", help="upgrade to the latest version (uv tool installs)")
     up.set_defaults(func=cmd_update)
     return p
 
 
-COMMANDS = {"run", "transcribe", "record", "bench", "devices", "config", "models", "key", "history", "setup", "update"}
+COMMANDS = {"run", "transcribe", "record", "bench", "devices", "config", "models", "key", "history", "setup", "update", "keyterms"}
 
 
 def main(argv: list[str] | None = None) -> int:

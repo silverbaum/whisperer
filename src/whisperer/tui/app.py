@@ -20,6 +20,7 @@ from ..history import Entry, History
 from ..engine import (Dictation, Engine, Event, Notice, Phase, PhaseChanged, RecordingStarted,
                       RecordingStopped, Settings)
 from .fulltext import FullTextScreen
+from .keyterms import KeytermsScreen
 from .onboarding import OnboardingScreen
 from .pickers import DEFAULT_ID, MicPicker, ModelPicker
 from .settings import SettingsScreen
@@ -66,6 +67,7 @@ class WhispererApp(App):
         Binding("c", "toggle_cleanup", "Cleanup on/off"),
         Binding("C", "pick_cleanup_model", "Cleanup model", key_display="shift+c"),
         Binding("d", "pick_mic", "Mic"),
+        Binding("k", "edit_keyterms", "Key terms", show=False),  # shown in the panel
         Binding("s", "settings", "Settings"),
         Binding("y", "copy", "Copy", show=False),  # listed in the History title
         Binding("r", "copy_raw", "Copy raw", show=False),
@@ -121,6 +123,7 @@ class WhispererApp(App):
             yield SettingRow(id="row-model")
             yield SettingRow(id="row-cleanup")
             yield SettingRow(id="row-mic")
+            yield SettingRow(id="row-keyterms")
             yield SettingRow(id="row-hotkey")
         yield StateView(id="state")
         yield Label("History", id="history-title")
@@ -176,6 +179,11 @@ class WhispererApp(App):
         cleanup = f"on · {s.cleanup_model} (thinking {s.cleanup_reasoning})" if s.cleanup else "off"
         q("#row-cleanup", SettingRow).show("Cleanup", cleanup, "c toggle · shift+c model")
         q("#row-mic", SettingRow).show("Mic", self._device_label(s.device), "d change")
+        n = len(s.keyterms)
+        terms = f"{n} term{'s' * (n != 1)}: " + ", ".join(s.keyterms) if n else "none"
+        if len(terms) > 50:
+            terms = terms[:49] + "…"
+        q("#row-keyterms", SettingRow).show("Terms", terms, "k edit")
         how = "hold while speaking" if s.mode == "hold" else "press to start, again to stop"
         q("#row-hotkey", SettingRow).show("Hotkey", f"{pretty_hotkey(s.hotkey)} ({how})", "s settings")
 
@@ -367,6 +375,20 @@ class WhispererApp(App):
             else:
                 self._apply("device", name, f"Microphone: {name}")
         self.push_screen(MicPicker(self.settings.device, list_inputs=self._list_inputs), chosen)
+
+    def action_edit_keyterms(self) -> None:
+        def done(changed: bool | None) -> None:
+            if changed:
+                self.reload_keyterms()
+        self.push_screen(KeytermsScreen(), done)
+
+    def reload_keyterms(self) -> None:
+        """Re-read keyterms.txt plus the config list; used from the next dictation."""
+        from ..config import load_keyterms, resolve
+        self.settings.keyterms = load_keyterms(None, None, resolve("keyterms")[0])
+        self.refresh_panel()
+        n = len(self.settings.keyterms)
+        self.notify(f"{n} key term{'s' * (n != 1)} in use", timeout=3)
 
     def _selected(self) -> Entry | None:
         table = self.query_one("#history", DataTable)
