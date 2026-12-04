@@ -104,8 +104,8 @@ class SettingsScreen(ModalScreen):
 
     def _guide_label(self) -> str:
         g = self.guide
-        state = "on" if g.enabled else "off"
-        return f"{state} · {'your own text' if g.text else 'built-in'} · edit…"
+        text = "your own text" if g.text else "built-in text"
+        return f"on, {text} · edit…" if g.enabled else f"off ({text} kept) · edit…"
 
     @on(Button.Pressed, "#edit-guide")
     def _edit_guide(self) -> None:

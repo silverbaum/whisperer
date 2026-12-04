@@ -229,12 +229,15 @@ async def test_guide_editor_toggles_edits_and_resets():
         guide = app.screen
         assert isinstance(guide, GuideScreen)
         assert guide.query_one("#text", TextArea).text == DEFAULT_GUIDE
+        assert "On:" in str(guide.query_one("#state").render())
         guide.query_one("#enabled", Switch).value = False
+        await pilot.pause()
+        assert "Off:" in str(guide.query_one("#state").render())
         guide.query_one("#text", TextArea).text = "Always write numbers as digits."
         await pilot.press("ctrl+s")
         await pilot.pause()
         assert isinstance(app.screen, SettingsScreen)
-        assert "off · your own text" in str(app.screen.query_one("#edit-guide").label)
+        assert "off (your own text kept)" in str(app.screen.query_one("#edit-guide").label)
         await pilot.press("ctrl+s")
         await pilot.pause()
         assert app.settings.cleanup_guide is False

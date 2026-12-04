@@ -32,7 +32,12 @@ class GuideScreen(ModalScreen):
     GuideScreen .help { width: 100%; color: $text-muted; margin: 1 0; }
     GuideScreen #toggle-row { height: 3; }
     GuideScreen #toggle-row Label { padding: 1 1 0 0; }
+    GuideScreen #state { text-style: bold; }
+    GuideScreen #state.on { color: $success; }
+    GuideScreen #state.off { color: $text-muted; }
+    GuideScreen #source { color: $text-muted; margin-top: 1; }
     GuideScreen TextArea { height: 1fr; }
+    GuideScreen TextArea.unused { opacity: 50%; }
     GuideScreen #buttons { height: auto; margin-top: 1; align-horizontal: right; }
     GuideScreen Button { margin-left: 1; }
     """
@@ -48,11 +53,11 @@ class GuideScreen(ModalScreen):
             yield Label("Cleanup guide", classes="title")
             yield Label("Added to the cleanup prompt after the built-in rules. Short examples of "
                         "<transcript> and the <clean> answer you want help small models most. "
-                        "Turning it off sends a shorter prompt.", classes="help")
+                        "Space or click toggles it.", classes="help")
             with Horizontal(id="toggle-row"):
-                yield Label("Use the guide")
                 yield Switch(self.enabled, id="enabled")
-                yield Label("", id="source")
+                yield Label("", id="state")
+            yield Label("", id="source")
             yield TextArea(self.text or DEFAULT_GUIDE, id="text", soft_wrap=True, show_line_numbers=False)
             with Horizontal(id="buttons"):
                 yield Button("Reset to built-in", id="reset")
@@ -60,7 +65,18 @@ class GuideScreen(ModalScreen):
                 yield Button("Save", variant="primary", id="save")
 
     def on_mount(self) -> None:
+        self._show_state()
         self._show_source()
+
+    @on(Switch.Changed)
+    def _show_state(self) -> None:
+        on = self.query_one("#enabled", Switch).value
+        state = self.query_one("#state", Label)
+        state.update("On: added to every cleanup request" if on
+                     else "Off: not sent; cleanup uses only the built-in rules")
+        state.set_class(on, "on")
+        state.set_class(not on, "off")
+        self.query_one("#text", TextArea).set_class(not on, "unused")  # still editable
 
     def _custom_text(self) -> str | None:
         text = self.query_one("#text", TextArea).text.strip()
@@ -68,7 +84,8 @@ class GuideScreen(ModalScreen):
 
     def _show_source(self) -> None:
         self.query_one("#source", Label).update(
-            "(built-in text)" if self._custom_text() is None else "(your own text)")
+            "Text: built-in" if self._custom_text() is None
+            else "Text: your own (Reset to built-in restores the default)")
 
     @on(TextArea.Changed)
     def _changed(self) -> None:
