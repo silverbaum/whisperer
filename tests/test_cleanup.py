@@ -75,13 +75,6 @@ def test_forgotten_closing_tag_accepted_when_model_finished(post):
     assert cl.cleanup(TEXT, api_key="k") == ("Mä meen sitte ylihuomenna.", None)
 
 
-def test_summary_of_long_dictation_keeps_raw(post):
-    long = "So um I think we should uh look at the release plan again next week. " * 8
-    post(reply("<clean>" + "We should look at the release plan next week. " * 5 + "</clean>"))
-    out, problem = cl.cleanup(long, api_key="k")
-    assert out == long and "length" in problem
-
-
 def test_untagged_answer_still_accepted(post):
     post(reply("Mä meen sitte ylihuomenna."))
     assert cl.cleanup(TEXT, api_key="k") == ("Mä meen sitte ylihuomenna.", None)
@@ -138,3 +131,20 @@ def test_reasoning_off_falls_back_when_mandatory(post):
 def test_blank_input_skips_request(post):
     post(lambda *a, **k: pytest.fail("should not call the API"))
     assert cl.cleanup("   ", api_key="k") == ("   ", None)
+
+
+@pytest.mark.parametrize("model, setting, sent", [
+    ("openai/gpt-6-luna", "auto", {"effort": "low", "exclude": True}),
+    ("qwen/qwen3.7-flash", "auto", {"enabled": False}),
+    ("qwen/qwen3.7-flash@novita", "auto", {"enabled": False}),
+    ("qwen/qwen3.7-flash", "medium", {"effort": "medium", "exclude": True}),
+])
+def test_auto_thinking_is_low_for_luna_off_for_others(post, model, setting, sent):
+    seen = {}
+
+    def fake(url, json, **kw):
+        seen.update(json)
+        return reply("<clean>Mä meen sitte ylihuomenna.</clean>")(url)
+    post(fake)
+    cl.cleanup(TEXT, model=model, reasoning=setting, api_key="k")
+    assert seen["reasoning"] == sent

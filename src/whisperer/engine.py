@@ -57,7 +57,7 @@ class Settings:
     prompt: str | None = None
     cleanup: bool = False
     cleanup_model: str = ""
-    cleanup_reasoning: str = "low"
+    cleanup_reasoning: str = "auto"
     cleanup_instructions: str | None = None
     cleanup_guide: bool = True
     cleanup_guide_text: str | None = None  # None = built-in guide

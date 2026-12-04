@@ -2,7 +2,8 @@
 model OpenRouter offers, fetched live and cached for a day.
 
 Notes on curated models come from one person's Finnish/English bench
-(10 Finnish/English dictation clips for STT, 7 sentences × 3 rounds for cleanup), not from
+(10 Finnish/English dictation clips for STT, 26 short checks plus 5 long dictations graded
+for meaning by Claude Sonnet 5.5 for cleanup, thinking "auto"), not from
 any general benchmark.
 """
 
@@ -31,12 +32,11 @@ CURATED: dict[str, list[tuple[str, str]]] = {
         ("openai/whisper-large-v3", "cheapest usable (32% WER) · turn cleanup on · ignores key terms"),
     ],
     "cleanup": [
-        ("mistralai/ministral-3b-2512", "21/21 with the guide · fastest, ~0.4 s · $0.016 per 1000"),
-        ("openai/gpt-6-luna", "21/21 in our test · ~0.9 s · $0.05 per 1000"),
-        ("anthropic/claude-haiku-5.5", "18/21 · ~0.7 s · misses some corrections · $0.065 per 1000"),
-        ("deepseek/deepseek-v4.1-flash-1017", "19/21 · sometimes skips spoken corrections"),
-        ("z-ai/glm-5.3-flash", "20/21 · occasional slow reply"),
-        ("amazon/nova-micro-v1", "10/21 · ~0.5 s · can translate or follow dictated requests"),
+        ("openai/gpt-6-luna", "26/26 · meaning 4.6/5 on long dictations · ~0.9 s · $0.07 per 1000"),
+        ("deepseek/deepseek-v4.1-flash-1017", "25/26 · best meaning, 4.8/5 · ~0.9 s · $0.04 per 1000"),
+        ("qwen/qwen3.7-flash", "26/26 · meaning 4.4/5 · ~0.8 s · cheapest good one, $0.02 per 1000"),
+        ("anthropic/claude-haiku-5.5", "24/26 · meaning 4.4/5 · ~0.7 s · $0.10 per 1000"),
+        ("mistralai/ministral-3b-2512", "22/26 · loses meaning on long dictations · $0.015 per 1000"),
     ],
 }
 DEFAULTS = {"stt": DEFAULT_MODEL, "cleanup": DEFAULT_CLEANUP_MODEL}

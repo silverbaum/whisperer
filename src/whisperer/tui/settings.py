@@ -13,7 +13,7 @@ from textual.widgets import Button, Input, Label, Select, Switch
 from ..engine import Settings
 from .guide import GuideResult, GuideScreen
 
-REASONING = ["off", "minimal", "low", "medium", "high"]
+REASONING = ["auto", "off", "minimal", "low", "medium", "high"]
 
 
 class SettingsScreen(ModalScreen):

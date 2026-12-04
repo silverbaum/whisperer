@@ -71,12 +71,12 @@ model that supports them got them all right with key terms and missed some witho
 `~/.config/whisperer/keyterms.txt` if you'd rather edit the file.
 
 **Cleanup** is off by default, and with the default transcription model you
-usually won't need it. Turn it on with a cheaper model like Whisper. The default
-cleanup model is fast (about 0.4 s) and costs a fraction of a cent per hundred
-dictations, but it can turn casual Finnish into standard Finnish, and on long
-dictations it tends to summarise, so whisperer then inserts the raw transcript.
-`openai/gpt-6-luna` handles long dictations well. Settings → Cleanup guide lets
-you edit the examples it follows.
+usually won't need it. It's worth turning on with a cheaper, less accurate model like
+Whisper. It rewrites the dictation into what you'd have typed: fillers, false starts
+and rambling go, spoken corrections ("Tuesday, no wait, Wednesday") are applied, and
+the meaning stays. The default, `openai/gpt-6-luna`, adds under a second and costs
+well under a cent per hundred dictations. Settings → Cleanup guide lets you edit the
+examples it follows.
 
 ## Models
 

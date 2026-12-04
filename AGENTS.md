@@ -88,7 +88,7 @@ User files: `~/.config/whisperer/config.toml`, `~/.config/whisperer/keyterms.txt
 - New config options go in `config.OPTIONS` (default + help text); precedence is
   flag > `WHISPERER_*` env > config file > default. Add them to the README table.
 - Defaults: transcription `microsoft/mai-transcribe-2.5`, cleanup
-  `mistralai/ministral-3b-2512` with the guide on. Change them in
+  `openai/gpt-6-luna` with the guide on. Change them in
   `whisperer.DEFAULT_MODEL` / `cleanup.DEFAULT_CLEANUP_MODEL` and update the
   shortlist notes in `catalog.py` and the README.
 - Secrets: never write the API key to config, logs, history or tests. `.env` is gitignored.
@@ -119,16 +119,22 @@ cached 24 h in `~/.cache/whisperer`. Sound-event tags (`[pause]`) and control to
 **Cleanup.** Prompt = fixed rules (`cleanup.SYSTEM_PROMPT`) + the guide
 (`DEFAULT_GUIDE`: a self-correction rule and five examples; config `cleanup_guide`
 on/off, `cleanup_guide_text` unset = built-in; `--no-cleanup-guide` for one run) +
-`cleanup_instructions` + key terms as preferred spellings. The guide took Ministral 3B
-from 18/21 to 21/21 on the test set. On long dictations (500–1000 chars) Ministral
-summarises, keeping 55–80% of the text where Luna keeps 92–98%, and about a third of
-the time it omits `</clean>`. So an unclosed tag is accepted when the model finished
-normally, and above `LONG_CHARS` (400) output shorter than `LONG_MIN_RATIO` (0.7) is
-rejected. The model must answer inside `<clean>…</clean>`;
-reasoning is requested with `exclude: true` (`cleanup_reasoning`: off…high). On error,
-a timeout over 6 s, or output whose length differs a lot from the input, the raw
+`cleanup_instructions` + key terms as preferred spellings. Goal: turn dictation into
+what the user would have typed. Tightening and rephrasing are wanted; changing the
+meaning, nuance, language or voice is not. An unclosed `<clean>` is accepted when the
+model finished normally (small models forget `</clean>` on long answers). The model must answer inside `<clean>…</clean>`;
+reasoning is requested with `exclude: true`. `cleanup_reasoning` defaults to `auto`
+(`cleanup.AUTO_REASONING`: low for Luna, off for everything else); thinking made the
+flash models slower (Qwen 3.7 Flash median 0.8 s -> 12 s), dearer and no better. On error,
+a timeout over 6 s, or output under 0.4× or over 1.3× the input length, the raw
 transcript is inserted and the reason logged. Rules: keep the language mix, never
 translate, treat dictated questions as text, not prompts.
+
+Cleanup bench (Dec 2026, new prompt; 26 short checks, 5 long dictations graded 1–5 for
+meaning by Claude Sonnet 5.5): DeepSeek V4.1 Flash (off) 25/26, 4.8, $0.04/1000;
+Luna (low) 26/26, 4.6, $0.07; Qwen 3.7 Flash (off) 26/26, 4.4, $0.02; Haiku 5.5 (off)
+24/26, 4.4, $0.10; Nova Micro 20/26, 3.6 (translates, obeys dictated requests);
+Ministral 3B/8B/14B 20–22/26, 2.3–2.9.
 
 **Key terms.** From `keyterms.txt` (`#` comments), the `keyterms` config list and
 `--keyterm`/`--keyterms-file`. Sent to STT as `keyterms`; if a provider answers 400,
