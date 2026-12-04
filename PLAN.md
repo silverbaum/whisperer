@@ -128,8 +128,14 @@ Each phase ends in a working state and a commit.
    needed). Without Accessibility the text stays on the clipboard; pure-silence
    recordings are flagged and not sent. The "test dictation" step is the
    dashboard itself. 109 tests.
-6. **Packaging.** `install.sh`, `whisperer update`, friend-first README, version
-   number, and a run on a clean macOS user account to check the whole install.
+6. ✅ **Packaging.** `install.sh`, `whisperer update`, README, version number.
+   Done: `install.sh` (uv if missing, `uv tool install`, `update-shell`; tested
+   against a throwaway HOME), `whisperer update` / `--version`, version 0.2.0,
+   README rewritten as plain reference docs (user preferred that over a
+   friend-first tone). Also: history rows are one line with the cost always
+   visible, `v` shows the full text; default cleanup model is now
+   `amazon/nova-micro-v1`. Still open: the repo URL in `install.sh`/README
+   assumes github.com/silverbaum/whisperer, and a run on a clean macOS account.
 
 ## Testing
 

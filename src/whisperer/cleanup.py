@@ -15,7 +15,7 @@ import httpx
 from .credentials import get_api_key
 from .openrouter import BASE_URL, post_with_retry
 
-DEFAULT_CLEANUP_MODEL = "openai/gpt-6-luna"
+DEFAULT_CLEANUP_MODEL = "amazon/nova-micro-v1"
 DEFAULT_CLEANUP_REASONING = "low"  # "off", or an effort: minimal / low / medium / high
 
 # The model must wrap its answer in these tags; only their content is inserted,

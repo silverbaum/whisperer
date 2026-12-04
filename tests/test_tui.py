@@ -378,3 +378,45 @@ async def test_missing_permissions_shown_then_disappear_when_granted():
         assert not line.display and app._permission_timer is None
         assert holder["engine"].restarts == 1  # listener re-created after Input Monitoring grant
         assert app.check_action("fix_permissions", ()) is False
+
+
+LONG = ("Okay so the plan for the release is that we first freeze the branch on Wednesday, then run the "
+        "full regression suite overnight and if it passes we tag it Thursday morning.\nSecond paragraph here.")
+
+
+@pytest.mark.parametrize("width", [60, 100, 160])
+async def test_long_history_text_is_one_line_with_cost_visible(width):
+    app, _, holder = make_app()
+    async with app.run_test(size=(width, 30)) as pilot:
+        await pilot.pause()
+        holder["engine"].emit(dictation(text=LONG, raw="um " + LONG))
+        await pilot.pause()
+        table = app.query_one("#history", DataTable)
+        cells = table.get_row_at(0)
+        text = cells[1]
+        assert "\n" not in text.plain and "…" in text.plain
+        assert text.plain.endswith("✦")  # the cleaned marker survives truncation
+        assert len(text.plain) <= app.text_width()
+        assert cells[2] == "$0.00120"
+        assert sum(c.get_render_width(table) for c in table.ordered_columns) <= table.size.width
+        assert table.virtual_size.width <= table.size.width  # no horizontal scrolling
+
+
+async def test_show_more_opens_full_text_and_copies():
+    from whisperer.tui.fulltext import FullTextScreen
+
+    app, _, holder = make_app()
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        holder["engine"].emit(dictation(text=LONG, raw="um " + LONG))
+        await pilot.pause()
+        await pilot.press("v")
+        await pilot.pause()
+        assert isinstance(app.screen, FullTextScreen)
+        assert "Second paragraph here." in str(app.screen.query_one("#text").render())
+        assert "um Okay" in str(app.screen.query_one("#raw").render())
+        await pilot.press("r")
+        assert holder["copied"] == ["um " + LONG]
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not isinstance(app.screen, FullTextScreen)

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import threading
 from pathlib import Path
 
+from . import __version__
 from .config import (
     CONFIG_FILE,
     KEYTERMS_FILE,
@@ -401,6 +403,33 @@ def cmd_key(args: argparse.Namespace) -> int:
     return 0 if check.ok else 1
 
 
+def is_uv_tool() -> bool:
+    """Installed with `uv tool install` (lives under ~/.local/share/uv/tools)."""
+    return f"{os.sep}uv{os.sep}tools{os.sep}" in sys.prefix + os.sep
+
+
+def find_uv() -> str | None:
+    return shutil.which("uv") or next(
+        (str(p) for p in (Path.home() / ".local/bin/uv", Path.home() / ".cargo/bin/uv") if p.exists()), None)
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    print(f"whisperer {__version__}")
+    if not is_uv_tool():
+        root = Path(__file__).resolve().parents[2]
+        print(f"This copy runs from {root}, not from `uv tool install`.\n"
+              "Update it with: git pull && uv sync")
+        return 1
+    uv = find_uv()
+    if not uv:
+        log("uv not found on PATH; reinstall with install.sh or see the README")
+        return 1
+    result = subprocess.run([uv, "tool", "upgrade", "whisperer"])
+    if result.returncode == 0:
+        subprocess.run([sys.executable, "-m", "whisperer", "--version"])
+    return result.returncode
+
+
 def build_parser() -> argparse.ArgumentParser:
     cfg = load_config()
 
@@ -432,6 +461,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(prog="whisperer", description=__doc__,
                                 epilog=f"Settings: {CONFIG_FILE} (see `whisperer config`)")
+    p.add_argument("-V", "--version", action="version", version=f"whisperer {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
     run = sub.add_parser("run", parents=[single, mic],
@@ -501,15 +531,18 @@ def build_parser() -> argparse.ArgumentParser:
     ky = sub.add_parser("key", help="set, check or remove the OpenRouter API key (macOS Keychain)")
     ky.add_argument("action", nargs="?", choices=["status", "set", "delete"], default="status")
     ky.set_defaults(func=cmd_key)
+
+    up = sub.add_parser("update", help="upgrade to the latest version (uv tool installs)")
+    up.set_defaults(func=cmd_update)
     return p
 
 
-COMMANDS = {"run", "transcribe", "record", "bench", "devices", "config", "models", "key", "history", "setup"}
+COMMANDS = {"run", "transcribe", "record", "bench", "devices", "config", "models", "key", "history", "setup", "update"}
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if not argv or (argv[0] not in COMMANDS and argv[0] not in ("-h", "--help")):
+    if not argv or (argv[0] not in COMMANDS and argv[0] not in ("-h", "--help", "-V", "--version")):
         argv = ["run", *argv]
     args = build_parser().parse_args(argv)
     return args.func(args)

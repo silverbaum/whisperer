@@ -19,6 +19,7 @@ from ..config import env_name, set_value
 from ..history import Entry, History
 from ..engine import (Dictation, Engine, Event, Notice, Phase, PhaseChanged, RecordingStarted,
                       RecordingStopped, Settings)
+from .fulltext import FullTextScreen
 from .onboarding import OnboardingScreen
 from .pickers import DEFAULT_ID, MicPicker, ModelPicker
 from .settings import SettingsScreen
@@ -69,6 +70,7 @@ class WhispererApp(App):
         Binding("y", "copy", "Copy", show=False),  # listed in the History title
         Binding("r", "copy_raw", "Copy raw", show=False),
         Binding("x", "delete_entry", "Delete entry", show=False),
+        Binding("v", "show_full", "Show more", show=False),
         Binding("p", "fix_permissions", "Fix permissions", show=False),  # the warning line says so
         Binding("q", "quit", "Quit"),
         Binding("ctrl+c", "quit", "Quit", show=False, priority=True),
@@ -125,10 +127,6 @@ class WhispererApp(App):
         yield Footer()
 
     def on_mount(self) -> None:
-        table = self.query_one("#history", DataTable)
-        table.add_column("when", width=6)
-        table.add_column("text", key="text")
-        table.add_column("cost", width=9)
         self.entries = self.history.load()
         self.rebuild_table()
         self.refresh_panel()
@@ -187,30 +185,54 @@ class WhispererApp(App):
         self.costs_text = " · ".join(parts)
         self.query_one("#costs", Static).update(self.costs_text)
 
+    # Fixed-width columns plus cell padding (1 each side), the table border and
+    # a vertical scrollbar: what's left goes to the one-line text column.
+    WHEN_W, COST_W, CHROME_W = 6, 9, 2 * 3 + 2 + 2
+
+    def text_width(self) -> int:
+        return max(20, self.size.width - self.WHEN_W - self.COST_W - self.CHROME_W)
+
     def _row(self, e: Entry) -> tuple:
         when = e.when
         stamp = when.strftime("%H:%M") if when.date() == date.today() else when.strftime("%b %d")
-        text = Text(e.text)
+        width = self.text_width()
+        tail = Text()
         if e.cleaned:
-            text.append("  ✦", style="dim")  # cleaned up
+            tail.append("  ✦", style="dim")  # cleaned up
         if not e.inserted:
-            text.append("  (not inserted)", style="red")
+            tail.append("  (not inserted)", style="red")
+        text = Text(" ".join(e.text.split()), no_wrap=True)  # one line, newlines folded
+        text.truncate(max(8, width - len(tail)), overflow="ellipsis")
+        text.append_text(tail)
+        text.truncate(width, overflow="ellipsis")
         return stamp, text, money(e.cost)
+
+    def on_resize(self, event) -> None:
+        if self.is_mounted and self._text_width != self.text_width():
+            self.rebuild_table()
+
+    _text_width = 0
 
     def rebuild_table(self) -> None:
         table = self.query_one("#history", DataTable)
-        table.clear()
+        cursor = table.cursor_row if table.row_count else None
+        table.clear(columns=True)
+        self._text_width = self.text_width()
+        table.add_column("when", width=self.WHEN_W)
+        table.add_column("text", key="text", width=self._text_width)
+        table.add_column("cost", width=self.COST_W)
         for i, e in enumerate(self.entries):
             table.add_row(*self._row(e), key=str(i))
         if self.entries:
-            table.move_cursor(row=len(self.entries) - 1)
+            keep = cursor is not None and cursor < len(self.entries) - 1
+            table.move_cursor(row=cursor if keep else len(self.entries) - 1)
         self.refresh_history_title()
 
     def refresh_history_title(self) -> None:
         n = len(self.entries)
         kept = f"keeping the last {self.history.size}" if self.history.size else "not saved (history_size = 0)"
         self.query_one("#history-title", Label).update(
-            f"History · {n} shown · {kept} · enter/y copy · r copy raw · x delete")
+            f"History · {n} shown · {kept} · v show more · enter/y copy · r copy raw · x delete")
 
     def add_history(self, d: Dictation) -> None:
         entry = self.history.add(d) or Entry.from_dictation(d)
@@ -372,6 +394,10 @@ class WhispererApp(App):
     def action_copy_raw(self) -> None:
         if e := self._selected():
             self._copy_text(e.raw, "the raw transcript" if e.cleaned else "the transcript")
+
+    def action_show_full(self) -> None:
+        if e := self._selected():
+            self.push_screen(FullTextScreen(e, self._copy_text))
 
     def action_delete_entry(self) -> None:
         e = self._selected()

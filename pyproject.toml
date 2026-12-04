@@ -1,6 +1,6 @@
 [project]
 name = "whisperer"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local push-to-talk transcription via OpenRouter STT models, typed into the focused text field"
 readme = "README.md"
 requires-python = ">=3.11"

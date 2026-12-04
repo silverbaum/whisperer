@@ -33,10 +33,11 @@ CURATED: dict[str, list[tuple[str, str]]] = {
         ("microsoft/mai-transcribe-2.5", "newer MAI · 21% WER, same price · some 5–8 s replies (Dec 2026)"),
     ],
     "cleanup": [
+        ("amazon/nova-micro-v1", "cheapest · ~0.5–0.9 s · may leave some fillers"),
         ("openai/gpt-6-luna", "most accurate in our tests · ~0.8 s"),
         ("google/gemini-4-hydrogen", "just as accurate · slower, ~2 s"),
         ("z-ai/glm-5.3-flash", "fast · occasional slow reply"),
-        ("deepseek/deepseek-v4.1-flash-1017", "cheapest · sometimes skips spoken corrections"),
+        ("deepseek/deepseek-v4.1-flash-1017", "cheap · sometimes skips spoken corrections"),
     ],
 }
 DEFAULTS = {"stt": DEFAULT_MODEL, "cleanup": DEFAULT_CLEANUP_MODEL}
