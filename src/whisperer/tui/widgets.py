@@ -41,7 +41,8 @@ class StateView(Widget):
         self._history: deque[str] = deque(" " * self.METER_WIDTH, maxlen=self.METER_WIDTH)
 
     def on_mount(self) -> None:
-        self.set_interval(1 / 15, self._tick)
+        # Only ticks while recording or working; idle costs no wakeups.
+        self._timer = self.set_interval(1 / 15, self._tick, pause=self.mode == "idle")
 
     def idle(self, hint: str) -> None:
         self.hint = hint
@@ -58,6 +59,9 @@ class StateView(Widget):
     def _set(self, mode: str) -> None:
         self.mode = mode
         self._since = time.monotonic()
+        timer = getattr(self, "_timer", None)
+        if timer is not None:
+            timer.pause() if mode == "idle" else timer.resume()
         self.refresh()
 
     def _tick(self) -> None:

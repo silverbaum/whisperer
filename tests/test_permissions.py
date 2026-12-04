@@ -34,6 +34,14 @@ def test_missing_only_reports_definite_denials(monkeypatch):
     assert [p.key for p in pm.missing()] == ["input_monitoring"]  # None (unknown) never nags
 
 
+def test_missing_can_recheck_only_some_keys(monkeypatch):
+    called = []
+    monkeypatch.setattr(pm, "CHECKS", {k: (lambda k=k: called.append(k) or False)
+                                       for k in ("input_monitoring", "accessibility", "microphone")})
+    assert [p.key for p in pm.missing(only=["microphone"])] == ["microphone"]
+    assert called == ["microphone"]
+
+
 def test_nothing_missing_by_default_in_tests():
     assert pm.missing() == []
 

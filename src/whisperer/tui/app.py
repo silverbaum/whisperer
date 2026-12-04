@@ -98,7 +98,9 @@ class WhispererApp(App):
         self.history = history if history is not None else History(settings.history_size)
         self._copy = copy
         # Looked up at call time so tests can stub the module functions.
-        self._check_permissions = check_permissions or (lambda: permissions.missing())
+        # Re-checks only what is still missing, so polling gets cheaper as grants arrive.
+        self._check_permissions = check_permissions or (
+            lambda: permissions.missing(only=[p.key for p in self.missing] or None))
         self._request_permission = request_permission or (lambda key: permissions.request(key))
         self.missing: list = []
         self._permission_timer = None

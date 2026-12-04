@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import functools
 import os
 import subprocess
 import sys
@@ -100,9 +101,16 @@ def host_app() -> str:
 # ---------------------------------------------------------------- checks
 
 
+@functools.cache
 def _framework(name: str):
+    """Load once: the dashboard re-checks every 2 s while something is missing."""
     path = f"/System/Library/Frameworks/{name}.framework/{name}"
     return ctypes.cdll.LoadLibrary(path)
+
+
+@functools.cache
+def _objc():
+    return ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
 
 
 def accessibility(prompt: bool = False) -> bool | None:
@@ -164,7 +172,7 @@ def microphone() -> bool | None:
     if not IS_MAC:
         return None
     try:
-        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        objc = _objc()
         av = _framework("AVFoundation")
         objc.objc_getClass.restype = ctypes.c_void_p
         objc.objc_getClass.argtypes = [ctypes.c_char_p]
@@ -184,9 +192,10 @@ def microphone() -> bool | None:
 CHECKS = {"input_monitoring": input_monitoring, "accessibility": accessibility, "microphone": microphone}
 
 
-def missing() -> list[Permission]:
-    """Permissions known to be missing. Empty when all granted or unknowable."""
-    return [PERMISSIONS[k] for k, check in CHECKS.items() if check() is False]
+def missing(only: list[str] | None = None) -> list[Permission]:
+    """Permissions known to be missing. Empty when all granted or unknowable.
+    `only` limits the check to those keys (each check is an IPC call to macOS)."""
+    return [PERMISSIONS[k] for k, check in CHECKS.items() if (only is None or k in only) and check() is False]
 
 
 def request(key: str) -> None:
