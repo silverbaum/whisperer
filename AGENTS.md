@@ -18,6 +18,18 @@ That installs uv if missing, then `uv tool install git+https://github.com/silver
 and `uv tool update-shell`. uv fetches its own Python. `WHISPERER_REPO` overrides
 the source (a `git+https://…` URL or a local path).
 
+The repository is currently **private**: anonymous `curl`/`git+https` get 404. The user
+needs access to it plus working GitHub SSH keys (check `ssh -T git@github.com`) or a
+logged-in `gh`. Then:
+
+```bash
+gh api repos/silverbaum/whisperer/contents/install.sh -H "Accept: application/vnd.github.raw" \
+  | WHISPERER_REPO=git+ssh://git@github.com/silverbaum/whisperer.git sh
+```
+
+If uv is already installed: `uv tool install git+ssh://git@github.com/silverbaum/whisperer.git`
+then `uv tool update-shell`.
+
 Then the user opens a **new terminal** and runs `whisperer`. The first launch walks
 them through the rest. Things the user must do themselves:
 

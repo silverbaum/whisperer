@@ -30,6 +30,17 @@ uv tool update-shell
 uv downloads a suitable Python itself, so nothing else is needed. Open a new terminal
 and run `whisperer`.
 
+**While the repository is private**, the URLs above return 404. If you have access
+and GitHub SSH keys or the `gh` CLI set up, install over SSH instead:
+
+```bash
+gh api repos/silverbaum/whisperer/contents/install.sh -H "Accept: application/vnd.github.raw" \
+  | WHISPERER_REPO=git+ssh://git@github.com/silverbaum/whisperer.git sh
+```
+
+or, with uv already installed, `uv tool install git+ssh://git@github.com/silverbaum/whisperer.git`.
+`whisperer update` keeps using the same source.
+
 | | |
 |---|---|
 | Update | `whisperer update` (runs `uv tool upgrade whisperer`) |
