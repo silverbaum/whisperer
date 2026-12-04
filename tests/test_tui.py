@@ -214,6 +214,46 @@ async def test_settings_screen_saves_changes_and_restarts_hotkey():
         assert "f13" in app.query_one(StateView).hint
 
 
+async def test_guide_editor_toggles_edits_and_resets():
+    from textual.widgets import Switch, TextArea
+
+    from whisperer.cleanup import DEFAULT_GUIDE
+    from whisperer.tui.guide import GuideScreen
+
+    app, saved, _ = make_app()
+    async with app.run_test(size=(110, 44)) as pilot:
+        await pilot.press("s")
+        await pilot.pause()
+        await pilot.click("#edit-guide")
+        await pilot.pause()
+        guide = app.screen
+        assert isinstance(guide, GuideScreen)
+        assert guide.query_one("#text", TextArea).text == DEFAULT_GUIDE
+        guide.query_one("#enabled", Switch).value = False
+        guide.query_one("#text", TextArea).text = "Always write numbers as digits."
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert isinstance(app.screen, SettingsScreen)
+        assert "off · your own text" in str(app.screen.query_one("#edit-guide").label)
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert app.settings.cleanup_guide is False
+        assert app.settings.cleanup_guide_text == "Always write numbers as digits."
+        assert ("cleanup_guide", False) in saved
+        saved.clear()
+        # Reset to the built-in text: stored as None (follows future built-in updates).
+        await pilot.press("s")
+        await pilot.pause()
+        await pilot.click("#edit-guide")
+        await pilot.pause()
+        await pilot.click("#reset")
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert app.settings.cleanup_guide_text is None and ("cleanup_guide_text", None) in saved
+
+
 async def test_settings_bad_hotkey_is_reverted():
     app, saved, holder = make_app()
     async with app.run_test(size=(110, 40)) as pilot:

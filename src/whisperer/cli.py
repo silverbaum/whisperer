@@ -454,6 +454,9 @@ def build_parser() -> argparse.ArgumentParser:
     single.add_argument("--cleanup-model", default=d("cleanup_model"), help=h("cleanup_model"))
     single.add_argument("--cleanup-reasoning", default=d("cleanup_reasoning"), help=h("cleanup_reasoning"))
     single.add_argument("--cleanup-instructions", default=d("cleanup_instructions"), help=h("cleanup_instructions"))
+    single.add_argument("--cleanup-guide", action=argparse.BooleanOptionalAction, default=d("cleanup_guide"),
+                        help=h("cleanup_guide"))
+    single.set_defaults(cleanup_guide_text=d("cleanup_guide_text"))
 
     mic = argparse.ArgumentParser(add_help=False)
     mic.add_argument("-d", "--device", default=None, help=h("device") + "; overrides it for this session")

@@ -59,6 +59,8 @@ class Settings:
     cleanup_model: str = ""
     cleanup_reasoning: str = "low"
     cleanup_instructions: str | None = None
+    cleanup_guide: bool = True
+    cleanup_guide_text: str | None = None  # None = built-in guide
     insert: str = "paste"
     trailing_space: bool = False
     sounds: bool = True
@@ -67,6 +69,13 @@ class Settings:
     hotkey: str = "<ctrl>+<alt>+<space>"
     mode: str = "toggle"
     history_size: int = 200  # used by the front ends, not the engine
+
+    def guide(self) -> str | None:
+        """The guide text sent with cleanup, or None when switched off."""
+        if not self.cleanup_guide:
+            return None
+        from .cleanup import DEFAULT_GUIDE
+        return self.cleanup_guide_text or DEFAULT_GUIDE
 
     @classmethod
     def from_args(cls, args, keyterms: list[str]) -> "Settings":
@@ -360,7 +369,7 @@ class Engine:
             self._emit(PhaseChanged(Phase.CLEANING, s.cleanup_model))
             usage: dict = {}
             text, problem = self._cleanup(res.text, model=s.cleanup_model, keyterms=s.keyterms,
-                                          instructions=s.cleanup_instructions,
+                                          instructions=s.cleanup_instructions, guide=s.guide(),
                                           reasoning=s.cleanup_reasoning, usage=usage)
             if problem:
                 self._emit(Notice(f"cleanup {problem}; using raw transcript", "warn"))

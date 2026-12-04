@@ -11,6 +11,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Select, Switch
 
 from ..engine import Settings
+from .guide import GuideResult, GuideScreen
 
 REASONING = ["off", "minimal", "low", "medium", "high"]
 
@@ -25,7 +26,7 @@ class SettingsScreen(ModalScreen):
     SettingsScreen .title { text-style: bold; margin-bottom: 1; }
     SettingsScreen Grid { grid-size: 2; grid-columns: 22 1fr; grid-rows: 3; height: auto; }
     SettingsScreen Grid Label { padding: 1 0; }
-    SettingsScreen .help { color: $text-muted; margin-top: 1; }
+    SettingsScreen .help { width: 100%; color: $text-muted; margin-top: 1; }
     SettingsScreen Horizontal { height: auto; margin-top: 1; align-horizontal: right; }
     SettingsScreen Button { margin-left: 1; }
     """
@@ -34,6 +35,7 @@ class SettingsScreen(ModalScreen):
     def __init__(self, settings: Settings) -> None:
         super().__init__()
         self.s = settings
+        self.guide = GuideResult(settings.cleanup_guide, settings.cleanup_guide_text)
 
     def compose(self) -> ComposeResult:
         s = self.s
@@ -50,6 +52,8 @@ class SettingsScreen(ModalScreen):
                 yield Label("Cleanup thinking")
                 yield Select([(r, r) for r in REASONING], value=s.cleanup_reasoning,
                              allow_blank=False, id="cleanup_reasoning")
+                yield Label("Cleanup guide")
+                yield Button(self._guide_label(), id="edit-guide")
                 yield Label("Insert text by")
                 yield Select([("pasting (fast)", "paste"), ("typing keystrokes", "type")],
                              value=s.insert, allow_blank=False, id="insert")
@@ -78,7 +82,22 @@ class SettingsScreen(ModalScreen):
             "trailing_space": q("#trailing_space", Switch).value,
             "sounds": q("#sounds", Switch).value,
             "history_size": self._history_size(),
+            "cleanup_guide": self.guide.enabled,
+            "cleanup_guide_text": self.guide.text,
         }
+
+    def _guide_label(self) -> str:
+        g = self.guide
+        state = "on" if g.enabled else "off"
+        return f"{state} · {'your own text' if g.text else 'built-in'} · edit…"
+
+    @on(Button.Pressed, "#edit-guide")
+    def _edit_guide(self) -> None:
+        def done(result: GuideResult | None) -> None:
+            if result is not None:
+                self.guide = result
+                self.query_one("#edit-guide", Button).label = self._guide_label()
+        self.app.push_screen(GuideScreen(self.guide.enabled, self.guide.text), done)
 
     def _history_size(self) -> int:
         raw = self.query_one("#history_size", Input).value.strip()

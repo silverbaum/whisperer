@@ -83,6 +83,16 @@ def test_cleanup_applies_text_and_sums_cost():
     assert d.cost == pytest.approx(0.0012) and e.session_cost == pytest.approx(0.0012)
 
 
+@pytest.mark.parametrize("enabled, text, sent", [
+    (True, None, "builtin"), (True, "my examples", "my examples"), (False, "my examples", None)])
+def test_cleanup_guide_setting_is_passed_through(enabled, text, sent):
+    from whisperer.cleanup import DEFAULT_GUIDE
+
+    f = Fakes()
+    f.engine(cleanup=True, cleanup_guide=enabled, cleanup_guide_text=text).process(b"WAV")
+    assert f.cleanup_calls[0]["guide"] == (DEFAULT_GUIDE if sent == "builtin" else sent)
+
+
 def test_cleanup_problem_falls_back_with_warning():
     f = Fakes(cleanup_result=("um hello world", "timed out after 6s"))
     d = f.engine(cleanup=True).process(b"WAV")

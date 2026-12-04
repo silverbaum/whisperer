@@ -105,7 +105,7 @@ log instead. In plain mode, `c` toggles cleanup for the session without changing
 | Role | Default | Notes |
 |---|---|---|
 | Transcription | `microsoft/mai-transcribe-2` | fast and cheap, good on Finnish; masks profanity |
-| Cleanup | `amazon/nova-micro-v1` | cheapest; ~0.5 s; 10/21 in the cleanup test |
+| Cleanup | `mistralai/ministral-3b-2512` | ~0.4 s; 21/21 in the cleanup test with the guide; may formalise colloquial Finnish |
 
 `whisperer models` lists the transcription shortlist with price per hour of audio and
 notes from a Finnish/English bench (one speaker, so take it as indicative).
@@ -141,6 +141,12 @@ whisperer config set cleanup_instructions "use British spelling"
 whisperer transcribe clip.wav --cleanup           # try it on a file
 ```
 
+**Guide.** After the fixed rules, the prompt includes a guide: a self-correction rule and
+five short examples. It took Ministral 3B from 18/21 to 21/21. Settings (`s`) →
+Cleanup guide switches it off or opens an editor where you can replace it, and "Reset
+to built-in" goes back to the default. It's stored as `cleanup_guide` (true/false) and
+`cleanup_guide_text` (unset = built-in). `--no-cleanup-guide` turns it off for one run.
+
 The model must put its answer between `<clean>` and `</clean>`, and only that part is
 inserted. Reasoning is requested with `exclude: true`, and models that don't support
 it ignore it. Keyterms are passed along as preferred spellings. On any failure, a
@@ -171,9 +177,11 @@ whisperer config edit                     # open in $EDITOR
 | `trailing_space` | `false` | |
 | `sounds` | `true` | start/stop/error sounds |
 | `cleanup` | `false` | |
-| `cleanup_model` | `amazon/nova-micro-v1` | |
+| `cleanup_model` | `mistralai/ministral-3b-2512` | `@provider` suffix pins a provider |
 | `cleanup_reasoning` | `low` | |
 | `cleanup_instructions` | | appended to the cleanup prompt |
+| `cleanup_guide` | `true` | add the guide (rule + examples) |
+| `cleanup_guide_text` | built-in | your own guide text |
 | `keyterms` | `[]` | vocabulary hints |
 | `prompt` | | free-text context for models that accept it |
 | `history_size` | `200` | `0` keeps none and deletes the file |
