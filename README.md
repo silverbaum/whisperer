@@ -77,11 +77,12 @@ it follows.
 
 ## Models
 
-The model pickers start with a shortlist from my own Finnish/English tests, with
-prices and notes, and you can type to search everything OpenRouter offers.
+The model pickers start with a shortlist with prices and notes from a small
+Finnish/English test (one speaker, so treat it as a rough guide), and you can type to
+search everything OpenRouter offers.
 
 - `microsoft/mai-transcribe-2`, the default: fast and cheap, good on Finnish, masks profanity
-- `elevenlabs/scribe-v2`: the most accurate in my tests, keeps profanity
+- `elevenlabs/scribe-v2`: the most accurate in that test, keeps profanity
 
 `whisperer models` lists them in the terminal.
 

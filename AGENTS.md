@@ -144,7 +144,9 @@ cleanup for the session without saving.
 
 **Benchmarking.** `whisperer record` records clips to `~/.local/share/whisperer/samples/`
 and asks for a reference transcript (drafted by `draft_model`, kept separate from
-`model` to avoid bias), or use `--save-dir` and rename the corrected `*.draft.txt` to
+`model` to avoid bias). Nothing is written until you answer: Enter keeps the draft as
+reference, typed text replaces it, `-` saves the audio only, `x` deletes the clip.
+Alternatively use `--save-dir` and rename the corrected `*.draft.txt` to
 `*.txt`. `whisperer bench [FILES|DIRS] [-m MODEL ...] [--keyterms-ab] [--workers N]`
 prints transcript, latency, WER and cost. WER ignores case, punctuation and
 `[sound-event]` tags but counts word splits. Requests retry on 402/429.

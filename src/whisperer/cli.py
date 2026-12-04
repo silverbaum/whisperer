@@ -197,20 +197,24 @@ def cmd_record(args: argparse.Namespace) -> int:
             if seconds < MIN_SECONDS:
                 print("  too short, discarded\n")
                 continue
-            clip = save_clip(out, wav)
             draft = ""
             try:
                 draft = transcribe_full(wav, model=args.draft_model, language=args.language,
                                         keyterms=keyterms, prompt=args.prompt).text
             except TranscriptionError as e:
                 print(f"  (draft transcription failed: {e})")
-            print(f"  saved {clip.name} ({seconds:.1f}s)\n  draft: {draft}")
-            ref = input("  reference — Enter keeps draft, or type the exact words you said, '-' skips: ").strip()
+            print(f"  {seconds:.1f}s recorded\n  draft: {draft}")
+            ref = input("  reference — Enter keeps the draft, or type the exact words you said; "
+                        "'-' saves the audio only, 'x' deletes the clip: ").strip()
+            if ref.lower() == "x":
+                print("  deleted, nothing saved\n")
+                continue
+            clip = save_clip(out, wav)
             if ref == "-":
-                print("  no reference written\n")
+                print(f"  saved {clip.name}, no reference\n")
                 continue
             clip.with_suffix(".txt").write_text((ref or draft) + "\n")
-            print(f"  wrote {clip.with_suffix('.txt').name}\n")
+            print(f"  saved {clip.name} and {clip.with_suffix('.txt').name}\n")
     except (KeyboardInterrupt, EOFError):
         if rec.recording:
             rec.stop()
