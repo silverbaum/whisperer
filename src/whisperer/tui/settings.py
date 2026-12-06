@@ -22,15 +22,15 @@ class SettingsScreen(ModalScreen):
     DEFAULT_CSS = """
     SettingsScreen { align: center middle; }
     SettingsScreen > Vertical {
-        width: 76; max-width: 100%; height: auto;
+        width: 76; max-width: 100%; height: auto; max-height: 100%; overflow-y: auto;
         border: round $accent; background: $surface; padding: 1 2;
     }
     SettingsScreen .title { text-style: bold; margin-bottom: 1; }
     SettingsScreen Grid { grid-size: 2; grid-columns: 22 1fr; grid-rows: 3; height: auto; }
     SettingsScreen Grid Label { padding: 1 0; }
     SettingsScreen .help { width: 100%; color: $text-muted; margin-top: 1; }
-    SettingsScreen Horizontal { height: auto; margin-top: 1; align-horizontal: right; }
-    SettingsScreen Button { margin-left: 1; }
+    SettingsScreen #buttons { height: auto; margin-top: 1; align-horizontal: right; }
+    SettingsScreen #buttons Button { margin-left: 1; }
     """
     BINDINGS = [Binding("escape", "cancel", "Cancel"), Binding("ctrl+s", "save", "Save")]
 
@@ -73,7 +73,7 @@ class SettingsScreen(ModalScreen):
             yield Label("Hotkey syntax: <ctrl>, <alt>, <cmd>, <shift>, <space>, <f13>, letters. "
                         "Transcripts are kept in ~/.local/share/whisperer/history.jsonl; 0 deletes it. "
                         "Changes are saved to config.toml.", classes="help")
-            with Horizontal():
+            with Horizontal(id="buttons"):
                 yield Button("Cancel", id="cancel")
                 yield Button("Save", variant="primary", id="save")
 
