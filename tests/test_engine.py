@@ -442,7 +442,7 @@ def test_pure_silence_returns_the_ui_to_idle():
 def test_job_queued_before_a_cancel_is_dropped_even_if_already_taken():
     f = Fakes()
     e = f.engine()
-    e._jobs.put((b"WAV", 1.0, e._epoch - 1))  # as if cancel() ran right after the worker took it
+    e._jobs.put((b"WAV", 1.0, e._epoch - 1, 0.0))  # as if cancel() ran right after the worker took it
     e.start_worker()
     e.wait_idle()
     assert f.transcribe_calls == [] and f.inserted == []
@@ -466,3 +466,35 @@ def test_save_clip_never_overwrites_and_is_private(tmp_path):
     assert len(paths) == 3
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in paths)
     assert stat.S_IMODE((tmp_path / "c").stat().st_mode) == 0o700
+
+
+# ---------------------------------------------------------------- timings
+
+def test_dictation_records_stage_timings_outcome_and_providers():
+    from whisperer.engine import timing_text
+    f = Fakes()
+    f.transcribe = lambda audio, **kw: Result("um hello world", {"cost": 0.001}, provider="Azure")
+
+    def cleanup(text, *, usage, **kw):
+        usage.update(cost=0.0002, provider="DeepInfra")
+        return "Hello world.", None
+    f.cleanup = cleanup
+    d = f.engine(cleanup=True).process(b"WAV", seconds=1.0, queued_at=__import__("time").monotonic() - 0.5)
+    assert d.queue_s >= 0.5 and d.stt_s >= 0 and d.cleanup_s >= 0 and d.insert_s >= 0
+    assert d.total_s >= d.queue_s + d.stt_s
+    assert d.cleanup_outcome == "changed" and d.stt_provider == "Azure" and d.cleanup_provider == "DeepInfra"
+    assert timing_text(d).startswith(f"{d.total_s:.2f} s (queue")
+
+
+@pytest.mark.parametrize("result, outcome", [
+    (("um hello world", None), "unchanged"),
+    (("um hello world", "timed out after 6s"), "fallback: timed out after 6s"),
+])
+def test_cleanup_outcome(result, outcome):
+    f = Fakes(cleanup_result=result)
+    assert f.engine(cleanup=True).process(b"WAV", seconds=1.0).cleanup_outcome == outcome
+
+
+def test_no_cleanup_means_no_cleanup_timing():
+    d = Fakes().engine().process(b"WAV", seconds=1.0)
+    assert d.cleanup_s is None and d.cleanup_outcome is None and d.queue_s is None

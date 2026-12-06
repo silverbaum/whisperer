@@ -106,5 +106,6 @@ alternative and Scribe the accurate one.
 - `whisperer --help` lists every command: config, history, microphone, benchmarking.
 - Settings live in `~/.config/whisperer/config.toml` (`whisperer config edit`).
 - History is in `~/.local/share/whisperer/history.jsonl`, readable only by you.
+  `whisperer history --stats` shows where the time goes (transcription, cleanup, paste).
 - `whisperer run --plain` prints a simple log instead of the dashboard.
 - Developing: `uv sync`, `uv run whisperer`, `uv run pytest`. See [AGENTS.md](AGENTS.md).

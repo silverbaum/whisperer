@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import statistics
 import threading
 from dataclasses import asdict, dataclass, fields
 from datetime import date, datetime
@@ -31,12 +32,26 @@ class Entry:
     stt_cost: float | None
     cleanup_cost: float | None
     inserted: bool
+    # Timings in seconds and what served the request; absent in entries saved
+    # before whisperer recorded them (they load as None).
+    queue_s: float | None = None
+    stt_s: float | None = None
+    cleanup_s: float | None = None
+    insert_s: float | None = None
+    total_s: float | None = None
+    cleanup_outcome: str | None = None
+    stt_provider: str | None = None
+    cleanup_provider: str | None = None
 
     @classmethod
     def from_dictation(cls, d: Dictation, when: datetime | None = None) -> "Entry":
+        r = lambda v: None if v is None else round(v, 3)  # noqa: E731
         return cls(time=(when or datetime.now()).isoformat(timespec="seconds"), text=d.text, raw=d.raw,
                    seconds=d.seconds, model=d.model, cleanup_model=d.cleanup_model,
-                   stt_cost=d.stt_cost, cleanup_cost=d.cleanup_cost, inserted=d.inserted)
+                   stt_cost=d.stt_cost, cleanup_cost=d.cleanup_cost, inserted=d.inserted,
+                   queue_s=r(d.queue_s), stt_s=r(d.stt_s), cleanup_s=r(d.cleanup_s), insert_s=r(d.insert_s),
+                   total_s=r(d.total_s), cleanup_outcome=d.cleanup_outcome,
+                   stt_provider=d.stt_provider, cleanup_provider=d.cleanup_provider)
 
     @property
     def when(self) -> datetime:
@@ -53,6 +68,7 @@ class Entry:
 
 
 _FIELDS = {f.name for f in fields(Entry)}
+_NUMBERS = {"stt_cost", "cleanup_cost", "queue_s", "stt_s", "cleanup_s", "insert_s", "total_s"}
 
 
 class History:
@@ -78,7 +94,11 @@ class History:
         for line in lines:
             try:
                 data = json.loads(line)
-                entry = Entry(**{k: data.get(k) for k in _FIELDS})
+                values = {k: data.get(k) for k in _FIELDS}
+                for k in _NUMBERS:  # a hand-edited or garbled number must not break rendering
+                    if isinstance(values[k], bool) or not isinstance(values[k], (int, float)):
+                        values[k] = None
+                entry = Entry(**values)
                 entry.when  # must have a valid timestamp
                 if not isinstance(entry.text, str) or not isinstance(entry.raw, str):
                     raise ValueError("missing text")
@@ -151,3 +171,46 @@ class History:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
         tmp.replace(self.path)  # atomic: never leaves a half-written history
+
+
+# ---------------------------------------------------------------- statistics
+
+
+def _pct(values: list[float], q: float) -> float:
+    values = sorted(values)
+    return values[min(len(values) - 1, round(q * (len(values) - 1)))]
+
+
+def stats(entries: list[Entry]) -> str:
+    """Median and p95 per stage, per model and provider, and how often cleanup
+    fell back to the raw text. Only entries with timings count."""
+    timed = [e for e in entries if e.total_s is not None]
+    if not timed:
+        return "No timings yet: they are recorded for dictations made from now on."
+    lines = [f"{len(timed)} timed dictation{'s' * (len(timed) != 1)}  (median / p95 seconds)", ""]
+
+    def row(label: str, values: list[float]) -> None:
+        if values:
+            lines.append(f"  {label:<44} {statistics.median(values):6.2f} {_pct(values, 0.95):6.2f}   n={len(values)}")
+
+    for label, attr in (("total, end of recording to paste", "total_s"), ("waiting in queue", "queue_s"),
+                        ("transcription", "stt_s"), ("cleanup", "cleanup_s"), ("paste", "insert_s")):
+        row(label, [getattr(e, attr) for e in timed if getattr(e, attr) is not None])
+    groups: dict[str, list[float]] = {}
+    for e in timed:
+        if e.stt_s is not None:
+            groups.setdefault(f"transcription · {e.model}" + (f" @{e.stt_provider}" if e.stt_provider else ""),
+                              []).append(e.stt_s)
+        if e.cleanup_s is not None and e.cleanup_model:
+            groups.setdefault(f"cleanup · {e.cleanup_model}"
+                              + (f" @{e.cleanup_provider}" if e.cleanup_provider else ""), []).append(e.cleanup_s)
+    if groups:
+        lines.append("")
+        for label in sorted(groups):
+            row(label, groups[label])
+    cleaned = [e for e in timed if e.cleanup_outcome]
+    if cleaned:
+        fell = [e for e in cleaned if e.cleanup_outcome.startswith("fallback")]
+        lines += ["", f"  cleanup fell back to the raw text in {len(fell)} of {len(cleaned)} "
+                      f"({100 * len(fell) / len(cleaned):.0f}%)"]
+    return "\n".join(lines)

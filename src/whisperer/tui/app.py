@@ -114,6 +114,7 @@ class WhispererApp(App):
         self.session_cost = 0.0
         self.session_count = 0
         self.last_cost: float | None = None
+        self.last_time: float | None = None  # seconds from end of recording to paste
 
     # ------------------------------------------------------------ layout
 
@@ -193,7 +194,8 @@ class WhispererApp(App):
 
     def refresh_costs(self) -> None:
         n = self.session_count
-        parts = [f"last {money(self.last_cost)}", f"session {money(self.session_cost, 4)} ({n} dictation{'s' * (n != 1)})"]
+        last = f"last {money(self.last_cost)}" + (f" in {self.last_time:.1f}s" if self.last_time is not None else "")
+        parts = [last, f"session {money(self.session_cost, 4)} ({n} dictation{'s' * (n != 1)})"]
         if self.history.size:
             parts.append(f"today {money(self.history.cost_on(date.today()), 4)}")
         self.costs_text = " · ".join(parts)
@@ -328,6 +330,7 @@ class WhispererApp(App):
             self.session_cost += event.cost or 0.0
             self.session_count += 1
             self.last_cost = event.cost
+            self.last_time = event.total_s
             self.add_history(event)
             self.refresh_costs()
         elif isinstance(event, Notice):

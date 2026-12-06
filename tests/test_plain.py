@@ -45,3 +45,8 @@ def test_phases_and_notices_without_tty(capsys):
 def test_text_that_was_not_pasted_says_so(capsys):
     out = run([d(inserted=False)], capsys)
     assert "NOT INSERTED: Hi." in out
+
+
+def test_cost_line_includes_timing(capsys):
+    out = run([d(total_s=1.42, stt_s=0.91, cleanup_s=0.38, insert_s=0.13)], capsys)
+    assert "took 1.42 s (transcribe 0.91 · cleanup 0.38 · paste 0.13)" in out

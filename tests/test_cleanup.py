@@ -229,3 +229,14 @@ def test_long_text_cut_to_a_third_is_still_rejected(post):
     post(reply("<clean>We go through the budget and hiring.</clean>"))
     out, problem = cl.cleanup(raw, api_key="k")
     assert out == raw and "length" in problem
+
+
+def test_reports_which_provider_served_cleanup(post):
+    def fake(url, **kw):
+        body = {"choices": [{"message": {"content": "<clean>Fine.</clean>"}, "finish_reason": "stop"}],
+                "usage": {"cost": 0.0001}, "provider": "DeepInfra"}
+        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+    post(fake)
+    usage = {}
+    cl.cleanup("fine", api_key="k", usage=usage)
+    assert usage["provider"] == "DeepInfra"

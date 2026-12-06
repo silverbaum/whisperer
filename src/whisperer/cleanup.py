@@ -196,6 +196,8 @@ def cleanup(
         resp.raise_for_status()
         if usage is not None:
             usage.update(resp.json().get("usage") or {})
+            if isinstance(resp.json().get("provider"), str):
+                usage["provider"] = resp.json()["provider"]
         choice = resp.json()["choices"][0]
         out = (choice["message"]["content"] or "").strip()
     except httpx.TimeoutException:

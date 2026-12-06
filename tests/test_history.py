@@ -153,3 +153,32 @@ def test_delete_leaves_entries_outside_the_visible_window():
     assert [e.text for e in shown] == ["t3", "t4", "t5"]
     assert small.delete(shown[0])
     assert [e.text for e in big.load()] == ["t0", "t1", "t2", "t4", "t5"]
+
+
+def _timed(text, total, stt, cleanup=None, outcome=None, model="stt/a"):
+    return Dictation(raw=text, text=text, seconds=1.0, model=model, cleanup_model="chat/b" if cleanup else None,
+                     stt_cost=0.001, cleanup_cost=None, inserted=True, stt_s=stt, cleanup_s=cleanup,
+                     insert_s=0.1, total_s=total, cleanup_outcome=outcome, cleanup_provider="Groq" if cleanup else None)
+
+
+def test_timings_round_trip_and_old_entries_load_without_them():
+    h = History(10)
+    h.add(_timed("new", 1.23456, 0.9, 0.2, "changed"))
+    h.path.write_text(h.path.read_text()
+                      + '{"time": "2026-12-01T10:00:00", "text": "old", "raw": "old", "seconds": 1.0, '
+                        '"model": "m", "cleanup_model": null, "stt_cost": null, "cleanup_cost": null, "inserted": true}\n'
+                      + '{"time": "2026-12-01T10:00:01", "text": "odd", "raw": "odd", "seconds": 1.0, "model": "m", '
+                        '"cleanup_model": null, "stt_cost": "oops", "cleanup_cost": null, "inserted": true, "total_s": "x"}\n')
+    new, old, odd = h.load()
+    assert new.total_s == 1.235 and new.cleanup_outcome == "changed" and new.cleanup_provider == "Groq"
+    assert old.total_s is None and old.stt_s is None
+    assert odd.stt_cost is None and odd.total_s is None
+
+
+def test_stats_reports_stages_models_and_fallback_rate():
+    entries = [Entry.from_dictation(_timed(f"t{i}", 1.0 + i / 10, 0.8, 0.3, "fallback: x" if i == 0 else "changed"))
+               for i in range(4)]
+    out = history.stats(entries)
+    assert "4 timed dictations" in out and "transcription · stt/a" in out and "cleanup · chat/b @Groq" in out
+    assert "fell back to the raw text in 1 of 4 (25%)" in out
+    assert "No timings yet" in history.stats([])

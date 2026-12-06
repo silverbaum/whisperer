@@ -9,6 +9,7 @@ from textual.containers import VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Footer, Label, Static
 
+from ..engine import timing_text
 from ..history import Entry
 
 
@@ -21,7 +22,7 @@ class FullTextScreen(ModalScreen):
     FullTextScreen { align: center middle; }
     #box { width: 90%; max-width: 110; height: auto; max-height: 85%;
            border: round $accent; background: $surface; padding: 0 1; }
-    #meta { color: $text-muted; }
+    #meta, #timing { color: $text-muted; }
     .heading { text-style: bold; margin-top: 1; }
     """
     BINDINGS = [
@@ -39,8 +40,15 @@ class FullTextScreen(ModalScreen):
         e = self.entry
         meta = (f"{e.when:%Y-%m-%d %H:%M} · {e.seconds:.1f}s · {e.model}"
                 + (f" + {e.cleanup_model}" if e.cleaned else "") + f" · {_money(e.cost)}")
+        timing = timing_text(e)
+        served = " · ".join(x for x in (
+            f"transcribed by {e.stt_provider}" if e.stt_provider else "",
+            f"cleaned by {e.cleanup_provider}" if e.cleanup_provider else "",
+            f"cleanup {e.cleanup_outcome}" if e.cleanup_outcome else "") if x)
         with VerticalScroll(id="box"):
             yield Label(meta, id="meta")
+            if timing or served:
+                yield Label(" · ".join(x for x in (timing, served) if x), id="timing", classes="meta")
             if e.cleaned:
                 yield Label("Cleaned", classes="heading")
             yield Static(Text(e.text), id="text")

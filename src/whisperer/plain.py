@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import sys
 
-from .engine import Dictation, Event, Notice, Phase, PhaseChanged, RecordingStarted, RecordingStopped
+from .engine import Dictation, Event, Notice, Phase, PhaseChanged, RecordingStarted, RecordingStopped, timing_text
 from .indicator import CLEAR, LOCK, StatusLine
 
 
@@ -23,8 +23,11 @@ def fmt_cost(cost: float | None) -> str:
 def cost_line(d: Dictation) -> str:
     total = fmt_cost(d.cost)
     if d.cleanup_model is None:
-        return f"cost {total}"
-    return f"cost {total} (transcription {fmt_cost(d.stt_cost)} + cleanup {fmt_cost(d.cleanup_cost)})"
+        line = f"cost {total}"
+    else:
+        line = f"cost {total} (transcription {fmt_cost(d.stt_cost)} + cleanup {fmt_cost(d.cleanup_cost)})"
+    timing = timing_text(d)
+    return f"{line}, took {timing}" if timing else line
 
 
 class PlainUI:

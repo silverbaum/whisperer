@@ -179,7 +179,14 @@ Stored by name; if unplugged, falls back to the system default and switches back
 it returns. Bluetooth headset mics drop to call quality, so the built-in mic is often better.
 
 **History.** `history.jsonl` (mode 0600) stores raw and cleaned text, models, duration
-and cost, trimmed to `history_size`. `whisperer history [-n N] [--raw] [--clear] [--path]`.
+and cost, trimmed to `history_size`. Since Dec 2026 also timings in seconds (`queue_s`,
+`stt_s`, `cleanup_s`, `insert_s`, `total_s` from end of recording to paste),
+`cleanup_outcome` (`changed` / `unchanged` / `fallback: reason`) and `cleanup_provider`
+(from the chat response's `provider`; the STT response doesn't report one, so
+`stt_provider` is usually empty). Older entries load with these as None.
+`whisperer history [-n N] [--raw] [--clear] [--path] [--stats]`; `--stats` prints median
+and p95 per stage, per model/provider, and the cleanup fallback rate. The dashboard shows
+"last $x in 1.4s" and the details view (v) the per-stage breakdown.
 
 **Plain mode.** `whisperer run --plain` (also used when stdout isn't a TTY); `c` toggles
 cleanup for the session without saving.

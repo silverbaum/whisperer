@@ -36,6 +36,7 @@ class Result:
     text: str
     usage: dict = field(default_factory=dict)
     keyterms_dropped: bool = False  # provider rejected keyterms; retried without
+    provider: str | None = None  # which OpenRouter provider served it, when reported
 
     @property
     def cost(self) -> float | None:
@@ -169,7 +170,9 @@ def transcribe_full(
             raise
         body = _post(payload, key, timeout)
         dropped = True
-    return Result(clean(body["text"]), body.get("usage") or {}, dropped)
+    provider = body.get("provider")
+    return Result(clean(body["text"]), body.get("usage") or {}, dropped,
+                  provider if isinstance(provider, str) else None)
 
 
 def transcribe(audio: bytes, **kwargs) -> str:

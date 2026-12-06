@@ -17,6 +17,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -149,11 +150,32 @@ class Dictation:
     stt_cost: float | None
     cleanup_cost: float | None
     inserted: bool
+    # Seconds per stage (None when the stage didn't run) and where time went.
+    queue_s: float | None = None  # waiting behind an earlier dictation
+    stt_s: float | None = None
+    cleanup_s: float | None = None
+    insert_s: float | None = None
+    total_s: float | None = None  # from the end of recording until the text was pasted
+    cleanup_outcome: str | None = None  # "changed", "unchanged", "fallback: <reason>"; None = off
+    stt_provider: str | None = None
+    cleanup_provider: str | None = None
 
     @property
     def cost(self) -> float | None:
         known = [c for c in (self.stt_cost, self.cleanup_cost) if c is not None]
         return sum(known) if known else None
+
+
+def timing_text(d) -> str:
+    """'1.42 s (transcribe 0.91 · cleanup 0.38 · paste 0.13)' for a Dictation
+    or history Entry; '' when nothing was measured (older entries)."""
+    if d.total_s is None:
+        return ""
+    parts = [(label, v) for label, v in (("queue", d.queue_s), ("transcribe", d.stt_s),
+                                         ("cleanup", d.cleanup_s), ("paste", d.insert_s))
+             if v is not None and not (label == "queue" and v < 0.05)]
+    detail = " · ".join(f"{label} {v:.2f}" for label, v in parts)
+    return f"{d.total_s:.2f} s" + (f" ({detail})" if detail else "")
 
 
 @dataclass(frozen=True)
@@ -234,9 +256,9 @@ class Engine:
         self._listener_factory = listener_factory
         self._sound = sound
         self._lock = threading.Lock()
-        # (audio, seconds, epoch). cancel() bumps the epoch, so a job that was
+        # (audio, seconds, epoch, queued_at). cancel() bumps the epoch, so a job that was
         # queued before a cancel is dropped even if the worker already took it.
-        self._jobs: queue.Queue[tuple[bytes, float, int]] = queue.Queue()
+        self._jobs: queue.Queue[tuple[bytes, float, int, float]] = queue.Queue()
         self._epoch = 0
         self._listener = None
         self._worker: threading.Thread | None = None
@@ -401,7 +423,7 @@ class Engine:
     def enqueue(self, wav: bytes, seconds: float) -> None:
         """Queue a recording for the worker."""
         with self._lock:
-            self._jobs.put((wav, seconds, self._epoch))
+            self._jobs.put((wav, seconds, self._epoch, time.monotonic()))
 
     def toggle(self) -> None:
         if self.recording:
@@ -420,13 +442,13 @@ class Engine:
                     self._jobs.put(job)
                     self._jobs.task_done()
                     return
-                wav, seconds, epoch = job
+                wav, seconds, epoch, queued_at = job
                 if epoch != self._epoch:  # cancelled after it was queued
                     self._jobs.task_done()
                     continue
                 self._busy = True
             try:
-                self.process(wav, seconds=seconds)
+                self.process(wav, seconds=seconds, queued_at=queued_at)
             except Exception as e:  # never let one bad job kill the worker
                 self._emit(Notice(f"unexpected error: {e}", "error"))
                 self._emit(PhaseChanged(Phase.IDLE))
@@ -443,22 +465,25 @@ class Engine:
             return None
 
     def process(self, audio: bytes, *, seconds: float = 0.0, audio_format: str = "wav",
-                insert: bool = True) -> Dictation | None:
+                insert: bool = True, queued_at: float | None = None) -> Dictation | None:
         """Transcribe (and maybe clean up and insert) one recording.
         Returns the Dictation, or None if nothing usable came back."""
         # A frozen copy: changes made while this dictation runs apply from the next one.
         s = replace(self.settings, keyterms=list(self.settings.keyterms))
         try:
-            return self._process(s, audio, seconds, audio_format, insert)
+            return self._process(s, audio, seconds, audio_format, insert, queued_at)
         finally:
             self._emit(PhaseChanged(Phase.IDLE))
 
     def _process(self, s: Settings, audio: bytes, seconds: float, audio_format: str,
-                 insert: bool) -> Dictation | None:
+                 insert: bool, queued_at: float | None = None) -> Dictation | None:
+        started = time.monotonic()
+        queue_s = started - queued_at if queued_at is not None else None
         clip = None
         if s.save_dir and audio_format == "wav":  # keep every clip, also when transcription fails
             clip = self._save(Path(s.save_dir), audio)
         self._emit(PhaseChanged(Phase.TRANSCRIBING, s.model))
+        t = time.monotonic()
         try:
             res = self._transcribe(audio, model=s.model, audio_format=audio_format, language=s.language,
                                    keyterms=s.active_keyterms(), prompt=s.prompt)
@@ -469,6 +494,7 @@ class Engine:
             self._emit(Notice(f"transcription failed: {e}{kept}", "error"))
             self._sound("error", s.sounds)
             return None
+        stt_s = time.monotonic() - t
         if self._stale():
             return None
         if res.keyterms_dropped:
@@ -488,9 +514,11 @@ class Engine:
             return None
 
         text, cleanup_cost = res.text, None
+        cleanup_s = outcome = cleanup_provider = None
         if s.cleanup:
             self._emit(PhaseChanged(Phase.CLEANING, s.cleanup_model))
             usage: dict = {}
+            t = time.monotonic()
             try:
                 text, problem = self._cleanup(res.text, model=s.cleanup_model, keyterms=s.active_keyterms(),
                                               instructions=s.cleanup_instructions, guide=s.guide(),
@@ -498,16 +526,21 @@ class Engine:
                                               usage=usage)
             except Exception as e:  # cleanup is optional: never lose the transcript to it
                 text, problem = res.text, f"failed unexpectedly ({e})"
+            cleanup_s = time.monotonic() - t
             if problem:
                 self._emit(Notice(f"cleanup {problem}; using raw transcript", "warn"))
+            outcome = f"fallback: {problem}" if problem else ("changed" if text != res.text else "unchanged")
             cleanup_cost = usage_cost(usage)
+            cleanup_provider = usage.get("provider")
 
         if self._stale():
             return None
         inserted = False
+        insert_s = None
         if insert:
             from .permissions import NeedsPermission
 
+            t = time.monotonic()
             try:
                 self._insert(text + (" " if s.trailing_space else ""), s.insert)
                 inserted = True
@@ -516,10 +549,15 @@ class Engine:
             except Exception as e:
                 self._emit(Notice(f"could not insert text: {e}", "error"))
                 self._sound("error", s.sounds)
+            insert_s = time.monotonic() - t
 
+        total_s = time.monotonic() - started + (queue_s or 0.0)
         d = Dictation(raw=res.text, text=text, seconds=seconds, model=s.model,
                       cleanup_model=s.cleanup_model if s.cleanup else None,
-                      stt_cost=res.cost, cleanup_cost=cleanup_cost, inserted=inserted)
+                      stt_cost=res.cost, cleanup_cost=cleanup_cost, inserted=inserted,
+                      queue_s=queue_s, stt_s=stt_s, cleanup_s=cleanup_s, insert_s=insert_s,
+                      total_s=total_s, cleanup_outcome=outcome,
+                      stt_provider=getattr(res, "provider", None), cleanup_provider=cleanup_provider)
         self.session_cost += d.cost or 0.0
         self._emit(d)
         return d

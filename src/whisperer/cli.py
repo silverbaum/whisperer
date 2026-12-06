@@ -397,6 +397,10 @@ def cmd_history(args: argparse.Namespace) -> int:
     if args.path:
         print(h.path)
         return 0
+    if args.stats:
+        from .history import stats
+        print(stats(h.load()))
+        return 0
     entries = h.load()[-args.n:] if args.n else h.load()
     if not entries:
         print("No saved transcripts." + ("" if size else " Saving is off (history_size = 0)."))
@@ -404,7 +408,8 @@ def cmd_history(args: argparse.Namespace) -> int:
     for e in entries:
         stamp = e.when.strftime("%H:%M" if e.when.date() == date.today() else "%b %d %H:%M")
         cost = "     n/a" if e.cost is None else f"${e.cost:.5f}"
-        print(f"{stamp:>12}  {cost}  {e.raw if args.raw else e.text}")
+        took = "     " if e.total_s is None else f"{e.total_s:4.1f}s"
+        print(f"{stamp:>12}  {cost}  {took}  {e.raw if args.raw else e.text}")
     print(f"\n{len(entries)} shown · keeping the last {size} (config history_size) · "
           f"today ${h.cost_on(date.today()):.4f}")
     return 0
@@ -604,6 +609,8 @@ def build_parser() -> argparse.ArgumentParser:
     hs.add_argument("--raw", action="store_true", help="show the transcript before cleanup")
     hs.add_argument("--clear", action="store_true", help="delete all saved transcripts")
     hs.add_argument("--path", action="store_true", help="print where history is stored")
+    hs.add_argument("--stats", action="store_true",
+                    help="median and p95 time per stage, model and provider, and the cleanup fallback rate")
     hs.set_defaults(func=cmd_history)
 
     ky = sub.add_parser("key", help="set, check or remove the OpenRouter API key (macOS Keychain)")
