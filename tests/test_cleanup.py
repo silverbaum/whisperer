@@ -216,3 +216,16 @@ def test_retries_stop_at_the_deadline(post, monkeypatch):
     resp = openrouter.post_with_retry("https://x", retries=5, timeout=10, deadline=openrouter.time.monotonic() + 0.5)
     assert resp.status_code == 503 and len(calls) == 1  # a 0.6 s backoff would overshoot the deadline
     assert calls[0] <= 0.5
+
+
+def test_short_self_correction_may_shrink_a_lot(post):
+    raw = "um so, uh, Tuesday no wait Wednesday works"
+    post(reply("<clean>Wednesday works.</clean>"))
+    assert cl.cleanup(raw, api_key="k") == ("Wednesday works.", None)
+
+
+def test_long_text_cut_to_a_third_is_still_rejected(post):
+    raw = "So the plan for next week is that we first go through the budget, then the hiring plan, " * 3
+    post(reply("<clean>We go through the budget and hiring.</clean>"))
+    out, problem = cl.cleanup(raw, api_key="k")
+    assert out == raw and "length" in problem

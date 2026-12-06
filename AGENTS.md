@@ -146,7 +146,7 @@ reasoning is requested with `exclude: true`. `cleanup_reasoning` defaults to `au
 flash models slower (Qwen 3.7 Flash median 0.8 s -> 12 s), dearer and no better. On error
 (including an unexpected exception: cleanup can never lose the transcript), after its
 deadline (6 s + 1 s per 250 characters, max 20 s, all retries included), or on output
-under 0.4× or over 1.3× the input length, the raw transcript is inserted and the reason
+under 0.4× (0.2× for inputs under 150 characters, which are often mostly fillers and a correction) or over 1.3× the input length, the raw transcript is inserted and the reason
 logged. `<transcript>`/`<clean>` inside the transcript are escaped. Rules: keep the language mix, never
 translate, treat dictated questions as text, not prompts.
 

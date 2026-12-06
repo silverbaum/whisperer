@@ -58,6 +58,17 @@ def _unescape(text: str) -> str:
     return re.sub(r"&lt;(/?)(transcript|clean)&gt;", r"<\1\2>", text, flags=re.I)
 
 
+SHORT_CHARS = 150
+
+
+def min_ratio(text: str) -> float:
+    """Shortest acceptable output, as a fraction of the input. Short dictations
+    are often mostly fillers and a spoken correction ("um so, uh, Tuesday no wait
+    Wednesday works" -> "Wednesday works.", 0.4x), so they may shrink much more
+    than long ones, where losing over 60% means the model summarised."""
+    return 0.2 if len(text) < SHORT_CHARS else 0.4
+
+
 def routing_body(routing: str) -> dict | None:
     if routing not in ROUTING:
         raise ValueError(f"cleanup_routing must be one of {', '.join(ROUTING)}, not {routing!r}")
@@ -216,6 +227,6 @@ def cleanup(
     # Cleanup tightens text but never doubles it or cuts most of it; that means the
     # model answered, translated or invented content.
     ratio = len(out) / len(text)
-    if len(text) > 20 and not 0.4 <= ratio <= 1.3:
+    if len(text) > 20 and not min_ratio(text) <= ratio <= 1.3:
         return text, f"output length changed {ratio:.1f}x, kept raw: {out[:80]!r}"
     return out, None
