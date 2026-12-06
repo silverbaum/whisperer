@@ -11,11 +11,9 @@ import threading
 from pathlib import Path
 
 from . import __version__
+from . import config
 from .config import (
-    CONFIG_FILE,
-    KEYTERMS_FILE,
     OPTIONS,
-    SAMPLES_DIR,
     env_name,
     load_config,
     load_keyterms,
@@ -47,7 +45,9 @@ def pick_device(args: argparse.Namespace) -> str | None:
 
     saved, source = resolve("device")
     spec = args.device or saved
-    first_launch = source == "default" and not args.device and sys.stdin.isatty() and len(list_inputs()) > 1
+    # Ask once, before anything has been saved; an unset device after that means "system default".
+    first_launch = (source == "default" and not config.CONFIG_FILE.exists() and not args.device
+                    and sys.stdin.isatty() and len(list_inputs()) > 1)
     if args.choose_device or first_launch:
         if first_launch:
             print("Which microphone should whisperer use? (change later with `whisperer devices select`)")
@@ -106,8 +106,33 @@ def watch_keys(on_key) -> "callable":
     return lambda: termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
 
+def single_instance_lock():
+    """Hold an exclusive lock for as long as the returned file stays open, or
+    return None if another whisperer already holds it (two hotkey listeners
+    would record and paste everything twice)."""
+    import fcntl
+
+    path = config.CACHE_DIR / "run.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    f.truncate(0)
+    f.write(str(os.getpid()))
+    f.flush()
+    return f
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     from .credentials import get_api_key
+
+    lock = single_instance_lock()
+    if lock is None:
+        log("whisperer is already running in another window; quit that one first")
+        return 1
 
     settings = Settings.from_args(args, keyterms_from(args))
     if not args.plain and sys.stdin.isatty() and sys.stdout.isatty():
@@ -116,7 +141,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         settings.device = args.device or resolve("device")[0]  # picked in the dashboard (d)
         settings.history_size = resolve("history_size")[0]
         # First run (no key, or no config yet) or `whisperer setup`: walk through setup.
-        first_run = not get_api_key() or not CONFIG_FILE.exists()
+        first_run = not get_api_key() or not config.CONFIG_FILE.exists()
         run_dashboard(settings, onboarding=first_run or getattr(args, "setup", False))
         return 0
     if not get_api_key():
@@ -145,7 +170,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     def on_key(ch: str) -> None:
         if ch.lower() == "s" or ch == "\x1b":
             if not engine.cancel():
-                log("nothing to stop")
+                log("nothing to discard")
         elif ch.lower() == "c":
             settings.cleanup = not settings.cleanup  # applies from the next dictation
             log(f"cleanup {'on (' + settings.cleanup_model + ')' if settings.cleanup else 'off'} for this session")
@@ -156,7 +181,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     log(f"input: {device_label(settings.device)}")
     log(f"ready — hotkey {settings.hotkey} ({how})\nModel: {settings.model}"
         + (f", cleanup {settings.cleanup_model} ({settings.cleanup_reasoning})" if settings.cleanup else "")
-        + ".\nPress c to toggle cleanup, s to stop a recording or transcription, Ctrl+C to quit.")
+        + ".\nPress c to toggle cleanup, s to discard a recording or transcription, Ctrl+C to quit.")
     try:
         engine.wait()
     except KeyboardInterrupt:
@@ -237,9 +262,9 @@ def cmd_record(args: argparse.Namespace) -> int:
 def cmd_bench(args: argparse.Namespace) -> int:
     from .bench import collect_files, report, run_bench
 
-    files = collect_files(args.files or [SAMPLES_DIR])
+    files = collect_files(args.files or [config.SAMPLES_DIR])
     if not files:
-        log(f"no audio files found (record some with `whisperer record`, saved to {SAMPLES_DIR})")
+        log(f"no audio files found (record some with `whisperer record`, saved to {config.SAMPLES_DIR})")
         return 1
     models = args.model or resolve("bench_models")[0]
     keyterms = keyterms_from(args)
@@ -261,7 +286,7 @@ def cmd_devices(args: argparse.Namespace) -> int:
     saved = resolve("device")[0]
     if args.action == "list":
         print(format_list(list_inputs(refresh=True), saved))
-        print(f"\nwhisperer default: {saved or 'system default'}  ({CONFIG_FILE})")
+        print(f"\nwhisperer default: {saved or 'system default'}  ({config.CONFIG_FILE})")
     elif args.action == "select":
         choice = choose_interactive(saved)
         if choice:
@@ -271,7 +296,13 @@ def cmd_devices(args: argparse.Namespace) -> int:
         if not args.name:
             log("usage: whisperer devices set NAME")
             return 2
-        dev = find_device(args.name)
+        if args.name.isdigit():  # the number shown by `whisperer devices`, 1-based
+            from .devices import list_inputs
+            devices = list_inputs(refresh=True)
+            n = int(args.name)
+            dev = devices[n - 1] if 1 <= n <= len(devices) else None
+        else:
+            dev = find_device(args.name)
         if dev is None and args.name.casefold() != "default":
             log(f"no input device matches '{args.name}'")
             return 1
@@ -287,7 +318,7 @@ def cmd_config(args: argparse.Namespace) -> int:
     from .config import ensure_config_file
 
     if args.action == "path":
-        print(CONFIG_FILE)
+        print(config.CONFIG_FILE)
         return 0
     if args.action == "edit":
         path = ensure_config_file()
@@ -316,7 +347,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         return 0
     # show
     cfg = load_config()
-    print(f"# {CONFIG_FILE}{'' if CONFIG_FILE.exists() else ' (not created yet)'}")
+    print(f"# {config.CONFIG_FILE}{'' if config.CONFIG_FILE.exists() else ' (not created yet)'}")
     for key in OPTIONS:
         value, source = resolve(key, cfg)
         print(f"{key:<21} = {value!r:<40} ({source})")
@@ -485,7 +516,7 @@ def build_parser() -> argparse.ArgumentParser:
     hints.add_argument("--keyterm", action="append", default=[],
                        help="extra vocabulary hint, repeatable or comma-separated; merged with config `keyterms`")
     hints.add_argument("--keyterms-file", type=Path, default=None,
-                       help=f"one keyterm per line (default {KEYTERMS_FILE}, used if it exists)")
+                       help=f"one keyterm per line (default {config.KEYTERMS_FILE}, used if it exists)")
     hints.add_argument("--prompt", default=d("prompt"), help=h("prompt"))
     hints.add_argument("--use-keyterms", action=argparse.BooleanOptionalAction, default=d("use_keyterms"),
                        help=h("use_keyterms"))
@@ -507,7 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
     mic.add_argument("--choose-device", action="store_true", help="pick the input device interactively at launch")
 
     p = argparse.ArgumentParser(prog="whisperer", description=__doc__,
-                                epilog=f"Settings: {CONFIG_FILE} (see `whisperer config`)")
+                                epilog=f"Settings: {config.CONFIG_FILE} (see `whisperer config`)")
     p.add_argument("-V", "--version", action="version", version=f"whisperer {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -537,15 +568,15 @@ def build_parser() -> argparse.ArgumentParser:
     rc = sub.add_parser("record", parents=[hints, mic], help="record bench clips with reference transcripts")
     rc.add_argument("--draft-model", default=d("draft_model"),
                     help=h("draft_model") + "; kept apart from `model` so the bench doesn't favour it")
-    rc.add_argument("--dir", type=Path, default=SAMPLES_DIR, help=f"output directory (default {SAMPLES_DIR})")
+    rc.add_argument("--dir", type=Path, default=config.SAMPLES_DIR, help=f"output directory (default {config.SAMPLES_DIR})")
     rc.set_defaults(func=cmd_record)
 
     bn = sub.add_parser("bench", parents=[hints], help="compare models on recorded clips")
-    bn.add_argument("files", nargs="*", type=Path, help=f"audio files or directories (default {SAMPLES_DIR})")
+    bn.add_argument("files", nargs="*", type=Path, help=f"audio files or directories (default {config.SAMPLES_DIR})")
     bn.add_argument("-m", "--model", action="append", help="model to include, repeatable (default: config `bench_models`)")
     bn.add_argument("--keyterms-ab", action="store_true", help="run each model with and without keyterms/prompt")
-    bn.add_argument("--workers", type=int, default=2,
-                    help="parallel requests (default 2; more can hit 402 credit reservations)")
+    bn.add_argument("--workers", type=int, default=1,
+                    help="parallel requests (default 1: parallel runs skew latency and can hit 402 credit reservations)")
     bn.set_defaults(func=cmd_bench)
 
     dv = sub.add_parser("devices", help="list or choose the microphone")

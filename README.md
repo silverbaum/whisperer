@@ -65,7 +65,7 @@ The keys are listed on screen; the main ones:
 | `d` | microphone |
 | `s` | settings: language, hotkey, hold-to-talk, sounds… |
 | `v` / `enter` | show / copy the selected dictation |
-| `esc` | stop: discard the recording or the transcription in progress |
+| `esc` | discard the recording, or the result of the transcription in progress |
 
 **Key terms** make a big difference for names. In a test with made-up names, every
 model that supports them got them all right with key terms and missed some without. They're saved in

@@ -15,6 +15,9 @@ def isolated_files(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "_LEGACY_SETTINGS", cfg / "settings.json")
     monkeypatch.setattr(history, "HISTORY_FILE", tmp_path / "data" / "history.jsonl")
     monkeypatch.setattr(catalog, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(config, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(config, "SAMPLES_DIR", tmp_path / "data" / "samples")
 
     class NoKeychain:
         def get_password(self, *a):

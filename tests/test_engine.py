@@ -342,11 +342,11 @@ def test_cancel_during_slow_transcription_drops_result_and_frees_worker():
     e = f.engine()
     e._transcribe = slow_then_fast
     e.start_worker()
-    e._jobs.put((b"WAV1", 2.0))
+    e.enqueue(b"WAV1", 2.0)
     assert started.wait(2)
     old = e._worker
     assert e.cancel() is True
-    e._jobs.put((b"WAV2", 2.0))  # the next dictation runs at once on a new worker
+    e.enqueue(b"WAV2", 2.0)  # the next dictation runs at once on a new worker
     e.wait_idle()
     assert f.inserted == [("fresh text", "paste")]
     release.set()  # the abandoned request finally returns: nothing inserted or emitted
@@ -372,3 +372,97 @@ def test_warns_when_model_rejects_keyterms():
     assert d.text == "hello"
     warn = [n for n in f.of(Notice) if n.level == "warn"]
     assert len(warn) == 1 and "doesn't accept key terms" in warn[0].message and "off" in warn[0].message
+
+
+# ---------------------------------------------------------------- optional steps never lose text
+
+def test_cleanup_that_raises_still_inserts_raw_text():
+    f = Fakes()
+
+    def boom(text, *, usage, **kw):
+        raise ValueError("bad routing")
+    f.cleanup = boom
+    d = f.engine(cleanup=True).process(b"WAV", seconds=1.0)
+    assert f.inserted == [("um hello world", "paste")] and d.text == "um hello world"
+    assert any("cleanup failed unexpectedly" in n.message for n in f.of(Notice))
+
+
+def test_unwritable_save_dir_still_inserts(tmp_path):
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    f = Fakes()
+    f.engine(save_dir=blocker / "clips").process(b"WAV", seconds=1.0)
+    assert f.inserted == [("um hello world", "paste")]
+    assert any("could not save the recording" in n.message for n in f.of(Notice))
+
+
+def test_failed_transcription_keeps_the_audio():
+    import stat
+
+    from whisperer.engine import failed_dir
+    f = Fakes(transcribe_error=TranscriptionError("HTTP 500: boom", 500))
+    assert f.engine().process(b"RIFFaudio", seconds=1.0) is None
+    saved = list(failed_dir().glob("*.wav"))
+    assert len(saved) == 1 and saved[0].read_bytes() == b"RIFFaudio"
+    assert stat.S_IMODE(saved[0].stat().st_mode) == 0o600
+    assert str(saved[0]) in [n for n in f.of(Notice) if n.level == "error"][0].message
+
+
+def test_save_dir_keeps_the_clip_even_when_transcription_fails(tmp_path):
+    f = Fakes(transcribe_error=TranscriptionError("timeout"))
+    f.engine(save_dir=tmp_path / "clips").process(b"RIFFaudio", seconds=1.0)
+    assert len(list((tmp_path / "clips").glob("*.wav"))) == 1
+    assert not (tmp_path / "data" / "failed").exists()  # already kept in save_dir
+
+
+def test_settings_changed_mid_dictation_apply_from_the_next_one():
+    f = Fakes()
+    e = f.engine(keyterms=["Kvasir"])
+
+    def transcribe(audio, **kw):
+        e.settings.model = "other/model"  # the UI changes the model while we wait
+        e.settings.keyterms.append("Later")
+        f.transcribe_calls.append(kw)
+        return Result("hello", {"cost": 0.0})
+    e._transcribe = transcribe
+    d = e.process(b"WAV", seconds=1.0)
+    assert d.model == "stt/model" and f.transcribe_calls[0]["keyterms"] == ["Kvasir"]
+
+
+def test_pure_silence_returns_the_ui_to_idle():
+    f = Fakes()
+    rec = FakeRecorder()
+    rec.peak = 0
+    e = f.engine(recorder=rec, sounds=False)
+    e.start_recording()
+    e.stop_recording()
+    assert f.of(PhaseChanged)[-1].phase is Phase.IDLE and f.transcribe_calls == []
+
+
+def test_job_queued_before_a_cancel_is_dropped_even_if_already_taken():
+    f = Fakes()
+    e = f.engine()
+    e._jobs.put((b"WAV", 1.0, e._epoch - 1))  # as if cancel() ran right after the worker took it
+    e.start_worker()
+    e.wait_idle()
+    assert f.transcribe_calls == [] and f.inserted == []
+
+
+def test_shutdown_drops_queued_work():
+    f = Fakes()
+    e = f.engine()
+    e.enqueue(b"WAV", 1.0)
+    e.shutdown()
+    e.start_worker()
+    e.wait_idle()
+    assert f.inserted == []
+
+
+def test_save_clip_never_overwrites_and_is_private(tmp_path):
+    import stat
+
+    from whisperer.engine import save_clip
+    paths = {save_clip(tmp_path / "c", b"a"), save_clip(tmp_path / "c", b"b"), save_clip(tmp_path / "c", b"c")}
+    assert len(paths) == 3
+    assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in paths)
+    assert stat.S_IMODE((tmp_path / "c").stat().st_mode) == 0o700

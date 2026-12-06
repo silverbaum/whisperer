@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,7 @@ class Option:
     type: type  # str, bool, int or list
     default: object
     help: str
+    choices: tuple[str, ...] | None = None  # allowed values for enum-like strings
 
 
 OPTIONS: dict[str, Option] = {
@@ -42,8 +44,8 @@ OPTIONS: dict[str, Option] = {
     "language": Option(str, None, 'ISO-639-1 code like "fi" or "en"; unset = auto-detect'),
     "device": Option(str, None, 'microphone name (substring ok) or "default" for the system input'),
     "hotkey": Option(str, "<ctrl>+<alt>+<space>", "global hotkey in pynput syntax"),
-    "mode": Option(str, "toggle", '"toggle" (press to start/stop) or "hold" (record while held)'),
-    "insert": Option(str, "paste", '"paste" via clipboard (restored after) or "type" keystrokes'),
+    "mode": Option(str, "toggle", '"toggle" (press to start/stop) or "hold" (record while held)', choices=('toggle', 'hold')),
+    "insert": Option(str, "paste", '"paste" via clipboard (restored after) or "type" keystrokes', choices=('paste', 'type')),
     "trailing_space": Option(bool, False, "append a space after inserted text"),
     "sounds": Option(bool, True, "play start/stop/error sounds"),
     "save_dir": Option(str, None, "keep every dictated clip here, with <clip>.draft.txt"),
@@ -53,8 +55,8 @@ OPTIONS: dict[str, Option] = {
     "draft_model": Option(str, DRAFT_MODEL, "model that pre-fills `whisperer record` references"),
     "cleanup": Option(bool, False, "tidy transcripts with an LLM before inserting (adds ~1-2s)"),
     "cleanup_model": Option(str, DEFAULT_CLEANUP_MODEL, "chat model used for cleanup; append @provider to pin one, e.g. openai/gpt-oss-20b@groq"),
-    "cleanup_reasoning": Option(str, DEFAULT_CLEANUP_REASONING, '"auto" (low for Luna, off for others), "off", or a thinking effort: "minimal", "low", "medium", "high"'),
-    "cleanup_routing": Option(str, DEFAULT_CLEANUP_ROUTING, 'which provider serves the cleanup model: "auto" (OpenRouter decides), "latency" (quickest reply), "price" (cheapest) or "balanced" (cheapest of the quick ones); model@provider overrides it'),
+    "cleanup_reasoning": Option(str, DEFAULT_CLEANUP_REASONING, '"auto" (low for Luna, off for others), "off", or a thinking effort: "minimal", "low", "medium", "high"', choices=('auto', 'off', 'minimal', 'low', 'medium', 'high')),
+    "cleanup_routing": Option(str, DEFAULT_CLEANUP_ROUTING, 'which provider serves the cleanup model: "auto" (OpenRouter decides), "latency" (quickest reply), "price" (cheapest) or "balanced" (cheapest of the quick ones); model@provider overrides it', choices=('auto', 'latency', 'price', 'balanced')),
     "cleanup_instructions": Option(str, None, 'extra cleanup rules, e.g. "use British spelling"'),
     "cleanup_guide": Option(bool, True, "add the guide (self-correction rule and examples) to the cleanup prompt"),
     "cleanup_guide_text": Option(str, None, "your own guide in place of the built-in one; unset = built-in"),
@@ -99,7 +101,27 @@ def parse_value(key: str, raw: str):
         return n
     if t is list:
         return [p.strip() for p in raw.split(",") if p.strip()]
+    choices = OPTIONS[key].choices
+    if choices and raw not in choices:
+        raise ValueError(f"{key} must be one of: {', '.join(choices)}")
     return raw
+
+
+def problem(key: str, value) -> str | None:
+    """Why `value` isn't usable for `key`, or None if it is."""
+    opt = OPTIONS[key]
+    if value is None:
+        return None
+    if opt.type is int and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+        return "must be a whole number"
+    if opt.type is not int and not isinstance(value, opt.type):
+        return f"must be a {'list' if opt.type is list else opt.type.__name__}"
+    if opt.choices and value not in opt.choices:
+        return f"must be one of: {', '.join(opt.choices)}"
+    return None
+
+
+_warned: set[str] = set()
 
 
 def resolve(key: str, config: dict | None = None) -> tuple[object, str]:
@@ -109,7 +131,13 @@ def resolve(key: str, config: dict | None = None) -> tuple[object, str]:
         return parse_value(key, raw), f"env {env_name(key)}"
     cfg = load_config() if config is None else config
     if key in cfg:
-        return cfg[key], "config"
+        why = problem(key, cfg[key])
+        if why is None:
+            return cfg[key], "config"
+        if key not in _warned:  # a bad value falls back to the default instead of crashing later
+            _warned.add(key)
+            print(f"whisperer: ignoring {key} = {cfg[key]!r} in {CONFIG_FILE}: {why}", file=sys.stderr)
+        return OPTIONS[key].default, f"default ({key} in config ignored: {why})"
     return OPTIONS[key].default, "default"
 
 
@@ -152,6 +180,9 @@ def set_value(key: str, value) -> None:
     file and its comments intact."""
     if key not in OPTIONS:
         raise KeyError(key)
+    why = problem(key, value)
+    if why:
+        raise ValueError(f"{key} {why}")
     text = ensure_config_file().read_text()
     active = re.compile(rf"^{key}\s*=.*$", re.M)
     commented = re.compile(rf"^#\s*{key}\s*=.*$", re.M)
@@ -186,9 +217,13 @@ def _migrate_legacy() -> None:
 # ---------------------------------------------------------------- keyterms
 
 
+_COMMENT = re.compile(r"(?:^|\s)#")
+
+
 def load_keyterms(cli_terms: list[str] | None, file: Path | None, config_terms: list[str] | None = None) -> list[str]:
     """Merge keyterms from the CLI / env (comma-separated), the config file's
-    `keyterms` list, and a file with one term per line (`#` starts a comment)."""
+    `keyterms` list, and a file with one term per line. `#` at the start of a
+    line or after a space starts a comment, so C# and F# survive."""
     terms: list[str] = []
     for t in cli_terms or []:
         terms += [p.strip() for p in t.split(",")]
@@ -196,7 +231,7 @@ def load_keyterms(cli_terms: list[str] | None, file: Path | None, config_terms: 
     path = file or KEYTERMS_FILE
     if path.exists():
         for line in path.read_text().splitlines():
-            line = line.split("#", 1)[0].strip()
+            line = _COMMENT.split(line, 1)[0].strip()
             if line:
                 terms.append(line)
     seen: set[str] = set()

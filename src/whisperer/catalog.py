@@ -71,10 +71,26 @@ def _f(v) -> float:
         return 0.0
 
 
+def _missing(pricing: dict) -> bool:
+    """No usable price at all (absent or unparsable), as opposed to a real 0."""
+    vals = [pricing.get(k) for k in ("prompt", "completion")]
+    return all(v is None or v == "" for v in vals) or any(
+        v not in (None, "") and _try_float(v) is None for v in vals)
+
+
+def _try_float(v) -> float | None:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def stt_price(pricing: dict) -> tuple[str, float]:
     """OpenRouter mixes units for STT: most models give USD per second in
     `prompt`, some (Microsoft) give USD per hour, and a few are priced per
     token. Normalise to USD per hour of audio where possible."""
+    if _missing(pricing):
+        return "?", float("inf")
     p, c = _f(pricing.get("prompt")), _f(pricing.get("completion"))
     if p == 0 and c == 0:
         return "free", 0.0
@@ -85,6 +101,8 @@ def stt_price(pricing: dict) -> tuple[str, float]:
 
 
 def chat_price(pricing: dict) -> tuple[str, float]:
+    if _missing(pricing):
+        return "?", float("inf")
     p, c = _f(pricing.get("prompt")), _f(pricing.get("completion"))
     if p == 0 and c == 0:
         return "free", 0.0

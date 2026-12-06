@@ -10,6 +10,7 @@ this on can only cost latency, never lose dictation.
 from __future__ import annotations
 
 import re
+import time
 
 import httpx
 
@@ -35,6 +36,26 @@ ROUTING: dict[str, dict | None] = {
     "balanced": {"sort": "price", "preferred_min_throughput": {"p50": 100},
                  "preferred_max_latency": {"p90": 1.5}},
 }
+
+
+def cleanup_deadline(text: str, base: float = 6.0) -> float:
+    """Seconds allowed for the whole cleanup, all retries included. Longer
+    dictations get longer (more output tokens), capped so a stuck provider
+    can't hold the dictation for long."""
+    return min(base + len(text) / 250, 20.0)
+
+
+# Tags the prompt uses. A transcript that contains them (dictated, or an odd
+# audio file) is escaped so it can't close the <transcript> block early.
+_TAG = re.compile(r"<(/?)(transcript|clean)>", re.I)
+
+
+def _escape(text: str) -> str:
+    return _TAG.sub(lambda m: f"&lt;{m.group(1)}{m.group(2)}&gt;", text)
+
+
+def _unescape(text: str) -> str:
+    return re.sub(r"&lt;(/?)(transcript|clean)&gt;", r"<\1\2>", text, flags=re.I)
 
 
 def routing_body(routing: str) -> dict | None:
@@ -139,33 +160,35 @@ def cleanup(
         "reasoning": {"enabled": False} if reasoning == "off" else {"effort": reasoning, "exclude": True},
         "messages": [
             {"role": "system", "content": system},
-            {"role": "user", "content": f"<transcript>\n{text}\n</transcript>"},
+            {"role": "user", "content": f"<transcript>\n{_escape(text)}\n</transcript>"},
         ],
     }
     if provider:  # model@provider wins over the routing setting
         body["provider"] = pin(provider)
-    elif routing_body(routing):
-        body["provider"] = routing_body(routing)
+    elif ROUTING.get(routing):  # an unknown value (validated elsewhere) means auto
+        body["provider"] = ROUTING[routing]
     headers = {
         "Authorization": f"Bearer {api_key or get_api_key() or ''}",
         "X-Title": "whisperer",
     }
+    budget = cleanup_deadline(text, timeout)
+    deadline = time.monotonic() + budget
     try:
         url = f"{BASE_URL}/chat/completions"
         # One quick retry only: cleanup is on the dictation's critical path.
-        resp = post_with_retry(url, retries=1, headers=headers, json=body, timeout=timeout)
+        resp = post_with_retry(url, retries=1, headers=headers, json=body, timeout=budget, deadline=deadline)
         if resp.status_code == 400 and "reasoning" in resp.text.lower():
             # The model rejects this thinking setting (e.g. it can't be turned
             # off); fall back to the model's own default.
             del body["reasoning"]
-            resp = post_with_retry(url, retries=1, headers=headers, json=body, timeout=timeout)
+            resp = post_with_retry(url, retries=1, headers=headers, json=body, timeout=budget, deadline=deadline)
         resp.raise_for_status()
         if usage is not None:
             usage.update(resp.json().get("usage") or {})
         choice = resp.json()["choices"][0]
         out = (choice["message"]["content"] or "").strip()
     except httpx.TimeoutException:
-        return text, f"timed out after {timeout:.0f}s"
+        return text, f"timed out after {budget:.0f}s"
     except httpx.HTTPStatusError as e:
         try:
             msg = e.response.json()["error"]["message"]
@@ -185,6 +208,7 @@ def cleanup(
         out = out.rsplit("<clean>", 1)[1].strip()
     else:  # model ignored the format; the length guard below still applies
         out = out.removeprefix("<transcript>").removesuffix("</transcript>").strip()
+    out = _unescape(out)
     if not out:
         if choice.get("finish_reason") == "length":
             return text, "hit the token limit before answering (model may not allow turning reasoning off)"

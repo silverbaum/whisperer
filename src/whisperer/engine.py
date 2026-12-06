@@ -17,7 +17,7 @@ import queue
 import subprocess
 import sys
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Union
@@ -39,11 +39,33 @@ def play(name: str, enabled: bool = True) -> None:
         subprocess.Popen(["afplay", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def write_private(path: Path, data: bytes) -> None:
+    """Write a file only this user can read (dictated audio and text are private)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
 def save_clip(directory: Path, wav: bytes) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{datetime.now():%Y%m%d-%H%M%S}.wav"
-    path.write_bytes(wav)
-    return path
+    """Save a recording as <timestamp>.wav (0600, in a 0700 directory). Never
+    overwrites: two clips in the same millisecond get -2, -3, … suffixes."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stem = f"{datetime.now():%Y%m%d-%H%M%S-%f}"[:-3]
+    for n in range(1, 100):
+        path = directory / (f"{stem}.wav" if n == 1 else f"{stem}-{n}.wav")
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "wb") as f:
+            f.write(wav)
+        return path
+    raise FileExistsError(f"no free file name for {stem}.wav in {directory}")
+
+
+def failed_dir() -> Path:
+    from .config import DATA_DIR
+    return DATA_DIR / "failed"
 
 
 # ---------------------------------------------------------------- settings
@@ -212,7 +234,10 @@ class Engine:
         self._listener_factory = listener_factory
         self._sound = sound
         self._lock = threading.Lock()
-        self._jobs: queue.Queue[tuple[bytes, float]] = queue.Queue()
+        # (audio, seconds, epoch). cancel() bumps the epoch, so a job that was
+        # queued before a cancel is dropped even if the worker already took it.
+        self._jobs: queue.Queue[tuple[bytes, float, int]] = queue.Queue()
+        self._epoch = 0
         self._listener = None
         self._worker: threading.Thread | None = None
         self.session_cost = 0.0
@@ -274,30 +299,36 @@ class Engine:
         and the result of a running transcription or cleanup (the request may
         still finish in the background, but nothing is inserted or saved).
         Returns True if there was something to stop."""
+        stopped = self._abandon()
+        if stopped:
+            self._sound("stop", self.settings.sounds)
+            self._emit(Notice("stopped; nothing inserted", "info"))
+            self._emit(PhaseChanged(Phase.IDLE))
+        return stopped
+
+    def _abandon(self) -> bool:
+        """Drop the recording, queued jobs and the running job's result."""
         stopped = False
         with self._lock:
             if self._recorder_obj is not None and self._recorder.recording:
                 self._recorder.stop()
                 stopped = True
-        while True:
-            try:
-                self._jobs.get_nowait()
-                self._jobs.task_done()
+            self._epoch += 1
+            while True:
+                try:
+                    self._jobs.get_nowait()
+                    self._jobs.task_done()
+                    stopped = True
+                except queue.Empty:
+                    break
+            if self._busy:
                 stopped = True
-            except queue.Empty:
-                break
-        if self._busy:
-            stopped = True
-            self._gen += 1
-            self._busy = False
-            self._jobs.task_done()  # the abandoned job; its worker won't count it again
-            if self._worker is not None:
-                self._worker = None  # the old one exits after its request returns
-                self.start_worker()
-        if stopped:
-            self._sound("stop", self.settings.sounds)
-            self._emit(Notice("stopped; nothing inserted", "info"))
-            self._emit(PhaseChanged(Phase.IDLE))
+                self._gen += 1
+                self._busy = False
+                self._jobs.task_done()  # the abandoned job; its worker won't count it again
+                if self._worker is not None:
+                    self._worker = None  # the old one exits after its request returns
+                    self.start_worker()
         return stopped
 
     def wait(self) -> None:
@@ -306,11 +337,11 @@ class Engine:
             self._listener.join()
 
     def shutdown(self) -> None:
+        """Stop listening and drop work in flight, so nothing is pasted after
+        the front end has gone away."""
         if self._listener is not None:
             self._listener.stop()
-        if self._recorder_obj is not None and self.recording:
-            with self._lock:
-                self._recorder.stop()
+        self._abandon()
 
     def wait_idle(self) -> None:
         """Block until every queued recording has been processed (for tests)."""
@@ -363,8 +394,14 @@ class Engine:
             self._emit(Notice("The microphone recorded pure silence. If it keeps happening, check that "
                               f"{host_app()} has Microphone permission and the input isn't muted.", "warn"))
             self._sound("error", self.settings.sounds)
+            self._emit(PhaseChanged(Phase.IDLE))
             return
-        self._jobs.put((wav, seconds))
+        self.enqueue(wav, seconds)
+
+    def enqueue(self, wav: bytes, seconds: float) -> None:
+        """Queue a recording for the worker."""
+        with self._lock:
+            self._jobs.put((wav, seconds, self._epoch))
 
     def toggle(self) -> None:
         if self.recording:
@@ -377,12 +414,17 @@ class Engine:
     def _work(self, gen: int) -> None:
         self._local.gen = gen
         while not self._stale():
-            wav, seconds = self._jobs.get()
-            if self._stale():  # cancelled while waiting: hand the job to the new worker
-                self._jobs.put((wav, seconds))
-                self._jobs.task_done()
-                return
-            self._busy = True
+            job = self._jobs.get()
+            with self._lock:
+                if self._stale():  # cancelled while waiting: hand the job to the new worker
+                    self._jobs.put(job)
+                    self._jobs.task_done()
+                    return
+                wav, seconds, epoch = job
+                if epoch != self._epoch:  # cancelled after it was queued
+                    self._jobs.task_done()
+                    continue
+                self._busy = True
             try:
                 self.process(wav, seconds=seconds)
             except Exception as e:  # never let one bad job kill the worker
@@ -393,11 +435,19 @@ class Engine:
                     self._busy = False
                     self._jobs.task_done()
 
+    def _save(self, directory: Path, audio: bytes) -> Path | None:
+        try:
+            return save_clip(directory, audio)
+        except OSError as e:
+            self._emit(Notice(f"could not save the recording in {directory}: {e}", "warn"))
+            return None
+
     def process(self, audio: bytes, *, seconds: float = 0.0, audio_format: str = "wav",
                 insert: bool = True) -> Dictation | None:
         """Transcribe (and maybe clean up and insert) one recording.
         Returns the Dictation, or None if nothing usable came back."""
-        s = self.settings  # read once: changes apply from the next dictation
+        # A frozen copy: changes made while this dictation runs apply from the next one.
+        s = replace(self.settings, keyterms=list(self.settings.keyterms))
         try:
             return self._process(s, audio, seconds, audio_format, insert)
         finally:
@@ -405,12 +455,18 @@ class Engine:
 
     def _process(self, s: Settings, audio: bytes, seconds: float, audio_format: str,
                  insert: bool) -> Dictation | None:
+        clip = None
+        if s.save_dir and audio_format == "wav":  # keep every clip, also when transcription fails
+            clip = self._save(Path(s.save_dir), audio)
         self._emit(PhaseChanged(Phase.TRANSCRIBING, s.model))
         try:
             res = self._transcribe(audio, model=s.model, audio_format=audio_format, language=s.language,
                                    keyterms=s.active_keyterms(), prompt=s.prompt)
         except TranscriptionError as e:
-            self._emit(Notice(f"transcription failed: {e}", "error"))
+            if clip is None and audio_format == "wav":
+                clip = self._save(failed_dir(), audio)
+            kept = f"; the recording is saved at {clip}" if clip else ""
+            self._emit(Notice(f"transcription failed: {e}{kept}", "error"))
             self._sound("error", s.sounds)
             return None
         if self._stale():
@@ -422,9 +478,11 @@ class Engine:
             else:
                 msg = f"{s.model} doesn't accept the prompt hint; transcribed without it"
             self._emit(Notice(msg, "warn"))
-        if s.save_dir and audio_format == "wav":
-            clip = save_clip(Path(s.save_dir), audio)
-            clip.with_suffix(".draft.txt").write_text(res.text + "\n")
+        if clip is not None:
+            try:
+                write_private(clip.with_suffix(".draft.txt"), (res.text + "\n").encode())
+            except OSError as e:
+                self._emit(Notice(f"could not save the draft transcript: {e}", "warn"))
         if not res.text:
             self._emit(Notice("empty transcript", "warn"))
             return None
@@ -433,10 +491,13 @@ class Engine:
         if s.cleanup:
             self._emit(PhaseChanged(Phase.CLEANING, s.cleanup_model))
             usage: dict = {}
-            text, problem = self._cleanup(res.text, model=s.cleanup_model, keyterms=s.active_keyterms(),
-                                          instructions=s.cleanup_instructions, guide=s.guide(),
-                                          reasoning=s.cleanup_reasoning, routing=s.cleanup_routing,
-                                          usage=usage)
+            try:
+                text, problem = self._cleanup(res.text, model=s.cleanup_model, keyterms=s.active_keyterms(),
+                                              instructions=s.cleanup_instructions, guide=s.guide(),
+                                              reasoning=s.cleanup_reasoning, routing=s.cleanup_routing,
+                                              usage=usage)
+            except Exception as e:  # cleanup is optional: never lose the transcript to it
+                text, problem = res.text, f"failed unexpectedly ({e})"
             if problem:
                 self._emit(Notice(f"cleanup {problem}; using raw transcript", "warn"))
             cleanup_cost = usage_cost(usage)

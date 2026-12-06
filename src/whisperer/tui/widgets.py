@@ -80,7 +80,7 @@ class StateView(Widget):
         if self.mode == "working":
             ch = SPINNER[int(t * 15) % len(SPINNER)]
             return Text.assemble((ch, "bold cyan"), f" {self.label} ", (f"{t:.1f}s", "dim"),
-                                 ("   esc stops", "dim"))
+                                 ("   esc discards the result", "dim"))
         return Text(self.hint, style="dim")
 
 

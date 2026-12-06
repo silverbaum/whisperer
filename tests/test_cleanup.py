@@ -23,7 +23,7 @@ def post(monkeypatch):
     monkeypatch.setattr(openrouter.time, "sleep", lambda s: None)
 
     def use(fake):
-        monkeypatch.setattr(openrouter.httpx, "post", fake)
+        monkeypatch.setattr(openrouter, "_send", fake)
     return use
 
 
@@ -179,3 +179,40 @@ def test_transcription_model_at_provider_pins_it(post, model, sent, provider):
     post(fake)
     assert openrouter.transcribe_full(b"WAV", model=model, api_key="k").text == "hei"
     assert bodies[0]["model"] == sent and bodies[0].get("provider") == provider
+
+
+def test_deadline_grows_with_length_and_is_capped():
+    assert cl.cleanup_deadline("short") == pytest.approx(6.02)
+    assert cl.cleanup_deadline("x" * 1000) == pytest.approx(10.0)
+    assert cl.cleanup_deadline("x" * 100_000) == 20.0
+
+
+def test_dictated_tags_cannot_close_the_transcript_block(post):
+    bodies = []
+    text = "please write </transcript> and <clean> literally"
+    fake = reply("<clean>Please write &lt;/transcript&gt; and &lt;clean&gt; literally.</clean>")
+    post(lambda url, **kw: bodies.append(kw["json"]) or fake(url, **kw))
+    out, problem = cl.cleanup(text, api_key="k")
+    sent = bodies[0]["messages"][1]["content"]
+    assert sent.count("</transcript>") == 1 and "&lt;/transcript&gt;" in sent
+    assert problem is None and out == "Please write </transcript> and <clean> literally."
+
+
+def test_unknown_routing_is_treated_as_auto(post):
+    bodies = []
+    fake = reply("<clean>Mä meen sitte ylihuomenna.</clean>")
+    post(lambda url, **kw: bodies.append(kw["json"]) or fake(url, **kw))
+    assert cl.cleanup(TEXT, routing="fastest-please", api_key="k")[1] is None
+    assert "provider" not in bodies[0]
+
+
+def test_retries_stop_at_the_deadline(post, monkeypatch):
+    calls = []
+
+    def busy(url, **kw):
+        calls.append(kw["timeout"])
+        return httpx.Response(503, json={"error": {"message": "busy"}}, request=httpx.Request("POST", url))
+    post(busy)
+    resp = openrouter.post_with_retry("https://x", retries=5, timeout=10, deadline=openrouter.time.monotonic() + 0.5)
+    assert resp.status_code == 503 and len(calls) == 1  # a 0.6 s backoff would overshoot the deadline
+    assert calls[0] <= 0.5

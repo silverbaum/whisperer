@@ -114,3 +114,9 @@ def test_offline_without_cache_falls_back_to_curated(cache_dir, monkeypatch):
     assert source == "offline"
     assert [m.id for m in models] == [i for i, _ in cat.CURATED["cleanup"]]
     assert all(m.curated for m in models) and [m.id for m in models if m.default] == [cat.DEFAULTS["cleanup"]]
+
+
+def test_missing_price_is_unknown_not_free():
+    assert cat.stt_price({})[0] == "?"
+    assert cat.chat_price({"prompt": None, "completion": None})[0] == "?"
+    assert cat.chat_price({"prompt": "0", "completion": "0"})[0] == "free"

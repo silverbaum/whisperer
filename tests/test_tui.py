@@ -55,8 +55,8 @@ def make_app(fail_start=False, history_size=200, history=None, missing=None, **s
         holder["engine"] = FakeEngine(s, emit, fail_start)
         return holder["engine"]
 
-    s = Settings(model="microsoft/mai-transcribe-2.5", cleanup_model="openai/gpt-6-luna",
-                 history_size=history_size, **settings)
+    s = Settings(**{"model": "microsoft/mai-transcribe-2.5", "cleanup_model": "openai/gpt-6-luna",
+                    "history_size": history_size, **settings})
     holder["history"] = history or History(history_size)  # conftest points it at a temp file
     app = WhispererApp(
         s, engine_factory=factory, history=holder["history"], copy=copied.append,
@@ -543,3 +543,17 @@ async def test_keyterms_switch_off_saves_config_and_shows_in_panel():
         assert app.settings.use_keyterms is False and ("use_keyterms", False) in saved
         assert "off (1 term kept)" in row(app, "keyterms")
         assert config.KEYTERMS_FILE.read_text() == "Kvasir\n"
+
+
+async def test_model_picker_starts_on_the_current_model():
+    from textual.widgets import OptionList
+
+    app, saved, _ = make_app(model="elevenlabs/scribe-v2")
+    async with app.run_test(size=(110, 32)) as pilot:
+        await pilot.press("m")
+        await pilot.pause()
+        options = app.screen.query_one("#options", OptionList)
+        assert options.get_option_at_index(options.highlighted).id == "elevenlabs/scribe-v2"
+        await pilot.press("enter")  # Enter keeps the current model instead of picking row 0
+        await pilot.pause()
+        assert app.settings.model == "elevenlabs/scribe-v2" and saved == []

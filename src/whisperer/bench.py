@@ -78,6 +78,7 @@ def run_bench(
 
     def job(file: Path, model: str, use_hints: bool) -> Run:
         audio = file.read_bytes()
+        elapsed = 0.0  # request time over all attempts (our own backoff sleeps excluded)
         for attempt in range(RETRIES + 1):
             t0 = time.perf_counter()
             try:
@@ -89,14 +90,16 @@ def run_bench(
                     keyterms=keyterms if use_hints else None,
                     prompt=prompt if use_hints else None,
                 )
+                elapsed += time.perf_counter() - t0
                 break
             except TranscriptionError as e:
+                elapsed += time.perf_counter() - t0
                 # 402 = credit reservation for in-flight requests, 429 = rate limit
                 if e.status in (402, 429) and attempt < RETRIES:
                     time.sleep(2 * 2**attempt)
                     continue
-                return Run(file, model, use_hints, time.perf_counter() - t0, error=str(e))
-        run = Run(file, model, use_hints, time.perf_counter() - t0, res.text,
+                return Run(file, model, use_hints, elapsed, error=str(e))
+        run = Run(file, model, use_hints, elapsed, res.text,
                   cost=res.cost, keyterms_rejected=res.keyterms_dropped)
         ref = file.with_suffix(".txt")
         if ref.exists():

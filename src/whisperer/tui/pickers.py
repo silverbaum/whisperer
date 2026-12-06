@@ -107,9 +107,12 @@ class ModelPicker(Picker):
             [m for m in self.models if not (m.curated or m.id == self.current)][:30]
         options = self.query_one("#options", OptionList)
         options.clear_options()
-        options.add_options(Option(self._label(m), id=m.id) for m in shown[:200])
+        shown = shown[:200]
+        options.add_options(Option(self._label(m), id=m.id) for m in shown)
         if options.option_count:
-            options.highlighted = 0
+            # Start on the model in use, so Enter keeps it instead of picking row 0.
+            ids = [m.id for m in shown]
+            options.highlighted = ids.index(self.current) if self.current in ids and not query.strip() else 0
 
     def _label(self, m: catalog.ModelInfo) -> Text:
         mark = ("● ", "bold green") if m.id == self.current else (("★ ", "yellow") if m.curated else "  ")
@@ -149,8 +152,10 @@ class MicPicker(Picker):
         system = next((d.name for d in devices if d.is_default), "none")
         options.add_option(Option(Text.assemble(
             ("● " if chosen is None else "  "), "System default ", (f"({system})", "dim")), id=DEFAULT_ID))
-        for d in devices:
-            mark = "● " if chosen is not None and d.index == chosen.index else "  "
-            options.add_option(Option(f"{mark}{d.name}", id=d.name))
-        options.highlighted = 0
+        current_row = 0
+        for i, d in enumerate(devices, start=1):
+            mine = chosen is not None and d.index == chosen.index
+            current_row = i if mine else current_row
+            options.add_option(Option(f"{'● ' if mine else '  '}{d.name}", id=d.name))
+        options.highlighted = current_row
         options.focus()

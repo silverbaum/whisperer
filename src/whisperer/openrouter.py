@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -56,12 +57,39 @@ def usage_cost(usage: dict) -> float | None:
 RETRY_STATUSES = {429, 502, 503, 504}
 
 
-def post_with_retry(url: str, *, retries: int = 2, base_delay: float = 0.6, **kwargs) -> httpx.Response:
-    """httpx.post that retries 429/502/503/504 with short exponential backoff
+_client: httpx.Client | None = None
+_client_lock = threading.Lock()
+
+
+def client() -> httpx.Client:
+    """One shared HTTP client, so transcription and cleanup reuse the same
+    keep-alive connection instead of a new TLS handshake per request."""
+    global _client
+    with _client_lock:
+        if _client is None:
+            _client = httpx.Client(limits=httpx.Limits(max_keepalive_connections=4, keepalive_expiry=300))
+        return _client
+
+
+def _send(url: str, **kwargs) -> httpx.Response:
+    return client().post(url, **kwargs)
+
+
+def post_with_retry(url: str, *, retries: int = 2, base_delay: float = 0.6,
+                    deadline: float | None = None, **kwargs) -> httpx.Response:
+    """POST that retries 429/502/503/504 with short exponential backoff
     (0.6 s, 1.2 s, …), honouring a small Retry-After header. Returns the last
-    response either way, so callers handle errors as before."""
+    response either way, so callers handle errors as before. With `deadline`
+    (a time.monotonic() value) all attempts together stay within it: each
+    attempt's timeout shrinks to the time left, and no retry starts after it."""
+    timeout = kwargs.pop("timeout", None)
     for attempt in range(retries + 1):
-        resp = httpx.post(url, **kwargs)
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise httpx.TimeoutException("deadline passed")
+            timeout = left if timeout is None else min(timeout, left)
+        resp = _send(url, timeout=timeout, **kwargs)
         if resp.status_code not in RETRY_STATUSES or attempt == retries:
             return resp
         delay = base_delay * 2**attempt
@@ -69,6 +97,8 @@ def post_with_retry(url: str, *, retries: int = 2, base_delay: float = 0.6, **kw
             delay = max(delay, min(float(resp.headers.get("retry-after", 0)), 5.0))
         except ValueError:
             pass
+        if deadline is not None and time.monotonic() + delay >= deadline:
+            return resp
         time.sleep(delay)
     return resp
 

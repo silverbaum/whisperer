@@ -140,3 +140,16 @@ def test_history_size_config_validation():
         config.parse_value("history_size", "-1")
     config.set_value("history_size", 25)
     assert config.resolve("history_size") == (25, "config")
+
+
+def test_delete_leaves_entries_outside_the_visible_window():
+    big = History(10)
+    for i in range(6):
+        big.add(Dictation(raw=f"r{i}", text=f"t{i}", seconds=1.0, model="m", cleanup_model=None,
+                          stt_cost=None, cleanup_cost=None, inserted=True),
+                when=datetime(2026, 12, 1, 12, 0, i))
+    small = History(3)  # e.g. history_size lowered: only the newest 3 are shown
+    shown = small.load()
+    assert [e.text for e in shown] == ["t3", "t4", "t5"]
+    assert small.delete(shown[0])
+    assert [e.text for e in big.load()] == ["t0", "t1", "t2", "t4", "t5"]

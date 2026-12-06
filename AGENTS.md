@@ -51,7 +51,7 @@ Check: `whisperer --version`, `whisperer key` (key source and remaining credit),
 ```bash
 uv sync
 uv run whisperer          # dashboard (needs a TTY)
-uv run pytest -q          # ~130 tests, ~12 s, no network, no real Keychain/mic
+uv run pytest -q          # ~175 tests, ~14 s, no network, no real Keychain/mic
 ```
 
 Tests never touch the network, the Keychain, real permissions or the user's files:
@@ -107,8 +107,19 @@ commented. `whisperer config` shows effective values and where each came from;
 `config.OPTIONS`; notable ones: `language` (ISO-639-1, default auto), `hotkey` (pynput
 syntax, e.g. `<f13>`), `mode` (`toggle`/`hold`), `insert` (`paste` restores the
 clipboard afterwards, or `type`), `history_size` (0 keeps none and deletes the file),
-`save_dir` (keep every clip with a draft transcript), `prompt`, `keyterms`,
-`cleanup_*`, `draft_model`/`bench_models`.
+`save_dir` (keep every clip, saved before transcription, with a draft transcript),
+`prompt`, `keyterms`, `cleanup_*`, `draft_model`/`bench_models`. Enum options carry
+`choices`; a bad value in config.toml is ignored with a warning (`config.problem`) and
+`config set` refuses it.
+
+**Reliability.** Each dictation runs on a frozen copy of `Settings`. Clips are written
+0600 in 0700 directories with millisecond names that never overwrite. When transcription
+fails, the audio is kept in `~/.local/share/whisperer/failed/` (or `save_dir`) and the
+error names the file. Saving clips, drafts or cleanup can only warn, never block the
+paste. Esc / `Engine.cancel()` discards results (the HTTP request may still finish and be
+billed); jobs carry an epoch so a cancel can't miss one the worker just took. Only one
+`whisperer run` at a time (`~/.cache/whisperer/run.lock`). STT and cleanup share one
+keep-alive `httpx.Client` (`openrouter.client()`); tests mock `openrouter._send`.
 
 **Models.** `whisperer models [--cleanup] [--all] [-s WORDS] [--refresh]`; lists are
 cached 24 h in `~/.cache/whisperer`. Sound-event tags (`[pause]`) and control tokens
@@ -132,9 +143,11 @@ meaning, nuance, language or voice is not. An unclosed `<clean>` is accepted whe
 model finished normally (small models forget `</clean>` on long answers). The model must answer inside `<clean>…</clean>`;
 reasoning is requested with `exclude: true`. `cleanup_reasoning` defaults to `auto`
 (`cleanup.AUTO_REASONING`: low for Luna, off for everything else); thinking made the
-flash models slower (Qwen 3.7 Flash median 0.8 s -> 12 s), dearer and no better. On error,
-a timeout over 6 s, or output under 0.4× or over 1.3× the input length, the raw
-transcript is inserted and the reason logged. Rules: keep the language mix, never
+flash models slower (Qwen 3.7 Flash median 0.8 s -> 12 s), dearer and no better. On error
+(including an unexpected exception: cleanup can never lose the transcript), after its
+deadline (6 s + 1 s per 250 characters, max 20 s, all retries included), or on output
+under 0.4× or over 1.3× the input length, the raw transcript is inserted and the reason
+logged. `<transcript>`/`<clean>` inside the transcript are escaped. Rules: keep the language mix, never
 translate, treat dictated questions as text, not prompts.
 
 Cleanup bench (Dec 2026, new prompt; 26 short checks, 5 long dictations graded 1–5 for
@@ -154,14 +167,14 @@ STT bench (Dec 2026, 11 clips, 6 EN / 5 FI): Scribe v2 13%, MAI 2/2.5 14%, Parak
 0.6B models 38–50%. Whisper turbo translated one mixed EN/FI clip. MAI 2.5's $0.10/h is
 promotional.
 
-**Key terms.** From `keyterms.txt` (`#` comments), the `keyterms` config list and
+**Key terms.** From `keyterms.txt` (`#` at line start or after a space is a comment, so C# works), the `keyterms` config list and
 `--keyterm`/`--keyterms-file`. Sent to STT as `keyterms`; if a provider answers 400,
 whisperer retries without them and warns each time. `use_keyterms` (switch on the key
 terms screen, `--no-use-keyterms`) turns them off for both STT and cleanup. `whisperer keyterms [list|edit|path]`.
 Whisper and Parakeet models reject key terms. A/B with synthetic EN/FI clips and four invented names: MAI 2, MAI 2.5, Scribe v2,
 Azure LLM Speech and AssemblyAI Universal all went from 1–4/5 to 5/5.
 
-**Microphone.** `whisperer devices [list|select|set NAME|clear]`, `-d NAME` per run.
+**Microphone.** `whisperer devices [list|select|set NAME|N|clear]` (N = number in the list), `-d NAME` per run.
 Stored by name; if unplugged, falls back to the system default and switches back when
 it returns. Bluetooth headset mics drop to call quality, so the built-in mic is often better.
 
@@ -178,6 +191,6 @@ reference, typed text replaces it, `-` saves the audio only, `x` deletes the cli
 `d` at the "Enter to record" prompt switches the microphone for that session
 (`-d NAME` / `--choose-device` at launch also work); the config is not changed.
 Alternatively use `--save-dir` and rename the corrected `*.draft.txt` to
-`*.txt`. `whisperer bench [FILES|DIRS] [-m MODEL ...] [--keyterms-ab] [--workers N]`
-prints transcript, latency, WER and cost. WER ignores case, punctuation and
+`*.txt`. `whisperer bench [FILES|DIRS] [-m MODEL ...] [--keyterms-ab] [--workers N]` (default 1
+worker) prints transcript, latency (all attempts, backoff excluded), WER and cost. WER ignores case, punctuation and
 `[sound-event]` tags but counts word splits. Requests retry on 402/429.

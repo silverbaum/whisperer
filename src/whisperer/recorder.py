@@ -37,14 +37,19 @@ class Recorder:
             return
         self._chunks = []
         self.peak = 0
-        self._stream = sd.InputStream(
+        stream = sd.InputStream(
             samplerate=self.sample_rate,
             device=self.device,
             channels=1,
             dtype="int16",
             callback=self._callback,
         )
-        self._stream.start()
+        try:
+            stream.start()
+        except Exception:
+            stream.close()
+            raise
+        self._stream = stream  # only now does `recording` turn true
 
     def stop(self) -> tuple[bytes, float]:
         """Stop recording; return (wav_bytes, duration_seconds)."""

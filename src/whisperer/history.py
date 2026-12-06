@@ -64,7 +64,12 @@ class History:
     # ------------------------------------------------------------ reading
 
     def load(self) -> list[Entry]:
-        """All saved entries, oldest first. Unreadable lines are skipped."""
+        """The newest `size` entries, oldest first. Unreadable lines are skipped."""
+        entries = self._load_all()
+        return entries[-self.size:] if self.size else []
+
+    def _load_all(self) -> list[Entry]:
+        """Every readable entry in the file, oldest first."""
         try:
             lines = self.path.read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -80,7 +85,7 @@ class History:
             except (ValueError, TypeError, AttributeError):
                 continue
             out.append(entry)
-        return out[-self.size:] if self.size else []
+        return out
 
     def cost_on(self, day: date) -> float:
         return sum(e.cost or 0.0 for e in self.load() if e.when.date() == day)
@@ -111,14 +116,16 @@ class History:
                 self._trim()
 
     def delete(self, entry: Entry) -> bool:
-        """Remove one entry (matched by time and text). Returns True if found."""
+        """Remove one entry (the newest matching time and text), leaving every
+        other line in the file alone. Returns True if found."""
         with self._lock:
-            entries = self.load()
-            keep = [e for e in entries if not (e.time == entry.time and e.text == entry.text)]
-            if len(keep) == len(entries):
-                return False
-            self._write(keep)
-            return True
+            entries = self._load_all()
+            for i in range(len(entries) - 1, -1, -1):
+                if entries[i].time == entry.time and entries[i].text == entry.text:
+                    del entries[i]
+                    self._write(entries)
+                    return True
+            return False
 
     def clear(self) -> None:
         with self._lock:

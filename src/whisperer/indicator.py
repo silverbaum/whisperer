@@ -53,7 +53,12 @@ class StatusLine:
         self._set("spinner", label=label)
 
     def clear(self) -> None:
+        """Remove the status line and stop redrawing until the next status."""
         self._mode = None
+        self._stop.set()
+        thread, self._thread = self._thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
         if self.enabled:
             with LOCK:
                 self.stream.write(CLEAR)
@@ -67,10 +72,6 @@ class StatusLine:
             self.stream.flush()
 
     def close(self) -> None:
-        self._stop.set()
-        if self._thread:
-            self._thread.join()
-            self._thread = None
         self.clear()
 
     # ------------------------------------------------------------ internals

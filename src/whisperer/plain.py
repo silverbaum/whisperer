@@ -58,7 +58,7 @@ class PlainUI:
             if event.cleanup_model and event.text != event.raw:
                 log(f"raw: {event.raw}")
             if self.echo_text:
-                log(f"→ {event.text}")
+                log(f"→ {event.text}" if event.inserted else f"NOT INSERTED: {event.text}")
             self.session_cost += event.cost or 0.0
             line = cost_line(event)
             if self.show_session_cost:

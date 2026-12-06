@@ -40,3 +40,8 @@ def test_phases_and_notices_without_tty(capsys):
     assert "too short (0.10s), ignored" in err
     assert "transcribing with stt…" in err
     assert "cleanup timed out" in err
+
+
+def test_text_that_was_not_pasted_says_so(capsys):
+    out = run([d(inserted=False)], capsys)
+    assert "NOT INSERTED: Hi." in out
