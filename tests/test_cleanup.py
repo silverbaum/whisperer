@@ -148,3 +148,34 @@ def test_auto_thinking_is_low_for_luna_off_for_others(post, model, setting, sent
     post(fake)
     cl.cleanup(TEXT, model=model, reasoning=setting, api_key="k")
     assert seen["reasoning"] == sent
+
+
+@pytest.mark.parametrize("model, routing, provider", [
+    ("deepseek/deepseek-v4.1-flash-1017", "auto", None),
+    ("deepseek/deepseek-v4.1-flash-1017", "latency", {"sort": "latency"}),
+    ("deepseek/deepseek-v4.1-flash-1017", "price", {"sort": "price"}),
+    ("deepseek/deepseek-v4.1-flash-1017", "balanced",
+     {"sort": "price", "preferred_min_throughput": {"p50": 100}, "preferred_max_latency": {"p90": 1.5}}),
+    ("openai/gpt-oss-20b@groq", "price", {"order": ["groq"], "allow_fallbacks": False}),  # pin wins
+])
+def test_routing_sets_provider_preferences(post, model, routing, provider):
+    bodies = []
+    fake = reply("<clean>Mä meen sitte ylihuomenna.</clean>")
+    post(lambda url, **kw: bodies.append(kw["json"]) or fake(url, **kw))
+    cl.cleanup(TEXT, model=model, routing=routing, api_key="k")
+    assert bodies[0].get("provider") == provider
+
+
+@pytest.mark.parametrize("model, sent, provider", [
+    ("openai/whisper-large-v3-turbo@groq", "openai/whisper-large-v3-turbo", {"order": ["groq"], "allow_fallbacks": False}),
+    ("microsoft/mai-transcribe-2.5", "microsoft/mai-transcribe-2.5", None),
+])
+def test_transcription_model_at_provider_pins_it(post, model, sent, provider):
+    bodies = []
+
+    def fake(url, **kw):
+        bodies.append(kw["json"])
+        return httpx.Response(200, json={"text": "hei", "usage": {}}, request=httpx.Request("POST", url))
+    post(fake)
+    assert openrouter.transcribe_full(b"WAV", model=model, api_key="k").text == "hei"
+    assert bodies[0]["model"] == sent and bodies[0].get("provider") == provider

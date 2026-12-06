@@ -13,6 +13,17 @@ BASE_URL = "https://openrouter.ai/api/v1"
 API_URL = f"{BASE_URL}/audio/transcriptions"
 
 
+def split_provider(model: str) -> tuple[str, str | None]:
+    """'openai/gpt-oss-20b@groq' -> ('openai/gpt-oss-20b', 'groq').
+    The suffix pins one OpenRouter provider (no fallback to others)."""
+    model, _, provider = model.partition("@")
+    return model, provider or None
+
+
+def pin(provider: str) -> dict:
+    return {"order": [provider], "allow_fallbacks": False}
+
+
 class TranscriptionError(RuntimeError):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
@@ -105,12 +116,15 @@ def transcribe_full(
     if not key:
         raise TranscriptionError("no OpenRouter API key: run `whisperer key set`")
 
+    model, provider = split_provider(model)
     payload: dict = {
         "model": model,
         "input_audio": {"data": base64.b64encode(audio).decode("ascii"), "format": audio_format},
     }
     if language:
         payload["language"] = language
+    if provider:
+        payload["provider"] = pin(provider)
     hints = {}
     if keyterms:
         hints["keyterms"] = keyterms

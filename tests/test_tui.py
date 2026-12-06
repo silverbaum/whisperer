@@ -4,7 +4,7 @@ lists, fake microphones and an in-memory 'config' (nothing real is touched)."""
 from types import SimpleNamespace
 
 import pytest
-from textual.widgets import DataTable, Input
+from textual.widgets import DataTable, Input, Select
 
 from whisperer.catalog import ModelInfo
 from whisperer.history import History
@@ -210,9 +210,11 @@ async def test_settings_screen_saves_changes_and_restarts_hotkey():
         assert isinstance(app.screen, SettingsScreen)
         app.screen.query_one("#language", Input).value = "fi"
         app.screen.query_one("#hotkey", Input).value = "<f13>"
+        app.screen.query_one("#cleanup_routing", Select).value = "balanced"
         await pilot.press("ctrl+s")
         await pilot.pause()
         assert app.settings.language == "fi" and app.settings.hotkey == "<f13>"
+        assert app.settings.cleanup_routing == "balanced" and ("cleanup_routing", "balanced") in saved
         assert ("language", "fi") in saved and ("hotkey", "<f13>") in saved
         assert holder["engine"].restarts == 1
         assert "f13" in app.query_one(StateView).hint

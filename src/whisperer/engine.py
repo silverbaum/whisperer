@@ -59,6 +59,7 @@ class Settings:
     cleanup: bool = False
     cleanup_model: str = ""
     cleanup_reasoning: str = "auto"
+    cleanup_routing: str = "auto"
     cleanup_instructions: str | None = None
     cleanup_guide: bool = True
     cleanup_guide_text: str | None = None  # None = built-in guide
@@ -434,7 +435,8 @@ class Engine:
             usage: dict = {}
             text, problem = self._cleanup(res.text, model=s.cleanup_model, keyterms=s.active_keyterms(),
                                           instructions=s.cleanup_instructions, guide=s.guide(),
-                                          reasoning=s.cleanup_reasoning, usage=usage)
+                                          reasoning=s.cleanup_reasoning, routing=s.cleanup_routing,
+                                          usage=usage)
             if problem:
                 self._emit(Notice(f"cleanup {problem}; using raw transcript", "warn"))
             cleanup_cost = usage_cost(usage)

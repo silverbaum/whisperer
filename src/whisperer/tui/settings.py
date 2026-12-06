@@ -14,6 +14,8 @@ from ..engine import Settings
 from .guide import GuideResult, GuideScreen
 
 REASONING = ["auto", "off", "minimal", "low", "medium", "high"]
+ROUTING_CHOICES = [("auto: OpenRouter decides", "auto"), ("quickest reply", "latency"),
+                   ("cheapest", "price"), ("balanced: cheapest of the quick", "balanced")]
 
 
 class SettingsScreen(ModalScreen):
@@ -52,6 +54,8 @@ class SettingsScreen(ModalScreen):
                 yield Label("Cleanup thinking")
                 yield Select([(r, r) for r in REASONING], value=s.cleanup_reasoning,
                              allow_blank=False, id="cleanup_reasoning")
+                yield Label("Cleanup provider")
+                yield Select(ROUTING_CHOICES, value=s.cleanup_routing, allow_blank=False, id="cleanup_routing")
                 yield Label("Key terms")
                 yield Button(self._keyterms_label(), id="edit-keyterms")
                 yield Label("Cleanup guide")
@@ -80,6 +84,7 @@ class SettingsScreen(ModalScreen):
             "hotkey": q("#hotkey", Input).value.strip() or self.s.hotkey,
             "mode": q("#mode", Select).value,
             "cleanup_reasoning": q("#cleanup_reasoning", Select).value,
+            "cleanup_routing": q("#cleanup_routing", Select).value,
             "insert": q("#insert", Select).value,
             "trailing_space": q("#trailing_space", Switch).value,
             "sounds": q("#sounds", Switch).value,

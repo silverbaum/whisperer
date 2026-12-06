@@ -177,7 +177,8 @@ class WhispererApp(App):
         s = self.settings
         q = self.query_one
         q("#row-model", SettingRow).show("Model", s.model, "m change")
-        cleanup = f"on · {s.cleanup_model} (thinking {s.cleanup_reasoning})" if s.cleanup else "off"
+        route = "" if s.cleanup_routing == "auto" else f", {s.cleanup_routing} provider"
+        cleanup = f"on · {s.cleanup_model} (thinking {s.cleanup_reasoning}{route})" if s.cleanup else "off"
         q("#row-cleanup", SettingRow).show("Cleanup", cleanup, "c toggle · shift+c model")
         q("#row-mic", SettingRow).show("Mic", self._device_label(s.device), "d change")
         n = len(s.keyterms)

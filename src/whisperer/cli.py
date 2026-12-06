@@ -23,6 +23,7 @@ from .config import (
     resolve,
     set_value,
 )
+from .cleanup import ROUTING
 from .engine import MIN_SECONDS, Engine, Settings, save_clip
 from .openrouter import TranscriptionError, transcribe_full
 from .plain import PlainUI, log
@@ -494,6 +495,8 @@ def build_parser() -> argparse.ArgumentParser:
     single.add_argument("--cleanup", action=argparse.BooleanOptionalAction, default=d("cleanup"), help=h("cleanup"))
     single.add_argument("--cleanup-model", default=d("cleanup_model"), help=h("cleanup_model"))
     single.add_argument("--cleanup-reasoning", default=d("cleanup_reasoning"), help=h("cleanup_reasoning"))
+    single.add_argument("--cleanup-routing", default=d("cleanup_routing"), choices=list(ROUTING),
+                        help=h("cleanup_routing"))
     single.add_argument("--cleanup-instructions", default=d("cleanup_instructions"), help=h("cleanup_instructions"))
     single.add_argument("--cleanup-guide", action=argparse.BooleanOptionalAction, default=d("cleanup_guide"),
                         help=h("cleanup_guide"))

@@ -14,7 +14,7 @@ import re
 import httpx
 
 from .credentials import get_api_key
-from .openrouter import BASE_URL, post_with_retry
+from .openrouter import BASE_URL, pin, post_with_retry, split_provider
 
 DEFAULT_CLEANUP_MODEL = "openai/gpt-6-luna"
 DEFAULT_CLEANUP_REASONING = "auto"  # "auto", "off", or an effort: minimal / low / medium / high
@@ -22,6 +22,25 @@ DEFAULT_CLEANUP_REASONING = "auto"  # "auto", "off", or an effort: minimal / low
 # What "auto" means per model. Thinking made the flash models slower (Qwen 3.7
 # Flash: 0.8 s -> 12 s median), dearer and no better; Luna gains a little from it.
 AUTO_REASONING = {"openai/gpt-6-luna": "low"}
+
+
+DEFAULT_CLEANUP_ROUTING = "auto"
+# How OpenRouter picks among a model's providers. "auto" leaves it to OpenRouter's
+# own balance of price, speed and reliability. "balanced" is the cheapest provider
+# that is still quick; the thresholds are preferences, so a request never fails on them.
+ROUTING: dict[str, dict | None] = {
+    "auto": None,
+    "latency": {"sort": "latency"},
+    "price": {"sort": "price"},
+    "balanced": {"sort": "price", "preferred_min_throughput": {"p50": 100},
+                 "preferred_max_latency": {"p90": 1.5}},
+}
+
+
+def routing_body(routing: str) -> dict | None:
+    if routing not in ROUTING:
+        raise ValueError(f"cleanup_routing must be one of {', '.join(ROUTING)}, not {routing!r}")
+    return ROUTING[routing]
 
 
 def effective_reasoning(model: str, reasoning: str) -> str:
@@ -82,12 +101,6 @@ Examples:
 <clean>What's the capital of France?</clean>"""
 
 
-def split_provider(model: str) -> tuple[str, str | None]:
-    """'openai/gpt-oss-20b@groq' -> ('openai/gpt-oss-20b', 'groq').
-    The suffix pins one OpenRouter provider (no fallback to others)."""
-    model, _, provider = model.partition("@")
-    return model, provider or None
-
 
 def cleanup(
     text: str,
@@ -97,6 +110,7 @@ def cleanup(
     instructions: str | None = None,
     guide: str | None = DEFAULT_GUIDE,
     reasoning: str = DEFAULT_CLEANUP_REASONING,
+    routing: str = DEFAULT_CLEANUP_ROUTING,
     timeout: float = 6.0,
     api_key: str | None = None,
     usage: dict | None = None,
@@ -128,8 +142,10 @@ def cleanup(
             {"role": "user", "content": f"<transcript>\n{text}\n</transcript>"},
         ],
     }
-    if provider:
-        body["provider"] = {"order": [provider], "allow_fallbacks": False}
+    if provider:  # model@provider wins over the routing setting
+        body["provider"] = pin(provider)
+    elif routing_body(routing):
+        body["provider"] = routing_body(routing)
     headers = {
         "Authorization": f"Bearer {api_key or get_api_key() or ''}",
         "X-Title": "whisperer",

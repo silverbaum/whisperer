@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import BENCH_MODELS, DEFAULT_MODEL, DRAFT_MODEL
-from .cleanup import DEFAULT_CLEANUP_MODEL, DEFAULT_CLEANUP_REASONING
+from .cleanup import DEFAULT_CLEANUP_MODEL, DEFAULT_CLEANUP_REASONING, DEFAULT_CLEANUP_ROUTING
 
 
 def _xdg(var: str, fallback: str) -> Path:
@@ -54,6 +54,7 @@ OPTIONS: dict[str, Option] = {
     "cleanup": Option(bool, False, "tidy transcripts with an LLM before inserting (adds ~1-2s)"),
     "cleanup_model": Option(str, DEFAULT_CLEANUP_MODEL, "chat model used for cleanup; append @provider to pin one, e.g. openai/gpt-oss-20b@groq"),
     "cleanup_reasoning": Option(str, DEFAULT_CLEANUP_REASONING, '"auto" (low for Luna, off for others), "off", or a thinking effort: "minimal", "low", "medium", "high"'),
+    "cleanup_routing": Option(str, DEFAULT_CLEANUP_ROUTING, 'which provider serves the cleanup model: "auto" (OpenRouter decides), "latency" (quickest reply), "price" (cheapest) or "balanced" (cheapest of the quick ones); model@provider overrides it'),
     "cleanup_instructions": Option(str, None, 'extra cleanup rules, e.g. "use British spelling"'),
     "cleanup_guide": Option(bool, True, "add the guide (self-correction rule and examples) to the cleanup prompt"),
     "cleanup_guide_text": Option(str, None, "your own guide in place of the built-in one; unset = built-in"),

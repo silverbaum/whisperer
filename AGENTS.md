@@ -112,9 +112,16 @@ clipboard afterwards, or `type`), `history_size` (0 keeps none and deletes the f
 
 **Models.** `whisperer models [--cleanup] [--all] [-s WORDS] [--refresh]`; lists are
 cached 24 h in `~/.cache/whisperer`. Sound-event tags (`[pause]`) and control tokens
-(`<|speaker:0|>`) are stripped from transcripts. Append `@provider` to a cleanup model
-(e.g. `openai/gpt-oss-20b@groq`) to pin one OpenRouter provider with no fallback
-(`provider.order`, `allow_fallbacks: false`).
+(`<|speaker:0|>`) are stripped from transcripts. Append `@provider` to a cleanup or
+transcription model (e.g. `openai/gpt-oss-20b@groq`, `openai/whisper-large-v3-turbo@groq`)
+to pin one OpenRouter provider with no fallback (`provider.order`, `allow_fallbacks:
+false`). The STT endpoint can't sort providers; only Whisper and Parakeet have more
+than one (`GET /models/{id}/endpoints` lists them with per-second price and uptime).
+`cleanup_routing` (Settings → Cleanup provider) sorts cleanup providers: `auto`
+(OpenRouter's default routing, no `provider` field), `latency`, `price`, or `balanced`
+(`sort: price` with preferred p50 throughput ≥ 100 tok/s and p90 latency ≤ 1.5 s;
+preferences, not filters). A pinned `@provider` wins. `:nitro` / `:floor` model
+suffixes pass through unchanged.
 
 **Cleanup.** Prompt = fixed rules (`cleanup.SYSTEM_PROMPT`) + the guide
 (`DEFAULT_GUIDE`: a self-correction rule and five examples; config `cleanup_guide`
