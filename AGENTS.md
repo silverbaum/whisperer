@@ -106,7 +106,11 @@ commented. `whisperer config` shows effective values and where each came from;
 `config set KEY VALUE`, `config unset KEY`, `config edit`. All keys and defaults are in
 `config.OPTIONS`; notable ones: `language` (ISO-639-1, default auto), `hotkey` (pynput
 syntax, e.g. `<f13>`), `mode` (`toggle`/`hold`), `insert` (`paste` restores the
-clipboard afterwards, or `type`), `history_size` (0 keeps none and deletes the file),
+clipboard via NSPasteboard on a 0.3 s timer off the worker thread, skipped if something
+was copied meanwhile; or `type`). Only common formats are saved (`typer.kept_types`:
+plain text, RTF, HTML, URLs, file URLs, and one image format only for items without
+text), because apps often create clipboard data on request and fetching an exotic
+format (a PDF or bitmap of an Excel range) would delay the paste. Other options: `history_size` (0 keeps none and deletes the file),
 `save_dir` (keep every clip, saved before transcription, with a draft transcript),
 `prompt`, `keyterms`, `cleanup_*`, `draft_model`/`bench_models`. Enum options carry
 `choices`; a bad value in config.toml is ignored with a warning (`config.problem`) and

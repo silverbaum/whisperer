@@ -1,6 +1,8 @@
 """Safety net: no test may read or write the user's real config, history,
 cache or API key, whatever the test itself forgets to stub."""
 
+import sys
+
 import pytest
 
 
@@ -37,6 +39,16 @@ def isolated_files(tmp_path, monkeypatch):
     monkeypatch.setattr(permissions, "open_settings", lambda key: None)
     monkeypatch.setattr(permissions, "accessibility", lambda prompt=False: True)
     monkeypatch.setattr(permissions, "host_app", lambda: "TestTerm")
+    # Never read or overwrite the user's clipboard or send a real Cmd+V.
+    from whisperer import typer
+    monkeypatch.setattr(typer, "_press_paste", lambda: None)
+    monkeypatch.setattr(typer, "_pending", None)
+    if sys.platform == "darwin":
+        from AppKit import NSPasteboard
+        board = NSPasteboard.pasteboardWithUniqueName()
+        monkeypatch.setattr(typer, "_board", lambda: board)
+    else:
+        monkeypatch.setattr(typer, "_set_clipboard_cli", lambda text: None)
     for var in list(__import__("os").environ):
         if var.startswith("WHISPERER_"):
             monkeypatch.delenv(var)

@@ -107,5 +107,10 @@ alternative and Scribe the accurate one.
 - Settings live in `~/.config/whisperer/config.toml` (`whisperer config edit`).
 - History is in `~/.local/share/whisperer/history.jsonl`, readable only by you.
   `whisperer history --stats` shows where the time goes (transcription, cleanup, paste).
+- Pasting goes through the clipboard, and what was there comes back a moment later:
+  text, rich text, HTML, links, files and images. App-specific formats aren't kept,
+  so cells copied in Excel come back as text and HTML, without formulas. Keeping them
+  would make each paste wait while that app creates them. `whisperer config set insert type`
+  types the text instead and leaves the clipboard alone.
 - `whisperer run --plain` prints a simple log instead of the dashboard.
 - Developing: `uv sync`, `uv run whisperer`, `uv run pytest`. See [AGENTS.md](AGENTS.md).
