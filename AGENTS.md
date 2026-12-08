@@ -171,6 +171,24 @@ STT bench (Dec 2026, 11 clips, 6 EN / 5 FI): Scribe v2 13%, MAI 2/2.5 14%, Parak
 0.6B models 38–50%. Whisper turbo translated one mixed EN/FI clip. MAI 2.5's $0.10/h is
 promotional.
 
+**Upload format** (`audio.py`; `audio_format` flac (default)/wav/opus/vorbis, `trim_silence`;
+bench `--audio-format`, `--trim`). Encoded with `soundfile` (libsndfile), imported only for a
+non-WAV format: +4.4 MB resident once loaded (the 3 MB libsndfile dylib, which bundles
+every codec, plus its cffi bindings), then +1–2 MB after the first encode, flat over 300
+encodes (measured with sounddevice already loaded, as in `whisperer run`). A 400 for a
+compressed upload retries as WAV, and if that works the model gets WAV for the rest of
+the session; an encode error sends WAV with a warning; a file that isn't a 16-bit mono WAV
+(`whisperer transcribe`) is sent untouched. Engine tests use real WAV clips, so they run
+the FLAC path. Probe (Dec 2026, all 37
+OpenRouter STT models): FLAC and Ogg Opus accepted by 36 (Meta Muse wants WAV), Vorbis by
+35 (also not Google Chirp 3). On the 11 bench clips: FLAC is 44% of the WAV size, encodes
+in 0.15 ms per audio second, same WER, median request 0.05 s (MAI) to 0.12 s (Scribe)
+faster, so it is the default. Opus (~32 kbit/s) is 10%, WER within noise, but libsndfile encodes it at ~20 ms
+per audio second (0.7 s for 35 s), which eats the gain unless encoded while recording
+(2.5 ms per 100 ms block). Trimming saves only 7–12% of the audio here; a first version
+with a fixed -55 dBFS threshold cut a quiet second voice, and even the safer one (noise
+floor + 12 dB, never above -55 dBFS) left FI WER 3–7 points worse, so it stays off.
+
 **Key terms.** From `keyterms.txt` (`#` at line start or after a space is a comment, so C# works), the `keyterms` config list and
 `--keyterm`/`--keyterms-file`. Sent to STT as `keyterms`; if a provider answers 400,
 whisperer retries without them and warns each time. `use_keyterms` (switch on the key

@@ -46,6 +46,8 @@ OPTIONS: dict[str, Option] = {
     "hotkey": Option(str, "<ctrl>+<alt>+<space>", "global hotkey in pynput syntax"),
     "mode": Option(str, "toggle", '"toggle" (press to start/stop) or "hold" (record while held)', choices=('toggle', 'hold')),
     "insert": Option(str, "paste", '"paste" via clipboard (restored after) or "type" keystrokes', choices=('paste', 'type')),
+    "audio_format": Option(str, "flac", 'format the recording is uploaded in: "flac" (lossless, ~half the size), "wav" (as recorded), "opus" or "vorbis" (lossy, ~1/8 the size)', choices=("wav", "flac", "opus", "vorbis")),
+    "trim_silence": Option(bool, False, "cut silence before and after the speech and shorten long pauses before upload"),
     "trailing_space": Option(bool, False, "append a space after inserted text"),
     "sounds": Option(bool, True, "play start/stop/error sounds"),
     "save_dir": Option(str, None, "keep every dictated clip here, with <clip>.draft.txt"),

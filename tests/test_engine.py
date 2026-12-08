@@ -5,9 +5,20 @@ import threading
 
 import pytest
 
+from whisperer.audio import encode_wav
 from whisperer.engine import (Dictation, Engine, Notice, Phase, PhaseChanged, RecordingStarted,
                               RecordingStopped, Settings)
 from whisperer.openrouter import Result, TranscriptionError
+
+
+def wav(seconds=0.2, freq=440.0):
+    """A real 16 kHz mono WAV, so the engine encodes it like a recording."""
+    import numpy as np
+    s = np.arange(int(16000 * seconds)) / 16000
+    return encode_wav((np.sin(2 * np.pi * freq * s) * 8000).astype(np.int16), 16000)
+
+
+CLIP = wav()
 
 
 class FakeRecorder:
@@ -22,7 +33,7 @@ class FakeRecorder:
 
     def stop(self):
         self.recording = False
-        return b"WAV", self.seconds
+        return CLIP, self.seconds
 
 
 class Fakes:
@@ -63,8 +74,10 @@ class Fakes:
 
 def test_plain_dictation_inserts_raw_text():
     f = Fakes()
-    d = f.engine().process(b"WAV", seconds=2.0)
+    d = f.engine().process(CLIP, seconds=2.0)
     assert d.text == "um hello world" and d.inserted and d.cleanup_model is None
+    assert f.transcribe_calls[0]["audio_format"] == "flac"  # the default upload
+    assert f.of(Notice) == []
     assert f.inserted == [("um hello world", "paste")]
     assert f.cleanup_calls == []
     assert [e.phase for e in f.of(PhaseChanged)] == [Phase.TRANSCRIBING, Phase.IDLE]
@@ -74,7 +87,7 @@ def test_plain_dictation_inserts_raw_text():
 def test_cleanup_applies_text_and_sums_cost():
     f = Fakes()
     e = f.engine(cleanup=True, cleanup_reasoning="low", keyterms=["Unisport"], trailing_space=True)
-    d = e.process(b"WAV")
+    d = e.process(CLIP)
     assert d.raw == "um hello world" and d.text == "Hello world."
     assert f.inserted == [("Hello world. ", "paste")]
     call = f.cleanup_calls[0]
@@ -89,13 +102,13 @@ def test_cleanup_guide_setting_is_passed_through(enabled, text, sent):
     from whisperer.cleanup import DEFAULT_GUIDE
 
     f = Fakes()
-    f.engine(cleanup=True, cleanup_guide=enabled, cleanup_guide_text=text).process(b"WAV")
+    f.engine(cleanup=True, cleanup_guide=enabled, cleanup_guide_text=text).process(CLIP)
     assert f.cleanup_calls[0]["guide"] == (DEFAULT_GUIDE if sent == "builtin" else sent)
 
 
 def test_cleanup_problem_falls_back_with_warning():
     f = Fakes(cleanup_result=("um hello world", "timed out after 6s"))
-    d = f.engine(cleanup=True).process(b"WAV")
+    d = f.engine(cleanup=True).process(CLIP)
     assert d.text == "um hello world"
     assert any("timed out" in n.message and n.level == "warn" for n in f.of(Notice))
 
@@ -103,15 +116,15 @@ def test_cleanup_problem_falls_back_with_warning():
 def test_settings_change_applies_to_next_dictation():
     f = Fakes()
     e = f.engine()
-    e.process(b"WAV")
+    e.process(CLIP)
     e.settings.cleanup = True  # what pressing "c" does
-    d = e.process(b"WAV")
+    d = e.process(CLIP)
     assert len(f.cleanup_calls) == 1 and d.text == "Hello world."
 
 
 def test_transcription_error_notifies_and_returns_none():
     f = Fakes(transcribe_error=TranscriptionError("HTTP 429: busy", 429))
-    assert f.engine().process(b"WAV") is None
+    assert f.engine().process(CLIP) is None
     assert f.inserted == [] and "error" in f.sounds
     assert any(n.level == "error" and "429" in n.message for n in f.of(Notice))
     assert f.of(PhaseChanged)[-1].phase is Phase.IDLE
@@ -119,13 +132,13 @@ def test_transcription_error_notifies_and_returns_none():
 
 def test_empty_transcript_is_not_inserted():
     f = Fakes(text="")
-    assert f.engine().process(b"WAV") is None
+    assert f.engine().process(CLIP) is None
     assert f.inserted == []
 
 
 def test_insert_failure_still_reports_dictation():
     f = Fakes(insert_error=RuntimeError("no accessibility"))
-    d = f.engine().process(b"WAV")
+    d = f.engine().process(CLIP)
     assert d is not None and not d.inserted
     assert any("no accessibility" in n.message for n in f.of(Notice))
 
@@ -260,7 +273,7 @@ def test_missing_accessibility_copies_and_warns():
     from whisperer.permissions import NeedsPermission
 
     f = Fakes(insert_error=NeedsPermission("accessibility", "Copied to the clipboard, press ⌘V."))
-    d = f.engine().process(b"WAV")
+    d = f.engine().process(CLIP)
     assert d is not None and not d.inserted
     notes = f.of(Notice)
     assert notes[-1].level == "warn" and "⌘V" in notes[-1].message
@@ -342,11 +355,11 @@ def test_cancel_during_slow_transcription_drops_result_and_frees_worker():
     e = f.engine()
     e._transcribe = slow_then_fast
     e.start_worker()
-    e.enqueue(b"WAV1", 2.0)
+    e.enqueue(wav(freq=440), 2.0)
     assert started.wait(2)
     old = e._worker
     assert e.cancel() is True
-    e.enqueue(b"WAV2", 2.0)  # the next dictation runs at once on a new worker
+    e.enqueue(wav(freq=660), 2.0)  # the next dictation runs at once on a new worker
     e.wait_idle()
     assert f.inserted == [("fresh text", "paste")]
     release.set()  # the abandoned request finally returns: nothing inserted or emitted
@@ -358,17 +371,17 @@ def test_cancel_during_slow_transcription_drops_result_and_frees_worker():
 
 def test_keyterms_switch_off_sends_none_anywhere():
     f = Fakes()
-    f.engine(keyterms=["Kvasir"], use_keyterms=False, cleanup=True).process(b"WAV", seconds=1.0)
+    f.engine(keyterms=["Kvasir"], use_keyterms=False, cleanup=True).process(CLIP, seconds=1.0)
     assert f.transcribe_calls[0]["keyterms"] == [] and f.cleanup_calls[0]["keyterms"] == []
     f = Fakes()
-    f.engine(keyterms=["Kvasir"], cleanup=True).process(b"WAV", seconds=1.0)
+    f.engine(keyterms=["Kvasir"], cleanup=True).process(CLIP, seconds=1.0)
     assert f.transcribe_calls[0]["keyterms"] == ["Kvasir"] and f.cleanup_calls[0]["keyterms"] == ["Kvasir"]
 
 
 def test_warns_when_model_rejects_keyterms():
     f = Fakes()
     f.transcribe = lambda audio, **kw: Result("hello", {}, keyterms_dropped=True)
-    d = f.engine(keyterms=["Kvasir"]).process(b"WAV", seconds=1.0)
+    d = f.engine(keyterms=["Kvasir"]).process(CLIP, seconds=1.0)
     assert d.text == "hello"
     warn = [n for n in f.of(Notice) if n.level == "warn"]
     assert len(warn) == 1 and "doesn't accept key terms" in warn[0].message and "off" in warn[0].message
@@ -382,7 +395,7 @@ def test_cleanup_that_raises_still_inserts_raw_text():
     def boom(text, *, usage, **kw):
         raise ValueError("bad routing")
     f.cleanup = boom
-    d = f.engine(cleanup=True).process(b"WAV", seconds=1.0)
+    d = f.engine(cleanup=True).process(CLIP, seconds=1.0)
     assert f.inserted == [("um hello world", "paste")] and d.text == "um hello world"
     assert any("cleanup failed unexpectedly" in n.message for n in f.of(Notice))
 
@@ -391,7 +404,7 @@ def test_unwritable_save_dir_still_inserts(tmp_path):
     blocker = tmp_path / "not-a-dir"
     blocker.write_text("x")
     f = Fakes()
-    f.engine(save_dir=blocker / "clips").process(b"WAV", seconds=1.0)
+    f.engine(save_dir=blocker / "clips").process(CLIP, seconds=1.0)
     assert f.inserted == [("um hello world", "paste")]
     assert any("could not save the recording" in n.message for n in f.of(Notice))
 
@@ -401,16 +414,16 @@ def test_failed_transcription_keeps_the_audio():
 
     from whisperer.engine import failed_dir
     f = Fakes(transcribe_error=TranscriptionError("HTTP 500: boom", 500))
-    assert f.engine().process(b"RIFFaudio", seconds=1.0) is None
+    assert f.engine().process(CLIP, seconds=1.0) is None
     saved = list(failed_dir().glob("*.wav"))
-    assert len(saved) == 1 and saved[0].read_bytes() == b"RIFFaudio"
+    assert len(saved) == 1 and saved[0].read_bytes() == CLIP
     assert stat.S_IMODE(saved[0].stat().st_mode) == 0o600
     assert str(saved[0]) in [n for n in f.of(Notice) if n.level == "error"][0].message
 
 
 def test_save_dir_keeps_the_clip_even_when_transcription_fails(tmp_path):
     f = Fakes(transcribe_error=TranscriptionError("timeout"))
-    f.engine(save_dir=tmp_path / "clips").process(b"RIFFaudio", seconds=1.0)
+    f.engine(save_dir=tmp_path / "clips").process(CLIP, seconds=1.0)
     assert len(list((tmp_path / "clips").glob("*.wav"))) == 1
     assert not (tmp_path / "data" / "failed").exists()  # already kept in save_dir
 
@@ -425,7 +438,7 @@ def test_settings_changed_mid_dictation_apply_from_the_next_one():
         f.transcribe_calls.append(kw)
         return Result("hello", {"cost": 0.0})
     e._transcribe = transcribe
-    d = e.process(b"WAV", seconds=1.0)
+    d = e.process(CLIP, seconds=1.0)
     assert d.model == "stt/model" and f.transcribe_calls[0]["keyterms"] == ["Kvasir"]
 
 
@@ -442,7 +455,7 @@ def test_pure_silence_returns_the_ui_to_idle():
 def test_job_queued_before_a_cancel_is_dropped_even_if_already_taken():
     f = Fakes()
     e = f.engine()
-    e._jobs.put((b"WAV", 1.0, e._epoch - 1, 0.0))  # as if cancel() ran right after the worker took it
+    e._jobs.put((CLIP, 1.0, e._epoch - 1, 0.0))  # as if cancel() ran right after the worker took it
     e.start_worker()
     e.wait_idle()
     assert f.transcribe_calls == [] and f.inserted == []
@@ -451,7 +464,7 @@ def test_job_queued_before_a_cancel_is_dropped_even_if_already_taken():
 def test_shutdown_drops_queued_work():
     f = Fakes()
     e = f.engine()
-    e.enqueue(b"WAV", 1.0)
+    e.enqueue(CLIP, 1.0)
     e.shutdown()
     e.start_worker()
     e.wait_idle()
@@ -479,7 +492,7 @@ def test_dictation_records_stage_timings_outcome_and_providers():
         usage.update(cost=0.0002, provider="DeepInfra")
         return "Hello world.", None
     f.cleanup = cleanup
-    d = f.engine(cleanup=True).process(b"WAV", seconds=1.0, queued_at=__import__("time").monotonic() - 0.5)
+    d = f.engine(cleanup=True).process(CLIP, seconds=1.0, queued_at=__import__("time").monotonic() - 0.5)
     assert d.queue_s >= 0.5 and d.stt_s >= 0 and d.cleanup_s >= 0 and d.insert_s >= 0
     assert d.total_s >= d.queue_s + d.stt_s
     assert d.cleanup_outcome == "changed" and d.stt_provider == "Azure" and d.cleanup_provider == "DeepInfra"
@@ -492,9 +505,9 @@ def test_dictation_records_stage_timings_outcome_and_providers():
 ])
 def test_cleanup_outcome(result, outcome):
     f = Fakes(cleanup_result=result)
-    assert f.engine(cleanup=True).process(b"WAV", seconds=1.0).cleanup_outcome == outcome
+    assert f.engine(cleanup=True).process(CLIP, seconds=1.0).cleanup_outcome == outcome
 
 
 def test_no_cleanup_means_no_cleanup_timing():
-    d = Fakes().engine().process(b"WAV", seconds=1.0)
+    d = Fakes().engine().process(CLIP, seconds=1.0)
     assert d.cleanup_s is None and d.cleanup_outcome is None and d.queue_s is None

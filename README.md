@@ -112,5 +112,7 @@ alternative and Scribe the accurate one.
   so cells copied in Excel come back as text and HTML, without formulas. Keeping them
   would make each paste wait while that app creates them. `whisperer config set insert type`
   types the text instead and leaves the clipboard alone.
+- Recordings are uploaded as FLAC: lossless and about half the size of WAV. If a model
+  refuses it, whisperer resends WAV; `whisperer config set audio_format wav` always sends WAV.
 - `whisperer run --plain` prints a simple log instead of the dashboard.
 - Developing: `uv sync`, `uv run whisperer`, `uv run pytest`. See [AGENTS.md](AGENTS.md).

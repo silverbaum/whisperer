@@ -273,8 +273,11 @@ def cmd_bench(args: argparse.Namespace) -> int:
         log("--keyterms-ab needs keyterms or --prompt")
         return 1
     log(f"{len(files)} clip(s) × {len(models)} model(s){' × with/without keyterms' if args.keyterms_ab else ''}…")
+    trims = {"off": [False], "on": [True], "both": [False, True]}[args.trim]
+    variants = [(f, t) for f in (args.audio_format or ["wav"]) for t in trims]
     runs = run_bench(files, models, language=args.language, keyterms=keyterms,
-                     prompt=args.prompt, keyterms_ab=args.keyterms_ab, workers=args.workers)
+                     prompt=args.prompt, keyterms_ab=args.keyterms_ab, workers=args.workers,
+                     audio_variants=variants)
     print(report(runs))
     return 0
 
@@ -536,6 +539,10 @@ def build_parser() -> argparse.ArgumentParser:
     single.add_argument("--cleanup-instructions", default=d("cleanup_instructions"), help=h("cleanup_instructions"))
     single.add_argument("--cleanup-guide", action=argparse.BooleanOptionalAction, default=d("cleanup_guide"),
                         help=h("cleanup_guide"))
+    single.add_argument("--audio-format", choices=["wav", "flac", "opus", "vorbis"], default=d("audio_format"),
+                        help=h("audio_format"))
+    single.add_argument("--trim-silence", action=argparse.BooleanOptionalAction, default=d("trim_silence"),
+                        help=h("trim_silence"))
     single.set_defaults(cleanup_guide_text=d("cleanup_guide_text"))
 
     mic = argparse.ArgumentParser(add_help=False)
@@ -580,6 +587,10 @@ def build_parser() -> argparse.ArgumentParser:
     bn.add_argument("files", nargs="*", type=Path, help=f"audio files or directories (default {config.SAMPLES_DIR})")
     bn.add_argument("-m", "--model", action="append", help="model to include, repeatable (default: config `bench_models`)")
     bn.add_argument("--keyterms-ab", action="store_true", help="run each model with and without keyterms/prompt")
+    bn.add_argument("--audio-format", action="append", choices=["wav", "flac", "opus", "vorbis"],
+                    help="upload WAV clips in this format, repeatable to compare (default: as recorded)")
+    bn.add_argument("--trim", choices=["off", "on", "both"], default="off",
+                    help="trim silence from WAV clips before upload; both = compare (default off)")
     bn.add_argument("--workers", type=int, default=1,
                     help="parallel requests (default 1: parallel runs skew latency and can hit 402 credit reservations)")
     bn.set_defaults(func=cmd_bench)

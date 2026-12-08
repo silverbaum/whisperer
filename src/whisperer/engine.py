@@ -79,6 +79,8 @@ class Settings:
     keyterms: list[str] = field(default_factory=list)
     use_keyterms: bool = True
     prompt: str | None = None
+    audio_format: str = "flac"  # upload format: wav | flac | opus | vorbis
+    trim_silence: bool = False
     cleanup: bool = False
     cleanup_model: str = ""
     cleanup_reasoning: str = "auto"
@@ -256,6 +258,7 @@ class Engine:
         self._listener_factory = listener_factory
         self._sound = sound
         self._lock = threading.Lock()
+        self._wav_only: set[str] = set()  # models that refused a compressed upload this session
         # (audio, seconds, epoch, queued_at). cancel() bumps the epoch, so a job that was
         # queued before a cancel is dropped even if the worker already took it.
         self._jobs: queue.Queue[tuple[bytes, float, int, float]] = queue.Queue()
@@ -464,6 +467,22 @@ class Engine:
             self._emit(Notice(f"could not save the recording in {directory}: {e}", "warn"))
             return None
 
+    def _shrink(self, s: Settings, audio: bytes, audio_format: str) -> tuple[bytes, str]:
+        """The recording as it is uploaded: trimmed and/or compressed when the
+        settings ask for it. Any problem sends the original instead."""
+        fmt = "wav" if s.model in self._wav_only else s.audio_format
+        if audio_format != "wav" or (fmt == "wav" and not s.trim_silence):
+            return audio, audio_format
+        from .audio import NotARecording, prepare
+        try:
+            data, fmt, _ = prepare(audio, fmt, s.trim_silence)
+            return data, fmt
+        except NotARecording:  # someone else's file: upload it untouched
+            return audio, audio_format
+        except Exception as e:  # e.g. libsndfile broken: never lose the dictation over it
+            self._emit(Notice(f"could not shrink the recording ({e or type(e).__name__}); sending it as WAV", "warn"))
+            return audio, audio_format
+
     def process(self, audio: bytes, *, seconds: float = 0.0, audio_format: str = "wav",
                 insert: bool = True, queued_at: float | None = None) -> Dictation | None:
         """Transcribe (and maybe clean up and insert) one recording.
@@ -484,9 +503,21 @@ class Engine:
             clip = self._save(Path(s.save_dir), audio)
         self._emit(PhaseChanged(Phase.TRANSCRIBING, s.model))
         t = time.monotonic()
+        send, send_format = self._shrink(s, audio, audio_format)
         try:
-            res = self._transcribe(audio, model=s.model, audio_format=audio_format, language=s.language,
-                                   keyterms=s.active_keyterms(), prompt=s.prompt)
+            try:
+                res = self._transcribe(send, model=s.model, audio_format=send_format, language=s.language,
+                                       keyterms=s.active_keyterms(), prompt=s.prompt)
+            except TranscriptionError as e:
+                if send is audio or e.status != 400:
+                    raise
+                # The provider may not take this format: the recording as recorded always works.
+                res = self._transcribe(audio, model=s.model, audio_format=audio_format, language=s.language,
+                                       keyterms=s.active_keyterms(), prompt=s.prompt)
+                # It did: send this model WAV for the rest of the session instead of asking twice each time.
+                self._wav_only.add(s.model)
+                self._emit(Notice(f"{s.model} rejected the {send_format} upload ({e}); "
+                                  "sent WAV, and will for this model until restart", "warn"))
         except TranscriptionError as e:
             if clip is None and audio_format == "wav":
                 clip = self._save(failed_dir(), audio)
