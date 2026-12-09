@@ -97,8 +97,10 @@ User files: `~/.config/whisperer/config.toml`, `~/.config/whisperer/keyterms.txt
 - Keep the engine free of UI code so another front end (e.g. a menu bar app) can reuse it.
 - Version lives in `pyproject.toml`; `whisperer --version` reads package metadata.
   Releases are `vX.Y.Z` tags made by `scripts/release.sh patch|minor|major|X.Y.Z` (from a
-  clean main: tests, `uv version --bump`, commit "Release X.Y.Z", annotated tag with the
-  commit subjects since the last tag, then asks before `git push --atomic origin main vX.Y.Z`).
+  clean main: tests, then the commit subjects since the last tag open in the git editor as
+  release notes, with chore/build/ci/docs/test/style and README/AGENTS.md commits commented
+  out; empty notes cancel with nothing changed. Then `uv version`, commit "Release X.Y.Z",
+  annotated tag with the notes, and it asks before `git push --atomic origin main vX.Y.Z`).
   Pushing main without a tag ships nothing.
 - Self-update (`update.py`): `git ls-remote --tags` on the URL uv recorded in
   `direct_url.json` (SSH for the private repo; `GIT_TERMINAL_PROMPT=0` and ssh BatchMode so it
