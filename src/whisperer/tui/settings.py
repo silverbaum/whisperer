@@ -10,6 +10,7 @@ from textual.containers import Grid, Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Select, Switch
 
+from .. import __version__
 from ..engine import Settings
 from .guide import GuideResult, GuideScreen
 
@@ -70,6 +71,8 @@ class SettingsScreen(ModalScreen):
                 yield Label("Transcripts to keep")
                 yield Input(str(s.history_size), type="integer", placeholder="0 = don't save any",
                             id="history_size")
+                yield Label("Version")
+                yield Button(f"{__version__} · check for updates", id="check-updates")
             yield Label("Hotkey syntax: <ctrl>, <alt>, <cmd>, <shift>, <space>, <f13>, letters. "
                         "Transcripts are kept in ~/.local/share/whisperer/history.jsonl; 0 deletes it. "
                         "Changes are saved to config.toml.", classes="help")
@@ -120,6 +123,44 @@ class SettingsScreen(ModalScreen):
                 self.guide = result
                 self.query_one("#edit-guide", Button).label = self._guide_label()
         self.app.push_screen(GuideScreen(self.guide.enabled, self.guide.text), done)
+
+    @on(Button.Pressed, "#check-updates")
+    def _check_updates(self, event: Button.Pressed) -> None:
+        event.button.disabled = True
+        event.button.label = "checking GitHub…"
+        # On the app, not this screen: closing Settings must not drop the result.
+        app = self.app  # a closed screen can no longer reach its app
+        app.run_worker(lambda: self._update(app), thread=True, exclusive=True, group="update",
+                       exit_on_error=False)
+
+    def _update(self, app) -> None:
+        """Check for a newer release and install it (worker thread). The outcome
+        is also a notification, so it isn't lost if Settings closes meanwhile."""
+        from ..update import UpdateError, check, install
+
+        def show(text: str, busy: bool = False) -> None:
+            def apply() -> None:
+                if self.is_attached:
+                    button = self.query_one("#check-updates", Button)
+                    button.label = text
+                    button.disabled = busy or text.startswith("installed")
+            app.call_from_thread(apply)
+
+        def tell(text: str, severity: str = "information") -> None:
+            app.call_from_thread(app.notify, text, title="Update", severity=severity, timeout=15)
+
+        try:
+            found = check()
+            if not found.available:
+                show(f"{__version__} · up to date" if found.latest else f"{__version__} · no releases yet")
+                return
+            show(f"installing {found.latest}…", busy=True)
+            version = install(found)
+            show(f"installed {version} · used from the next start")
+            tell(f"whisperer {version} is installed and starts next time you open whisperer.")
+        except Exception as e:  # never take the dashboard down over an update
+            show(f"{__version__} · update failed, try again")
+            tell(str(e) if isinstance(e, UpdateError) else f"update failed: {e!r}", "error")
 
     def _history_size(self) -> int:
         raw = self.query_one("#history_size", Input).value.strip()

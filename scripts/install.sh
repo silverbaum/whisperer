@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install whisperer as a uv tool (macOS).
 #
-#   curl -LsSf https://raw.githubusercontent.com/silverbaum/whisperer/main/install.sh | sh
+#   curl -LsSf https://raw.githubusercontent.com/silverbaum/whisperer/main/scripts/install.sh | sh
 #
 # Steps, all visible below:
 #   1. install uv (Astral's official installer) if it isn't already on the machine
@@ -29,8 +29,20 @@ else
     [ -x "$UV" ] || die "uv installation failed"
 fi
 
-say "Installing whisperer from $REPO"
-"$UV" tool install --force "$REPO"
+# Install the newest release tag (vX.Y.Z) when the source is a git URL that has one.
+SPEC="$REPO"
+case "$REPO" in
+    git+*@v[0-9]*) ;;  # a release was asked for explicitly
+    git+*)
+        TAG="$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs "${REPO#git+}" 2>/dev/null \
+            | sed -n 's|.*refs/tags/\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' \
+            | sort -t. -k1.2,1n -k2,2n -k3,3n | tail -n 1 || true)"
+        [ -n "$TAG" ] && SPEC="$REPO@$TAG"
+        ;;
+esac
+
+say "Installing whisperer from $SPEC"
+"$UV" tool install --force "$SPEC"
 
 say "Adding uv's tool directory to your PATH"
 "$UV" tool update-shell >/dev/null 2>&1 || true

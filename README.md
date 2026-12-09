@@ -14,7 +14,7 @@ You need a Mac and an [OpenRouter API key](https://openrouter.ai/keys).
 ## Install
 
 ```bash
-curl -LsSf https://raw.githubusercontent.com/silverbaum/whisperer/main/install.sh | sh
+curl -LsSf https://raw.githubusercontent.com/silverbaum/whisperer/main/scripts/install.sh | sh
 ```
 
 Then open a new terminal window and run `whisperer`. The first launch asks for your
@@ -28,14 +28,15 @@ The script installs [uv](https://docs.astral.sh/uv) if needed and then runs
 If you've been given access and have GitHub SSH keys or the `gh` CLI set up, use:
 
 ```bash
-gh api repos/silverbaum/whisperer/contents/install.sh -H "Accept: application/vnd.github.raw" | WHISPERER_REPO=git+ssh://git@github.com/silverbaum/whisperer.git sh
+gh api repos/silverbaum/whisperer/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | WHISPERER_REPO=git+ssh://git@github.com/silverbaum/whisperer.git sh
 ```
 
 **Using a coding agent?** Ask it to "install whisperer from
 https://github.com/silverbaum/whisperer". [AGENTS.md](AGENTS.md) tells it the steps
 and what you have to do yourself.
 
-Update with `whisperer update`. To uninstall: `whisperer key delete`, then
+Update with `whisperer update` or Settings → Version: it installs the newest release from
+GitHub, which whisperer uses from its next start. To uninstall: `whisperer key delete`, then
 `uv tool uninstall whisperer`.
 
 ## Permissions

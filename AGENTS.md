@@ -11,11 +11,11 @@ User-facing docs are in [README.md](README.md).
 macOS only. Run, or have the user run:
 
 ```bash
-curl -LsSf https://raw.githubusercontent.com/silverbaum/whisperer/main/install.sh | sh
+curl -LsSf https://raw.githubusercontent.com/silverbaum/whisperer/main/scripts/install.sh | sh
 ```
 
-That installs uv if missing, then `uv tool install git+https://github.com/silverbaum/whisperer`
-and `uv tool update-shell`. uv fetches its own Python. `WHISPERER_REPO` overrides
+That installs uv if missing, then `uv tool install git+https://github.com/silverbaum/whisperer@vX.Y.Z`
+(the newest release tag; the default branch if there is none) and `uv tool update-shell`. uv fetches its own Python. `WHISPERER_REPO` overrides
 the source (a `git+https://…` URL or a local path).
 
 The repository is currently **private**: anonymous `curl`/`git+https` get 404. The user
@@ -23,12 +23,12 @@ needs access to it plus working GitHub SSH keys (check `ssh -T git@github.com`) 
 logged-in `gh`. Then:
 
 ```bash
-gh api repos/silverbaum/whisperer/contents/install.sh -H "Accept: application/vnd.github.raw" \
+gh api repos/silverbaum/whisperer/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" \
   | WHISPERER_REPO=git+ssh://git@github.com/silverbaum/whisperer.git sh
 ```
 
-If uv is already installed: `uv tool install git+ssh://git@github.com/silverbaum/whisperer.git`
-then `uv tool update-shell`.
+If uv is already installed: `uv tool install git+ssh://git@github.com/silverbaum/whisperer.git@vX.Y.Z`
+(newest tag: `git ls-remote --tags git@github.com:silverbaum/whisperer.git`) then `uv tool update-shell`.
 
 Then the user opens a **new terminal** and runs `whisperer`. The first launch walks
 them through the rest. Things the user must do themselves:
@@ -43,7 +43,7 @@ them through the rest. Things the user must do themselves:
   Input Monitoring may need the terminal restarted.
 
 Check: `whisperer --version`, `whisperer key` (key source and remaining credit),
-`whisperer config`. Update with `whisperer update`; uninstall with
+`whisperer config`. Update with `whisperer update` (or Settings → Version); uninstall with
 `whisperer key delete && uv tool uninstall whisperer`.
 
 ## Developing
@@ -96,6 +96,17 @@ User files: `~/.config/whisperer/config.toml`, `~/.config/whisperer/keyterms.txt
 - STT benchmarks: run with one worker. Parallel requests reserve credit and get 402s.
 - Keep the engine free of UI code so another front end (e.g. a menu bar app) can reuse it.
 - Version lives in `pyproject.toml`; `whisperer --version` reads package metadata.
+  Releases are `vX.Y.Z` tags made by `scripts/release.sh patch|minor|major|X.Y.Z` (from a
+  clean main: tests, `uv version --bump`, commit "Release X.Y.Z", annotated tag with the
+  commit subjects since the last tag, then asks before `git push --atomic origin main vX.Y.Z`).
+  Pushing main without a tag ships nothing.
+- Self-update (`update.py`): `git ls-remote --tags` on the URL uv recorded in
+  `direct_url.json` (SSH for the private repo; `GIT_TERMINAL_PROMPT=0` and ssh BatchMode so it
+  never waits for a password), newest `vX.Y.Z` by number, then
+  `uv tool install --force git+URL@vX.Y.Z`. Before installing it imports every whisperer module,
+  because the running copy's files get replaced and lazy imports would load new code. The
+  running process keeps the old version until restarted; there is deliberately no restart
+  offer. Source checkouts and local-folder installs get `git pull && uv sync` advice instead.
 
 ## Behaviour details
 

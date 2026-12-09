@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import subprocess
 import sys
 import threading
@@ -482,31 +481,33 @@ def cmd_keyterms(args: argparse.Namespace) -> int:
     return 0
 
 
-def is_uv_tool() -> bool:
-    """Installed with `uv tool install` (lives under ~/.local/share/uv/tools)."""
-    return f"{os.sep}uv{os.sep}tools{os.sep}" in sys.prefix + os.sep
-
-
-def find_uv() -> str | None:
-    return shutil.which("uv") or next(
-        (str(p) for p in (Path.home() / ".local/bin/uv", Path.home() / ".cargo/bin/uv") if p.exists()), None)
-
-
 def cmd_update(args: argparse.Namespace) -> int:
+    from .update import UpdateError, check, install
+
     print(f"whisperer {__version__}")
-    if not is_uv_tool():
-        root = Path(__file__).resolve().parents[2]
-        print(f"This copy runs from {root}, not from `uv tool install`.\n"
-              "Update it with: git pull && uv sync")
+    try:
+        found = check()
+    except UpdateError as e:
+        log(str(e))
         return 1
-    uv = find_uv()
-    if not uv:
-        log("uv not found on PATH; reinstall with install.sh or see the README")
+    if not found.latest:
+        print(f"No releases at {found.url} yet.")
+        return 0
+    if not found.available:
+        print(f"Up to date (latest release {found.latest}).")
+        return 0
+    if args.check:
+        print(f"{found.latest} is available: run `whisperer update` to install it.")
+        return 0
+    print(f"Installing {found.latest}…")
+    try:
+        version = install(found)
+    except UpdateError as e:
+        log(str(e))
         return 1
-    result = subprocess.run([uv, "tool", "upgrade", "whisperer"])
-    if result.returncode == 0:
-        subprocess.run([sys.executable, "-m", "whisperer", "--version"])
-    return result.returncode
+    print(f"Updated to {version}. A whisperer that is already running keeps {__version__} "
+          "until you start it again.")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -633,7 +634,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="list (default) | edit: open keyterms.txt in $EDITOR | path")
     kt.set_defaults(func=cmd_keyterms)
 
-    up = sub.add_parser("update", help="upgrade to the latest version (uv tool installs)")
+    up = sub.add_parser("update", help="install the newest release from GitHub (uv tool installs)")
+    up.add_argument("--check", action="store_true", help="only say whether a newer release exists")
     up.set_defaults(func=cmd_update)
     return p
 

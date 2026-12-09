@@ -557,3 +557,80 @@ async def test_model_picker_starts_on_the_current_model():
         await pilot.press("enter")  # Enter keeps the current model instead of picking row 0
         await pilot.pause()
         assert app.settings.model == "elevenlabs/scribe-v2" and saved == []
+
+
+async def run_update(monkeypatch, check, install=None, close_early=False):
+    """Press Settings → check for updates with update.check/install replaced;
+    returns (button label, button disabled, notifications, installed tags).
+    close_early: press Esc while the install runs."""
+    import threading
+
+    from textual.widgets import Button
+
+    from whisperer import update
+    installed, notes, started, release = [], [], threading.Event(), threading.Event()
+
+    def fake_install(found):
+        started.set()
+        if close_early:
+            release.wait(5)
+        installed.append(found.latest)
+        return (install or (lambda found: found.latest.removeprefix("v")))(found)
+    monkeypatch.setattr(update, "check", check)
+    monkeypatch.setattr(update, "install", fake_install)
+    app, _, _ = make_app()
+    monkeypatch.setattr(app, "notify", lambda msg, **kw: notes.append((kw.get("severity"), msg)))
+    async with app.run_test(size=(110, 44)) as pilot:
+        await pilot.press("s")
+        await pilot.pause()
+        await pilot.click("#check-updates")
+        if close_early:
+            assert started.wait(5)
+            await pilot.press("escape")
+            await pilot.pause()
+            release.set()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.is_running
+        if close_early:
+            assert not isinstance(app.screen, SettingsScreen)
+            return None, None, notes, installed
+        button = app.screen.query_one("#check-updates", Button)
+        return str(button.label), button.disabled, notes, installed
+
+
+def newer():
+    from whisperer import update
+    return update.Check("0.2.0", "v0.3.0", "ssh://x")
+
+
+async def test_settings_update_installs_and_tells(monkeypatch):
+    label, disabled, notes, installed = await run_update(monkeypatch, newer)
+    assert installed == ["v0.3.0"] and "installed 0.3.0" in label and disabled
+    assert notes == [("information", "whisperer 0.3.0 is installed and starts next time you open whisperer.")]
+
+
+async def test_settings_update_when_up_to_date_installs_nothing(monkeypatch):
+    from whisperer import update
+    label, disabled, notes, installed = await run_update(
+        monkeypatch, lambda: update.Check("0.3.0", "v0.3.0", "ssh://x"))
+    assert "up to date" in label and not disabled and notes == [] and installed == []
+
+
+@pytest.mark.parametrize("error, shown", [
+    ("UpdateError", "Permission denied (publickey)"),
+    ("OSError", "OSError"),  # anything unexpected is reported, not raised into the dashboard
+])
+async def test_settings_update_errors_are_reported(monkeypatch, error, shown):
+    from whisperer import update
+
+    def install(found):
+        raise (update.UpdateError if error == "UpdateError" else OSError)("Permission denied (publickey)")
+    label, disabled, notes, _ = await run_update(monkeypatch, newer, install)
+    assert "update failed" in label and not disabled
+    assert len(notes) == 1 and notes[0][0] == "error" and shown in notes[0][1]
+
+
+async def test_settings_closed_during_install_still_tells_the_outcome(monkeypatch):
+    _, _, notes, installed = await run_update(monkeypatch, newer, close_early=True)
+    assert installed == ["v0.3.0"] and notes and "0.3.0 is installed" in notes[0][1]
