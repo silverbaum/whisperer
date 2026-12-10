@@ -209,6 +209,12 @@ terms screen, `--no-use-keyterms`) turns them off for both STT and cleanup. `whi
 Whisper and Parakeet models reject key terms. A/B with synthetic EN/FI clips and four invented names: MAI 2, MAI 2.5, Scribe v2,
 Azure LLM Speech and AssemblyAI Universal all went from 1–4/5 to 5/5.
 
+**Sounds** (`sounds.py`, played with `afplay`). Start is a generated two-note rising chime
+cached in `~/.cache/whisperer/sounds/`; stop is Pop, error Basso. The old start sound (Tink,
+all its energy in 100 ms) was inaudible on idle Bluetooth headphones, which drop the first
+~0.1–0.3 s while the link wakes. So when CoreAudio says the default output is Bluetooth and
+not already running, the chime gets 0.3 s of -66 dBFS noise first.
+
 **Microphone.** `whisperer devices [list|select|set NAME|N|clear]` (N = number in the list), `-d NAME` per run.
 Stored by name; if unplugged, falls back to the system default and switches back when
 it returns. Bluetooth headset mics drop to call quality, so the built-in mic is often better.

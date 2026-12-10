@@ -14,8 +14,6 @@ from __future__ import annotations
 import enum
 import os
 import queue
-import subprocess
-import sys
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -24,20 +22,9 @@ from pathlib import Path
 from typing import Callable, Union
 
 from .openrouter import TranscriptionError, usage_cost
+from .sounds import play
 
 MIN_SECONDS = 0.3
-
-SOUNDS = {
-    "start": "/System/Library/Sounds/Tink.aiff",
-    "stop": "/System/Library/Sounds/Pop.aiff",
-    "error": "/System/Library/Sounds/Basso.aiff",
-}
-
-
-def play(name: str, enabled: bool = True) -> None:
-    path = SOUNDS.get(name)
-    if enabled and sys.platform == "darwin" and path and os.path.exists(path):
-        subprocess.Popen(["afplay", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def write_private(path: Path, data: bytes) -> None:
