@@ -16,6 +16,7 @@ import os
 import queue
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +26,12 @@ from .openrouter import TranscriptionError, usage_cost
 from .sounds import play
 
 MIN_SECONDS = 0.3
+# A microphone call that takes longer than this is stuck inside CoreAudio
+# (PortAudio 19.7 can deadlock in Pa_StopStream, PortAudio issue #1174).
+# Starting gets longer: waking a Bluetooth headset's mic can take seconds.
+START_DEADLINE = 10.0
+STOP_DEADLINE = 4.0
+STUCK_AGAIN = "Recording is unavailable because macOS audio is stuck. Restart whisperer to dictate again."
 
 
 def write_private(path: Path, data: bytes) -> None:
@@ -218,9 +225,23 @@ def _default_listener(spec, on_activate, on_deactivate=None):
     return ComboListener(spec, on_activate=on_activate, on_deactivate=on_deactivate)
 
 
+class _AudioCommand:
+    def __init__(self, fn: Callable[[], None], epoch: int) -> None:
+        self.fn = fn
+        self.epoch = epoch  # a cancel() after posting discards what this command records
+        self.done = threading.Event()
+        self.doing: str | None = None  # "starting" / "stopping" while inside a watched mic call
+
+
 class Engine:
     """Owns the recorder, the hotkey listener and a worker thread that
-    processes recordings one at a time, in order."""
+    processes recordings one at a time, in order.
+
+    Every microphone call runs on one audio thread, fed by a command queue.
+    The hotkey and cancel() only post commands, and the engine lock is never
+    held across a call into CoreAudio, so a stuck audio call can't freeze the
+    hotkey or the UI. A call that misses its deadline is reported, and
+    recording stays off until restart: a thread stuck in CoreAudio can't be freed."""
 
     def __init__(
         self,
@@ -258,6 +279,11 @@ class Engine:
         self._gen = 0
         self._busy = False  # the worker is processing a recording
         self._local = threading.local()
+        self._recording = False
+        self._audio_q: queue.Queue[_AudioCommand] = queue.Queue()
+        self._audio_thread: threading.Thread | None = None
+        self._audio_current: _AudioCommand | None = None
+        self._audio_stuck = False
 
     def _stale(self) -> bool:
         gen = getattr(self._local, "gen", None)
@@ -282,10 +308,12 @@ class Engine:
 
     def _start_listener(self) -> None:
         s = self.settings
+        # The hotkey only posts: the event tap must never wait for CoreAudio.
         if s.mode == "hold":
-            self._listener = self._listener_factory(s.hotkey, self.start_recording, self.stop_recording)
+            self._listener = self._listener_factory(s.hotkey, lambda: self._post(self._start_recording),
+                                                    lambda: self._post(self._stop_recording))
         else:
-            self._listener = self._listener_factory(s.hotkey, self.toggle)
+            self._listener = self._listener_factory(s.hotkey, lambda: self._post(self._toggle))
         self._listener.start()
 
     def restart_listener(self) -> None:
@@ -322,9 +350,11 @@ class Engine:
         """Drop the recording, queued jobs and the running job's result."""
         stopped = False
         with self._lock:
-            if self._recorder_obj is not None and self._recorder.recording:
-                self._recorder.stop()
+            if self._recording:
+                self._recording = False
                 stopped = True
+            if self._recorder_obj is not None and not self._audio_stuck:
+                self._post_locked(self._discard)  # also drops a start that is still queued
             self._epoch += 1
             while True:
                 try:
@@ -354,16 +384,109 @@ class Engine:
         if self._listener is not None:
             self._listener.stop()
         self._abandon()
+        self._call(lambda: None)  # let the discard finish before PortAudio shuts down at exit
 
     def wait_idle(self) -> None:
-        """Block until every queued recording has been processed (for tests)."""
+        """Block until queued microphone commands and recordings have been processed (for tests)."""
+        self._call(lambda: None)
         self._jobs.join()
+
+    # ------------------------------------------------------------ audio thread
+
+    def _post_locked(self, fn: Callable[[], None]) -> _AudioCommand:
+        cmd = _AudioCommand(fn, self._epoch)
+        if self._audio_stuck:
+            cmd.done.set()
+            return cmd
+        if self._audio_thread is None:
+            self._audio_thread = threading.Thread(target=self._audio_loop, daemon=True, name="whisperer-audio")
+            self._audio_thread.start()
+        self._audio_q.put(cmd)
+        return cmd
+
+    def _post(self, fn: Callable[[], None]) -> _AudioCommand:
+        """Queue a microphone command and return at once."""
+        with self._lock:
+            stuck = self._audio_stuck
+            cmd = self._post_locked(fn)
+        if stuck and fn in (self._toggle, self._start_recording, self._stop_recording):
+            self._emit(Notice(STUCK_AGAIN, "error"))
+            self._sound("error", self.settings.sounds)
+        return cmd
+
+    def _call(self, fn: Callable[[], None]) -> None:
+        """Run a microphone command and wait for it (or for it to be declared stuck)."""
+        if threading.current_thread() is self._audio_thread:
+            fn()
+        else:
+            self._post(fn).done.wait()
+
+    def _audio_loop(self) -> None:
+        while True:
+            cmd = self._audio_q.get()
+            with self._lock:
+                self._audio_current = cmd
+            try:
+                cmd.fn()
+            except Exception as e:  # never let one bad command kill the audio thread
+                self._emit(Notice(f"microphone error: {e}", "error"))
+                self._sound("error", self.settings.sounds)
+            finally:
+                with self._lock:
+                    self._audio_current = None
+                cmd.done.set()
+
+    @contextmanager
+    def _watch(self, doing: str, seconds: float):
+        """Declare the audio thread stuck if the block takes longer than `seconds`."""
+        cmd = self._audio_current
+        if cmd is None:  # not on the audio thread
+            yield
+            return
+        timer = threading.Timer(seconds, self._overdue, (cmd, doing))
+        timer.daemon = True
+        cmd.doing = doing
+        timer.start()
+        try:
+            yield
+        finally:
+            with self._lock:
+                cmd.doing = None
+            timer.cancel()
+
+    def _overdue(self, cmd: _AudioCommand, doing: str) -> None:
+        with self._lock:
+            if self._audio_stuck or cmd.doing != doing or self._audio_current is not cmd:
+                return  # finished just in time
+            self._audio_stuck = True
+            self._recording = False
+            pending = [cmd]
+            while True:
+                try:
+                    pending.append(self._audio_q.get_nowait())
+                except queue.Empty:
+                    break
+        abandon = getattr(self._recorder_obj, "abandon", None)
+        if abandon is not None:
+            abandon()
+        self._emit(Notice(f"The microphone stopped responding: macOS audio got stuck while {doing} the "
+                          "recording, and only a restart frees it. This recording is lost. "
+                          "Restart whisperer to dictate again.", "error"))
+        self._sound("error", self.settings.sounds)
+        self._emit(PhaseChanged(Phase.IDLE))
+        for c in pending:  # release anyone waiting on them
+            c.done.set()
+
+    @property
+    def audio_stuck(self) -> bool:
+        """True after a microphone call hung; recording is off until restart."""
+        return self._audio_stuck
 
     # ------------------------------------------------------------ recording
 
     @property
     def recording(self) -> bool:
-        return self._recorder.recording
+        return self._recording
 
     @property
     def level(self) -> float:
@@ -371,29 +494,70 @@ class Engine:
         return getattr(self._recorder, "level", 0.0)
 
     def start_recording(self) -> None:
+        self._call(self._start_recording)
+
+    def stop_recording(self) -> None:
+        self._call(self._stop_recording)
+
+    def toggle(self) -> None:
+        self._call(self._toggle)
+
+    # These run on the audio thread, the only one that touches the recorder.
+
+    def _toggle(self) -> None:
+        if self._recorder.recording:
+            self._stop_recording()
+        else:
+            self._start_recording()
+
+    def _discard(self) -> None:
+        if self._recorder.recording:
+            with self._watch("stopping", STOP_DEADLINE):
+                self._recorder.stop()
+
+    def _start_recording(self) -> None:
         s = self.settings
-        with self._lock:
-            if self._recorder.recording:
-                return
-            try:
+        if self._recorder.recording:
+            return
+        try:
+            with self._watch("starting", START_DEADLINE):
                 # Resolve per recording so an unplugged/re-plugged mic is handled.
                 dev = self._resolve_device(s.device)
                 if s.device and s.device.casefold() != "default" and dev is None:
                     self._emit(Notice(f"input '{s.device}' not found, using system default", "warn"))
                 self._recorder.device = dev.index if dev else None
                 self._recorder.start()
-            except Exception as e:  # mic unavailable / permission denied
-                self._emit(Notice(f"could not start recording: {e}", "error"))
-                self._sound("error", s.sounds)
+        except Exception as e:  # mic unavailable / permission denied
+            self._emit(Notice(f"could not start recording: {e}", "error"))
+            self._sound("error", s.sounds)
+            return
+        with self._lock:
+            if self._audio_stuck:  # finished after its deadline: too late
                 return
+            self._recording = True
         self._sound("start", s.sounds)
         self._emit(RecordingStarted())
 
-    def stop_recording(self) -> None:
+    def _stop_recording(self) -> None:
+        if not self._recorder.recording:
+            return
         with self._lock:
-            if not self._recorder.recording:
+            cmd = self._audio_current
+            epoch = cmd.epoch if cmd is not None else self._epoch
+        try:
+            with self._watch("stopping", STOP_DEADLINE):
+                wav, seconds = self._recorder.stop()
+        except Exception as e:
+            with self._lock:
+                self._recording = False
+            self._emit(Notice(f"could not stop the recording: {e}", "error"))
+            self._sound("error", self.settings.sounds)
+            self._emit(PhaseChanged(Phase.IDLE))
+            return
+        with self._lock:
+            if self._audio_stuck or self._epoch != epoch:  # stuck, or cancelled while stopping
                 return
-            wav, seconds = self._recorder.stop()
+            self._recording = False
         self._sound("stop", self.settings.sounds)
         accepted = seconds >= MIN_SECONDS
         self._emit(RecordingStopped(seconds, accepted))
@@ -414,12 +578,6 @@ class Engine:
         """Queue a recording for the worker."""
         with self._lock:
             self._jobs.put((wav, seconds, self._epoch, time.monotonic()))
-
-    def toggle(self) -> None:
-        if self.recording:
-            self.stop_recording()
-        else:
-            self.start_recording()
 
     # ------------------------------------------------------------ processing
 

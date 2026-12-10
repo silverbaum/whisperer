@@ -55,13 +55,24 @@ class Recorder:
         """Stop recording; return (wav_bytes, duration_seconds)."""
         if self._stream is None:
             return b"", 0.0
-        self._stream.stop()
-        self._stream.close()
-        self._stream = None
+        # Forget the stream first: if stop() or close() raises, the recorder
+        # must not stay "recording" with a broken stream.
+        stream, self._stream = self._stream, None
+        try:
+            stream.stop()
+        finally:
+            stream.close()
         with self._lock:
             data = np.concatenate(self._chunks) if self._chunks else np.zeros((0, 1), np.int16)
             self._chunks = []
         return to_wav(data, self.sample_rate), len(data) / self.sample_rate
+
+
+    def abandon(self) -> None:
+        """Give up on PortAudio after a call into CoreAudio never returned.
+        The stuck stream is left alone (touching it would hang the caller too)."""
+        from .devices import mark_stuck
+        mark_stuck()
 
 
 def to_wav(samples: np.ndarray, sample_rate: int) -> bytes:

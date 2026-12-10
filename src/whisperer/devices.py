@@ -19,9 +19,24 @@ class InputDevice:
     is_default: bool
 
 
+_stuck = False  # a CoreAudio call hung; PortAudio must not be reset or shut down
+
+
+def mark_stuck() -> None:
+    """Called when a stream got stuck inside CoreAudio. Re-scanning devices and
+    sounddevice's exit handler both stop open streams (Pa_Terminate), which
+    would hang on the stuck one: skip them from now on."""
+    global _stuck
+    _stuck = True
+    import atexit
+    atexit.unregister(sd._exit_handler)
+
+
 def _refresh() -> None:
     """Re-scan devices so hot-plugged ones (AirPods, USB mics) show up.
     Must not be called while a stream is open."""
+    if _stuck:
+        return
     sd._terminate()
     sd._initialize()
 

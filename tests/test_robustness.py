@@ -57,3 +57,32 @@ def test_devices_set_uses_the_listed_number(monkeypatch):
     monkeypatch.setattr(devices, "list_inputs", lambda refresh=False: listed)
     cli.cmd_devices(argparse.Namespace(action="set", name="2"))
     assert config.resolve("device")[0] == "USB Mic"
+
+
+def test_stop_that_raises_does_not_leave_recorder_recording(monkeypatch):
+    class Stream:
+        closed = False
+
+        def stop(self):
+            raise recorder.sd.PortAudioError("device gone")
+
+        def close(self):
+            Stream.closed = True
+
+    r = recorder.Recorder()
+    r._stream = Stream()
+    with pytest.raises(recorder.sd.PortAudioError):
+        r.stop()
+    assert not r.recording and Stream.closed
+
+
+def test_device_refresh_is_skipped_once_audio_is_stuck(monkeypatch):
+    called = []
+    monkeypatch.setattr(devices.sd, "_terminate", lambda: called.append("terminate"))
+    monkeypatch.setattr(devices.sd, "_initialize", lambda: called.append("init"))
+    monkeypatch.setattr(devices, "_stuck", False)
+    unregistered = []
+    monkeypatch.setattr("atexit.unregister", unregistered.append)
+    devices.mark_stuck()
+    devices._refresh()
+    assert called == [] and unregistered == [devices.sd._exit_handler]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Callable
 
 from pynput import keyboard
@@ -29,15 +30,24 @@ class ComboListener:
         self._pressed.add(k)
         if not self._active and self.keys <= self._pressed:
             self._active = True
-            self.on_activate()
+            self._run(self.on_activate)
 
     def _release(self, key) -> None:
         k = self._listener.canonical(key)
         if self._active and k in self.keys:
             self._active = False
             if self.on_deactivate:
-                self.on_deactivate()
+                self._run(self.on_deactivate)
         self._pressed.discard(k)
+
+    @staticmethod
+    def _run(callback: Callable[[], None]) -> None:
+        # pynput stops the listener for good when a callback raises: one bad
+        # press would kill the hotkey until restart.
+        try:
+            callback()
+        except Exception:
+            logging.getLogger(__name__).exception("hotkey callback failed")
 
     def start(self) -> None:
         self._listener.start()

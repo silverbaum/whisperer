@@ -253,7 +253,8 @@ def test_hold_mode_wires_press_and_release():
     e._listener_factory = factory
     e.start()
     assert made["spec"] == "<f13>"
-    made["on"]()
+    made["on"]()  # the hotkey only posts to the audio thread
+    e.wait_idle()
     assert e.recording
     made["off"]()
     e.wait_idle()
@@ -334,6 +335,8 @@ def test_cancel_while_recording_discards_it():
     e.start_worker()
     e.start_recording()
     assert e.cancel() is True
+    assert not e.recording  # at once, before the stream is actually stopped
+    e.wait_idle()
     assert not rec.recording and f.transcribe_calls == [] and f.inserted == []
     assert f.of(PhaseChanged)[-1].phase is Phase.IDLE
     assert e.cancel() is False  # nothing left to stop
@@ -511,3 +514,115 @@ def test_cleanup_outcome(result, outcome):
 def test_no_cleanup_means_no_cleanup_timing():
     d = Fakes().engine().process(CLIP, seconds=1.0)
     assert d.cleanup_s is None and d.cleanup_outcome is None and d.queue_s is None
+
+
+class HangingRecorder(FakeRecorder):
+    """stop() blocks like Pa_StopStream deadlocked in CoreAudio."""
+
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+        self.abandoned = False
+
+    def stop(self):
+        self.release.wait(10)
+        return super().stop()
+
+    def abandon(self):
+        self.abandoned = True
+
+
+def stuck_engine(monkeypatch):
+    from whisperer import engine
+    monkeypatch.setattr(engine, "STOP_DEADLINE", 0.1)
+    f = Fakes()
+    rec = HangingRecorder()
+    e = f.engine(recorder=rec)
+    e.start_worker()
+    return f, rec, e
+
+
+def test_hung_stop_is_reported_and_releases_the_caller(monkeypatch):
+    f, rec, e = stuck_engine(monkeypatch)
+    e.start_recording()
+    e.stop_recording()  # returns once the deadline passes
+    assert e.audio_stuck and not e.recording and rec.abandoned
+    assert any("stuck while stopping" in n.message and n.level == "error" for n in f.of(Notice))
+    assert f.of(PhaseChanged)[-1].phase is Phase.IDLE
+    e.toggle()  # further presses explain instead of queueing behind the stuck call
+    assert f.of(Notice)[-1].message.startswith("Recording is unavailable")
+    e.shutdown()  # doesn't hang either
+    rec.release.set()
+
+
+def test_cancel_during_hung_stop_does_not_block(monkeypatch):
+    f, rec, e = stuck_engine(monkeypatch)
+    monkeypatch.setattr("whisperer.engine.STOP_DEADLINE", 5.0)
+    e.start_recording()
+    e._post(e._toggle)  # what the hotkey does: post and return
+    import time
+    t = time.monotonic()
+    e.cancel()  # Esc while the stop hangs
+    assert time.monotonic() - t < 0.5
+    rec.release.set()
+    e.wait_idle()
+    assert not e.audio_stuck and f.inserted == []
+
+
+def test_hotkey_callbacks_never_block(monkeypatch):
+    f, rec, e = stuck_engine(monkeypatch)
+    made = {}
+
+    def factory(spec, on_activate, on_deactivate=None):
+        made["on"] = on_activate
+
+        class L:
+            def start(self):
+                pass
+        return L()
+
+    e._listener_factory = factory
+    e.start()
+    made["on"]()
+    e.wait_idle()
+    import time
+    t = time.monotonic()
+    made["on"]()  # stop: hangs on the audio thread, not here
+    assert time.monotonic() - t < 0.05
+    rec.release.set()
+    e.wait_idle()
+
+
+def test_failing_stop_reports_and_leaves_engine_usable():
+    class Flaky(FakeRecorder):
+        fail = True
+
+        def stop(self):
+            self.recording = False
+            if self.fail:
+                self.fail = False
+                raise RuntimeError("device vanished")
+            return super().stop()
+
+    f = Fakes()
+    e = f.engine(recorder=Flaky())
+    e.start_worker()
+    e.toggle()
+    e.toggle()
+    assert any("device vanished" in n.message for n in f.of(Notice)) and not e.recording
+    e.toggle()
+    e.toggle()
+    e.wait_idle()
+    assert f.inserted
+
+
+def test_hotkey_listener_survives_a_raising_callback():
+    from whisperer.hotkey import ComboListener
+    calls = []
+
+    def boom():
+        calls.append(1)
+        raise RuntimeError("boom")
+
+    ComboListener._run(boom)  # logged, not raised into pynput
+    assert calls == [1]
