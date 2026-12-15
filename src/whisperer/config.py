@@ -57,7 +57,7 @@ OPTIONS: dict[str, Option] = {
     "draft_model": Option(str, DRAFT_MODEL, "model that pre-fills `whisperer record` references"),
     "cleanup": Option(bool, False, "tidy transcripts with an LLM before inserting (adds ~1-2s)"),
     "cleanup_model": Option(str, DEFAULT_CLEANUP_MODEL, "chat model used for cleanup; append @provider to pin one, e.g. openai/gpt-oss-20b@groq"),
-    "cleanup_reasoning": Option(str, DEFAULT_CLEANUP_REASONING, '"auto" (low for Luna, off for others), "off", or a thinking effort: "minimal", "low", "medium", "high"', choices=('auto', 'off', 'minimal', 'low', 'medium', 'high')),
+    "cleanup_reasoning": Option(str, DEFAULT_CLEANUP_REASONING, '"auto" (low for Luna, minimal for Muse Ember, off for others), "off", or a thinking effort: "minimal", "low", "medium", "high"', choices=('auto', 'off', 'minimal', 'low', 'medium', 'high')),
     "cleanup_routing": Option(str, DEFAULT_CLEANUP_ROUTING, 'which provider serves the cleanup model: "auto" (OpenRouter decides), "latency" (quickest reply), "price" (cheapest) or "balanced" (cheapest of the quick ones); model@provider overrides it', choices=('auto', 'latency', 'price', 'balanced')),
     "cleanup_instructions": Option(str, None, 'extra cleanup rules, e.g. "use British spelling"'),
     "cleanup_guide": Option(bool, True, "add the guide (self-correction rule and examples) to the cleanup prompt"),

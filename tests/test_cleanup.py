@@ -135,11 +135,13 @@ def test_blank_input_skips_request(post):
 
 @pytest.mark.parametrize("model, setting, sent", [
     ("openai/gpt-6-luna", "auto", {"effort": "low", "exclude": True}),
-    ("qwen/qwen3.7-flash", "auto", {"enabled": False}),
-    ("qwen/qwen3.7-flash@novita", "auto", {"enabled": False}),
-    ("qwen/qwen3.7-flash", "medium", {"effort": "medium", "exclude": True}),
+    ("meta/muse-ember-1.1:free", "auto", {"effort": "minimal", "exclude": True}),
+    ("meta/muse-ember-1.1:free@meta", "auto", {"effort": "minimal", "exclude": True}),
+    ("qwen/qwen4-35b-a3b", "auto", {"enabled": False}),
+    ("qwen/qwen4-35b-a3b@deepinfra", "auto", {"enabled": False}),
+    ("qwen/qwen4-35b-a3b", "medium", {"effort": "medium", "exclude": True}),
 ])
-def test_auto_thinking_is_low_for_luna_off_for_others(post, model, setting, sent):
+def test_auto_thinking_picks_model_default_and_off_for_others(post, model, setting, sent):
     seen = {}
 
     def fake(url, json, **kw):
@@ -148,13 +150,15 @@ def test_auto_thinking_is_low_for_luna_off_for_others(post, model, setting, sent
     post(fake)
     cl.cleanup(TEXT, model=model, reasoning=setting, api_key="k")
     assert seen["reasoning"] == sent
+    if sent != {"enabled": False}:
+        assert seen["max_tokens"] >= 4096
 
 
 @pytest.mark.parametrize("model, routing, provider", [
-    ("deepseek/deepseek-v4.1-flash-1017", "auto", None),
-    ("deepseek/deepseek-v4.1-flash-1017", "latency", {"sort": "latency"}),
-    ("deepseek/deepseek-v4.1-flash-1017", "price", {"sort": "price"}),
-    ("deepseek/deepseek-v4.1-flash-1017", "balanced",
+    ("deepseek/deepseek-v4.1-flash-1214", "auto", None),
+    ("deepseek/deepseek-v4.1-flash-1214", "latency", {"sort": "latency"}),
+    ("deepseek/deepseek-v4.1-flash-1214", "price", {"sort": "price"}),
+    ("deepseek/deepseek-v4.1-flash-1214", "balanced",
      {"sort": "price", "preferred_min_throughput": {"p50": 100}, "preferred_max_latency": {"p90": 1.5}}),
     ("openai/gpt-oss-20b@groq", "price", {"order": ["groq"], "allow_fallbacks": False}),  # pin wins
 ])

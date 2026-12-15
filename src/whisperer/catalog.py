@@ -35,12 +35,12 @@ CURATED: dict[str, list[tuple[str, str]]] = {
                                           "mixed-language speech · ignores key terms"),
     ],
     "cleanup": [
-        ("openai/gpt-6-luna", "26/26 · meaning 4.5/5 · ~120 tok/s · the only one that also repairs "
-                              "misheard Finnish · $0.08 per 1000"),
-        ("deepseek/deepseek-v4.1-flash-1017", "open · 26/26 · best meaning, 4.8/5 · ~150 tok/s · $0.04 per 1000"),
-        ("google/gemma-4-26b-a4b-it", "open · 25/26 · meaning 4.2/5 · fastest, ~240 tok/s · $0.04 per 1000"),
-        ("qwen/qwen3.7-flash", "26/26 · meaning 4.4/5 · cheapest good one, $0.02 per 1000"),
-        ("anthropic/claude-haiku-5.5", "24/26 · meaning 4.4/5 · $0.10 per 1000"),
+        ("openai/gpt-6-luna", "25/26 · meaning 4.6/5 · ~175 tok/s · the only one that also repairs "
+                              "misheard Finnish · $0.09 per 1000"),
+        ("deepseek/deepseek-v4.1-flash-1214", "open · 26/26 · meaning 4.2/5 · ~240 tok/s · $0.045 per 1000"),
+        ("qwen/qwen4-35b-a3b", "open · 23/26 · meaning 4.6/5 · fastest (~1.2 s, ~270 tok/s) · "
+                               "occasional missed correction · $0.045 per 1000"),
+        ("meta/muse-ember-1.1:free", "free · 26/26 · best meaning, 4.8/5 · ~1–2 s · rate-limited free tier"),
     ],
 }
 DEFAULTS = {"stt": DEFAULT_MODEL, "cleanup": DEFAULT_CLEANUP_MODEL}

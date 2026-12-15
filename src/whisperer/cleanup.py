@@ -21,8 +21,13 @@ DEFAULT_CLEANUP_MODEL = "openai/gpt-6-luna"
 DEFAULT_CLEANUP_REASONING = "auto"  # "auto", "off", or an effort: minimal / low / medium / high
 
 # What "auto" means per model. Thinking made the flash models slower (Qwen 3.7
-# Flash: 0.8 s -> 12 s median), dearer and no better; Luna gains a little from it.
-AUTO_REASONING = {"openai/gpt-6-luna": "low"}
+# Flash: 0.8 s -> 12 s median), dearer and no better; Luna gains a little from it,
+# and Muse Ember requires reasoning (defaulting to max, which exhausts the output budget).
+AUTO_REASONING = {
+    "openai/gpt-6-luna": "low",
+    "meta/muse-ember-1.1:free": "minimal",
+    "meta/muse-ember": "minimal",
+}
 
 
 DEFAULT_CLEANUP_ROUTING = "auto"

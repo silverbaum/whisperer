@@ -176,8 +176,9 @@ what the user would have typed. Tightening and rephrasing are wanted; changing t
 meaning, nuance, language or voice is not. An unclosed `<clean>` is accepted when the
 model finished normally (small models forget `</clean>` on long answers). The model must answer inside `<clean>…</clean>`;
 reasoning is requested with `exclude: true`. `cleanup_reasoning` defaults to `auto`
-(`cleanup.AUTO_REASONING`: low for Luna, off for everything else); thinking made the
-flash models slower (Qwen 3.7 Flash median 0.8 s -> 12 s), dearer and no better. On error
+(`cleanup.AUTO_REASONING`: low for Luna, minimal for Muse Ember — whose reasoning is
+mandatory and defaults to `max`, exhausting the `off` output budget — and off for
+everything else); thinking made the flash models slower (Qwen 3.7 Flash median 0.8 s -> 12 s), dearer and no better. On error
 (including an unexpected exception: cleanup can never lose the transcript), after its
 deadline (6 s + 1 s per 250 characters, max 20 s, all retries included), or on output
 under 0.4× (0.2× for inputs under 150 characters, which are often mostly fillers and a correction) or over 1.3× the input length, the raw transcript is inserted and the reason
@@ -193,7 +194,29 @@ dictations: DeepSeek V4.1 Flash 4.8, ~150 tok/s; Gemma 4 26B-A4B 4.2, ~240 tok/s
 Qwen4 35B-A3B 4.5 but misses self-corrections; Gemma 4 31B 4.2; gpt-oss 20B/120B
 17–21/26; Mistral Small 3.2 39 tok/s (over the 6 s timeout); GLM 5.3 Flash can't turn
 thinking off. On Parakeet transcripts only Luna repaired misheard Finnish (WER 51% →
-32%); the open models stayed at 45–52%.
+32%); the open models stayed at 45–52%. Dec 15 2026 shortlist rerun (26 EN/FI short
+checks, 5 long EN/FI/mixed dictations graded 1–5 by Claude Sonnet 5.5, Parakeet FI
+baseline 52.9% WER): `deepseek-v4.1-flash-1214` (off) 26/26, 4.2/5, ~240 tok/s, 0.51 s
+short / 1.74 s long, $0.045/1000, Parakeet FI 50.0% — matches `1017` across providers
+(`1017` 26/26, 4.8 on its initial Relace draw, same multi-provider behaviour on long FI
+self-corrections, ~234 tok/s, $0.054/1000) at lower cost; `1214` (low) hits 5.0/5 and
+45.1% Parakeet FI but 4.78 s median long / 5.73 s TTFT, so `auto` stays off. Others on
+the same suite: Luna (low) 25/26, 4.6, ~176 tok/s, $0.090/1000, Parakeet FI 27.6%; Gemma
+4 26B-A4B 25/26, 4.0, 1.49 s long (110–216 tok/s), $0.057/1000, Parakeet FI 52.3%; Qwen
+3.7 Flash 25/26, 3.8, ~121 tok/s, $0.025/1000, Parakeet FI 65.6%; Haiku 5.5 24/26, 3.6,
+~256 tok/s, $0.136/1000, Parakeet FI 44.0%. Candidate bench on the same Dec 15 suite
+swapped Haiku 5.5 for `meta/muse-ember-1.1:free` (minimal: 26/26, 4.8/5, 1.08 s short /
+1.98 s long, ~346 tok/s, $0, Parakeet FI 46.5%; rate-limited free tier; mandatory
+reasoning fails under `off` so `AUTO_REASONING` pins `minimal`) and Gemma 4 26B-A4B for
+`qwen/qwen4-35b-a3b` (off: 23/26 — misses a double FI self-correction and truncates
+literal `<clean>`, 4.6/5, fastest long replies at 1.15 s / ~271 tok/s, $0.045/1000,
+Parakeet FI 55.1%), and dropped the 5th slot (`qwen/qwen3.7-flash`). Other Dec 15
+candidates left off: `tencent/hy4-flash` (25/26, 4.4/5, $0.030/1000, Parakeet FI 46.2%,
+but slow: 2.01 s short / 3.04 s long); `upstage/solar-mini-4-5` (5/5 EN, $0.009/1000,
+~366 tok/s, but weak FI: 19/26, 3.6/5, Parakeet FI 65.8%); `mistralai/mistral-small-2603`
+(25/26, 4.0/5, 2.45 s long, $0.057/1000); `qwen/qwen3.5-9b` (22/26, 3.6/5, $0.098/1000);
+`mistralai/ministral-8b-2512` (20/26, 3.2/5, obeys prompt injection);
+`cohere/command-r7b-12-2024` (14/26, 3.6/5, answers questions, translates mixed FI/EN).
 
 STT bench (Dec 2026, 11 clips, 6 EN / 5 FI): Scribe v2 13%, MAI 2/2.5 14%, Parakeet v3
 25% (EN 3%, FI 51%), Whisper large-v3 and turbo 25–30%, Muse Voice 25%, Parakeet Ultra
