@@ -26,8 +26,7 @@ from .openrouter import TranscriptionError, usage_cost
 from .sounds import play
 
 MIN_SECONDS = 0.3
-# A microphone call that takes longer than this is stuck inside CoreAudio
-# (PortAudio 19.7 can deadlock in Pa_StopStream, PortAudio issue #1174).
+# Safety net if a microphone call into CoreAudio ever hangs.
 # Starting gets longer: waking a Bluetooth headset's mic can take seconds.
 START_DEADLINE = 10.0
 STOP_DEADLINE = 4.0
@@ -384,7 +383,7 @@ class Engine:
         if self._listener is not None:
             self._listener.stop()
         self._abandon()
-        self._call(lambda: None)  # let the discard finish before PortAudio shuts down at exit
+        self._call(lambda: None)  # let any in-flight discard finish cleanly before exit
 
     def wait_idle(self) -> None:
         """Block until queued microphone commands and recordings have been processed (for tests)."""

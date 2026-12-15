@@ -10,7 +10,6 @@ inaudible noise (digital silence may not keep a headset's own gate open).
 
 from __future__ import annotations
 
-import ctypes
 import io
 import os
 import subprocess
@@ -83,38 +82,19 @@ def start_chime(lead_in: float = 0.0) -> bytes:
 # ------------------------------------------------------------ CoreAudio
 
 
-class _Address(ctypes.Structure):
-    _fields_ = [("selector", ctypes.c_uint32), ("scope", ctypes.c_uint32), ("element", ctypes.c_uint32)]
-
-
-def _fourcc(code: str) -> int:
-    return int.from_bytes(code.encode(), "big")
-
-
-def _property(obj: int, selector: str) -> int | None:
-    from .permissions import _framework
-    fn = _framework("CoreAudio").AudioObjectGetPropertyData
-    fn.argtypes = [ctypes.c_uint32, ctypes.POINTER(_Address), ctypes.c_uint32, ctypes.c_void_p,
-                   ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
-    fn.restype = ctypes.c_int32
-    addr = _Address(_fourcc(selector), _fourcc("glob"), 0)
-    size, value = ctypes.c_uint32(4), ctypes.c_uint32(0)
-    if fn(obj, ctypes.byref(addr), 0, None, ctypes.byref(size), ctypes.byref(value)):
-        return None
-    return value.value
-
-
 def idle_bluetooth_output() -> bool:
     """True if the default output is Bluetooth and nothing is playing on it."""
     if sys.platform != "darwin":
         return False
     try:
-        device = _property(1, "dOut")  # kAudioObjectSystemObject, default output device
+        from .devices import fourcc, property_uint32
+
+        device = property_uint32(1, "dOut")  # kAudioObjectSystemObject, default output device
         if not device:
             return False
-        transport = _property(device, "tran")
-        if transport not in (_fourcc("blue"), _fourcc("blea")):  # Bluetooth, Bluetooth LE
+        transport = property_uint32(device, "tran")
+        if transport not in (fourcc("blue"), fourcc("blea")):  # Bluetooth, Bluetooth LE
             return False
-        return not _property(device, "gone")  # kAudioDevicePropertyDeviceIsRunningSomewhere
+        return not property_uint32(device, "gone")  # kAudioDevicePropertyDeviceIsRunningSomewhere
     except Exception:
         return False

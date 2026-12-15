@@ -63,7 +63,7 @@ def pick_device(args: argparse.Namespace) -> str | None:
 
 
 def resolve_device(spec: str | None) -> int | None:
-    """Spec -> sounddevice index, logging a fallback if the device is missing."""
+    """Spec -> CoreAudio device ID, logging a fallback if the device is missing."""
     from .devices import resolve
 
     dev = resolve(spec)

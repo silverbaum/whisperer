@@ -1,9 +1,11 @@
-"""Small fixes: recorder start, status thread, single-instance lock, device numbers."""
+"""Small fixes & native CoreAudio/AudioQueue recorder/device coverage."""
 
 import argparse
+import ctypes
 import io
-import threading
+import wave
 
+import numpy as np
 import pytest
 
 from whisperer import cli, config, devices, recorder
@@ -11,21 +13,20 @@ from whisperer.indicator import StatusLine
 
 
 def test_failed_stream_start_does_not_leave_recorder_recording(monkeypatch):
-    class BrokenStream:
-        def __init__(self, **kw):
-            self.closed = False
+    closed = []
 
+    class BrokenStream:
         def start(self):
-            raise RuntimeError("device busy")
+            raise recorder.AudioError("device busy")
 
         def close(self):
-            self.closed = True
+            closed.append(True)
 
-    monkeypatch.setattr(recorder.sd, "InputStream", BrokenStream)
+    monkeypatch.setattr(recorder, "_open_stream", lambda rate, uid, cb: BrokenStream())
     r = recorder.Recorder()
-    with pytest.raises(RuntimeError):
+    with pytest.raises(recorder.AudioError):
         r.start()
-    assert r.recording is False
+    assert r.recording is False and closed == [True]
 
 
 def test_status_thread_stops_when_cleared():
@@ -59,30 +60,122 @@ def test_devices_set_uses_the_listed_number(monkeypatch):
     assert config.resolve("device")[0] == "USB Mic"
 
 
-def test_stop_that_raises_does_not_leave_recorder_recording(monkeypatch):
-    class Stream:
-        closed = False
+def test_stop_that_raises_does_not_leave_recorder_recording():
+    closed = []
 
+    class Stream:
         def stop(self):
-            raise recorder.sd.PortAudioError("device gone")
+            raise recorder.AudioError("device gone")
 
         def close(self):
-            Stream.closed = True
+            closed.append(True)
 
     r = recorder.Recorder()
     r._stream = Stream()
-    with pytest.raises(recorder.sd.PortAudioError):
+    with pytest.raises(recorder.AudioError):
         r.stop()
-    assert not r.recording and Stream.closed
+    assert not r.recording and closed == [True]
 
 
-def test_device_refresh_is_skipped_once_audio_is_stuck(monkeypatch):
-    called = []
-    monkeypatch.setattr(devices.sd, "_terminate", lambda: called.append("terminate"))
-    monkeypatch.setattr(devices.sd, "_initialize", lambda: called.append("init"))
-    monkeypatch.setattr(devices, "_stuck", False)
-    unregistered = []
-    monkeypatch.setattr("atexit.unregister", unregistered.append)
-    devices.mark_stuck()
-    devices._refresh()
-    assert called == [] and unregistered == [devices.sd._exit_handler]
+def test_abandon_pins_stream_without_touching_it(monkeypatch):
+    abandoned = []
+    monkeypatch.setattr(recorder, "_ABANDONED", abandoned)
+    touched = []
+
+    class StuckStream:
+        def stop(self):
+            touched.append("stop")
+
+        def close(self):
+            touched.append("close")
+
+    r = recorder.Recorder()
+    s = StuckStream()
+    r._stream = s
+    r.abandon()
+    assert not r.recording and touched == [] and abandoned == [s]
+
+
+def test_recorder_collects_pcm_chunks_into_16khz_wav(monkeypatch):
+    captured = {}
+
+    class FakeStream:
+        def __init__(self, rate, uid, cb):
+            captured["rate"] = rate
+            captured["uid"] = uid
+            self.cb = cb
+            self.stopped = False
+            self.closed = False
+
+        def start(self):
+            # Feed 0.1 s (1600 samples) of a 440 Hz tone in two chunks.
+            t = np.arange(1600) / 16_000
+            pcm = (np.sin(2 * np.pi * 440 * t) * 10_000).astype("<i2").tobytes()
+            self.cb(pcm[:1600])
+            self.cb(pcm[1600:])
+
+        def stop(self):
+            self.stopped = True
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(recorder, "_open_stream", FakeStream)
+    monkeypatch.setattr(recorder, "device_uid", lambda dev_id: f"uid-{dev_id}")
+    r = recorder.Recorder(device=42)
+    r.start()
+    assert r.recording and captured == {"rate": 16_000, "uid": "uid-42"}
+    assert r.peak > 9_000 and r.level > 0.1
+    wav_bytes, seconds = r.stop()
+    assert not r.recording and seconds == pytest.approx(0.1)
+    with wave.open(io.BytesIO(wav_bytes)) as w:
+        assert (w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()) == (1, 2, 16_000, 1600)
+
+
+def test_recorder_raises_when_device_id_vanished(monkeypatch):
+    monkeypatch.setattr(recorder, "device_uid", lambda dev_id: None)
+    r = recorder.Recorder(device=99)
+    with pytest.raises(recorder.AudioError, match="no longer available"):
+        r.start()
+    assert not r.recording
+
+
+def test_coreaudio_and_audioqueue_struct_layouts_match_macos_abi():
+    # Verified against macOS SDK headers via clang (64-bit arm64 / x86_64).
+    addr = devices.AudioObjectPropertyAddress
+    assert ctypes.sizeof(addr) == 12
+    assert (addr.mSelector.offset, addr.mScope.offset, addr.mElement.offset) == (0, 4, 8)
+
+    asbd = recorder.AudioStreamBasicDescription
+    assert ctypes.sizeof(asbd) == 40
+    assert (
+        asbd.mSampleRate.offset, asbd.mFormatID.offset, asbd.mFormatFlags.offset,
+        asbd.mBytesPerPacket.offset, asbd.mFramesPerPacket.offset, asbd.mBytesPerFrame.offset,
+        asbd.mChannelsPerFrame.offset, asbd.mBitsPerChannel.offset, asbd.mReserved.offset,
+    ) == (0, 8, 12, 16, 20, 24, 28, 32, 36)
+
+    buf = recorder.AudioQueueBuffer
+    assert ctypes.sizeof(buf) == 56
+    assert (
+        buf.mAudioDataBytesCapacity.offset, buf.mAudioData.offset,
+        buf.mAudioDataByteSize.offset, buf.mUserData.offset,
+        buf.mPacketDescriptionCapacity.offset, buf.mPacketDescriptions.offset,
+        buf.mPacketDescriptionCount.offset,
+    ) == (0, 8, 16, 24, 32, 40, 48)
+
+
+def test_format_osstatus_decodes_printable_fourcc():
+    assert recorder.format_osstatus(devices.fourcc("!dev")) == "OSStatus 560227702 ('!dev')"
+    assert recorder.format_osstatus(-50) == "OSStatus -50"
+
+
+def test_device_match_supports_id_uid_exact_and_substring():
+    devs = [
+        devices.InputDevice(64, "MacBook Air Microphone", 1, True, "BuiltInMicrophoneDevice"),
+        devices.InputDevice(78, "Topias’s AirPods Pro", 1, False, "AA-BB-CC:input"),
+    ]
+    assert devices._match("78", devs) is devs[1]
+    assert devices._match("builtinmicrophonedevice", devs) is devs[0]
+    assert devices._match("MacBook Air Microphone", devs) is devs[0]
+    assert devices._match("airpods", devs) is devs[1]
+    assert devices._match("nonexistent", devs) is None

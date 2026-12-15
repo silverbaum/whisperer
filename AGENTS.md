@@ -73,7 +73,7 @@ tmp dir first. TUI tests use Textual's `run_test()` / Pilot (`make_app()` in
 | `config.py` | paths, `OPTIONS` (every config key with default and help), TOML read/write, keyterms |
 | `credentials.py` | API key: env var, then Keychain (`keyring`) |
 | `permissions.py` | macOS TCC checks via ctypes |
-| `recorder.py`, `devices.py` | sounddevice capture to 16 kHz WAV; mic selection by name |
+| `recorder.py`, `devices.py` | macOS AudioQueue (AudioToolbox) capture to 16 kHz WAV; live CoreAudio HAL mic selection |
 | `hotkey.py`, `typer.py` | pynput hotkey; paste via clipboard + ⌘V or typing |
 | `history.py` | `~/.local/share/whisperer/history.jsonl` (0600) |
 | `bench.py` | WER/latency/cost comparison on recorded clips |
@@ -110,18 +110,6 @@ User files: `~/.config/whisperer/config.toml`, `~/.config/whisperer/keyterms.txt
   running process keeps the old version until restarted; there is deliberately no restart
   offer. Source checkouts and local-folder installs get `git pull && uv sync` advice instead.
 
-## Watch upstream: PortAudio stop deadlock
-
-PortAudio 19.7 (bundled in the sounddevice wheel) can deadlock in `Pa_StopStream` on
-macOS: [PortAudio #1174](https://github.com/PortAudio/portaudio/issues/1174), fixed on
-master by [#1175](https://github.com/PortAudio/portaudio/pull/1175) (commit `1ca0eee`,
-merged 2026-10-22, milestone V19.8). As of Dec 2026 no PortAudio release contains it and
-sounddevice 0.5.6 reports `PortAudio V19.7.0-devel`. Check with
-`uv run python -c "import sounddevice as sd; print(sd.__version__, sd.get_portaudio_version())"`.
-When a PortAudio release with the fix ships in a sounddevice wheel, bump sounddevice and tell
-the user. The audio thread and the stuck-call deadlines (see Reliability) can then stay as a
-safety net, but the "restart whisperer" error should become rare.
-
 ## Behaviour details
 
 Things the README leaves out because the UI explains them or few users need them.
@@ -148,10 +136,13 @@ error names the file. Saving clips, drafts or cleanup can only warn, never block
 paste. Esc / `Engine.cancel()` discards results (the HTTP request may still finish and be
 billed); jobs carry an epoch so a cancel can't miss one the worker just took. Every microphone call runs on one audio thread (`whisperer-audio`, a command
 queue); the hotkey and Esc only post to it, and the engine lock is never held across a
-CoreAudio call. PortAudio 19.7 can deadlock in `Pa_StopStream` (PortAudio #1174, fixed on
-master by #1175, not yet released): a start/stop past its deadline (10 s / 4 s) is reported,
-recording stays off until restart, and device refresh and sounddevice's exit handler are
-skipped (`devices.mark_stuck`) because they would hang on the stuck stream. Only one
+CoreAudio call. Capture uses macOS `AudioQueue` (`AudioToolbox`) and live `CoreAudio`
+HAL queries via `ctypes` (replacing `sounddevice`/PortAudio, whose `Pa_StopStream`
+deadlocked in PortAudio #1174 when FaceTime or other audio was active): `AudioQueue`
+delivers buffers on its own non-realtime internal thread and lets CoreAudio resample to
+16 kHz without touching hardware sample rates. The start/stop deadlines (10 s / 4 s)
+remain as a safety net; an abandoned queue stays pinned in `recorder._ABANDONED` so its
+`CFUNCTYPE` callback trampoline is never freed while CoreAudio might still invoke it. Only one
 `whisperer run` at a time (`~/.cache/whisperer/run.lock`). STT and cleanup share one
 keep-alive `httpx.Client` (`openrouter.client()`); tests mock `openrouter._send`.
 

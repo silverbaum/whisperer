@@ -12,7 +12,6 @@ dependencies = [
     "numpy>=1.26",
     "pyobjc-framework-cocoa>=10; sys_platform == 'darwin'",
     "pynput>=1.7.7",
-    "sounddevice>=0.4.7",
     "textual>=8.2.8",
     "soundfile>=0.14.0",
 ]
