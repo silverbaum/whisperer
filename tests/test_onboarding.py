@@ -83,3 +83,128 @@ async def test_lists_only_missing_permissions_until_granted():
         screen.refresh_permissions()
         await pilot.pause()
         assert not box.display and screen._timer is None
+
+
+async def test_onboarding_defers_engine_start_and_permission_poll_until_done():
+    app, _, holder, _ = onboarding_app(key="sk-or-v1-existing-abcd", missing=[PERMISSIONS["accessibility"]])
+    async with app.run_test(size=(110, 44)) as pilot:
+        await pilot.pause()
+        assert isinstance(app.screen, OnboardingScreen)
+        assert not holder["engine"].started
+        assert app._permission_timer is None
+        assert holder["devices_changed"] is None
+        await pilot.click("#start")
+        await pilot.pause()
+        assert holder["engine"].started
+        assert app._permission_timer is not None
+        assert holder["devices_changed"] is not None
+
+
+async def test_onboarding_mic_test_runs_on_audio_thread_and_cleans_up():
+    import threading
+    from textual.widgets import Button
+
+    ui_tid = threading.get_ident()
+
+    class FakeMic:
+        def __init__(self):
+            self.device = None
+            self.recording = False
+            self.level = 0.0
+            self.peak = 0
+            self.peaks = iter([5000, 0, 5000])
+            self.start_threads = []
+            self.stop_threads = []
+            self.stop_event = threading.Event()
+
+        def start(self):
+            self.start_threads.append(threading.current_thread())
+            self.recording = True
+            self.peak = next(self.peaks)
+            self.level = 0.25 if self.peak else 0.0
+
+        def stop(self):
+            self.stop_threads.append(threading.current_thread())
+            self.recording = False
+            self.stop_event.set()
+            return b"", 0.5
+
+    mic = FakeMic()
+    app, _, _, _ = onboarding_app(key="sk-or-v1-existing-abcd")
+    app._onboarding_kwargs["test_recorder"] = lambda: mic
+    async with app.run_test(size=(110, 44)) as pilot:
+        await pilot.pause()
+        screen = app.screen
+        screen.query_one("#test-mic", Button).active_effect_duration = 0
+        await pilot.click("#test-mic")
+        await pilot.pause(0.1)
+        assert len(mic.start_threads) == 1 and mic.start_threads[0].ident != ui_tid
+        assert mic.start_threads[0].name == "whisperer-audio"
+        assert str(screen.query_one("#test-mic").label) == "Stop test"
+        assert "speak now" in label(screen, "#mic-meter")
+        await pilot.click("#test-mic")
+        await pilot.pause(0.1)
+        assert len(mic.stop_threads) == 1 and mic.stop_threads[0].ident != ui_tid
+        assert "Mic heard audio" in label(screen, "#mic-meter")
+        # Silent mic warns:
+        await pilot.click("#test-mic")
+        await pilot.pause(0.1)
+        await pilot.click("#test-mic")
+        await pilot.pause(0.1)
+        assert "No audio heard" in label(screen, "#mic-meter")
+        # Unmounting stops any active mic test cleanly on the audio thread without crashing:
+        mic.stop_event.clear()
+        await pilot.click("#test-mic")
+        await pilot.pause(0.1)
+        assert mic.recording
+    assert mic.stop_event.wait(2) and not mic.recording
+
+
+async def test_onboarding_mic_test_hang_uses_deadline_without_freezing_ui(monkeypatch):
+    import threading
+    import time
+    from textual.widgets import Button
+
+    from whisperer import engine
+
+    monkeypatch.setattr(engine, "START_DEADLINE", 0.25)
+
+    class HungStartMic:
+        device = None
+        recording = False
+        level = 0.0
+        peak = 0
+
+        def __init__(self):
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.abandoned = False
+
+        def start(self):
+            self.entered.set()
+            self.release.wait(5)
+
+        def stop(self):
+            return b"", 0.0
+
+        def abandon(self):
+            self.abandoned = True
+
+    mic = HungStartMic()
+    app, _, _, _ = onboarding_app(key="sk-or-v1-existing-abcd")
+    app._onboarding_kwargs["test_recorder"] = lambda: mic
+    try:
+        async with app.run_test(size=(110, 44)) as pilot:
+            await pilot.pause()
+            screen = app.screen
+            screen.query_one("#test-mic", Button).active_effect_duration = 0
+            t0 = time.monotonic()
+            await pilot.click("#test-mic")
+            assert time.monotonic() - t0 < 1.0  # UI click returned without waiting for the 5s CoreAudio hang
+            assert mic.entered.wait(1)
+            await pilot.pause(0.35)
+            assert mic.abandoned
+            assert "stopped responding" in label(screen, "#mic-meter")
+            assert str(screen.query_one("#test-mic").label) == "Test mic"
+    finally:
+        mic.release.set()

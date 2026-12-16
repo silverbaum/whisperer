@@ -76,6 +76,25 @@ class History:
         self.path = path or HISTORY_FILE  # looked up at call time (tests redirect it)
         self.size = max(0, size)
         self._lock = threading.Lock()
+        # Cached (mtime_ns, st_size) -> line count so add() avoids re-reading
+        # the whole file on every append while under self.size.
+        self._known_stat: tuple[int, int] | None = None
+        self._line_count: int | None = None
+
+    def _stat_key(self) -> tuple[int, int] | None:
+        try:
+            st = self.path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _remember_lines(self, count: int) -> None:
+        self._line_count = count
+        self._known_stat = self._stat_key()
+
+    def _forget_lines(self) -> None:
+        self._line_count = None
+        self._known_stat = None
 
     # ------------------------------------------------------------ reading
 
@@ -119,11 +138,18 @@ class History:
         entry = Entry.from_dictation(d, when)
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            before = self._stat_key()
+            known = self._line_count if before is not None and before == self._known_stat else (
+                0 if before is None else None
+            )
             # 0600: dictated text is private, readable by this user only.
             fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as f:
                 f.write(json.dumps(asdict(entry), ensure_ascii=False) + "\n")
-            self._trim()
+            if known is not None and known + 1 <= self.size:
+                self._remember_lines(known + 1)
+            else:
+                self._trim()
         return entry
 
     def resize(self, size: int) -> None:
@@ -132,6 +158,7 @@ class History:
         with self._lock:
             if self.size == 0:
                 self.path.unlink(missing_ok=True)
+                self._forget_lines()
             else:
                 self._trim()
 
@@ -147,30 +174,53 @@ class History:
                     return True
             return False
 
+    def replace(self, old: Entry, new: Entry) -> bool:
+        """Replace one entry (the newest matching time and text) in place."""
+        with self._lock:
+            entries = self._load_all()
+            for i in range(len(entries) - 1, -1, -1):
+                if entries[i].time == old.time and entries[i].text == old.text:
+                    entries[i] = new
+                    self._write(entries)
+                    return True
+            return False
+
     def clear(self) -> None:
         with self._lock:
             self.path.unlink(missing_ok=True)
+            self._forget_lines()
 
     def _trim(self) -> None:
         try:
             lines = self.path.read_text(encoding="utf-8").splitlines()
         except OSError:
+            self._forget_lines()
             return
         if len(lines) > self.size:
             self._write_lines(lines[-self.size:])
+        else:
+            self._remember_lines(len(lines))
 
     def _write(self, entries: list[Entry]) -> None:
         self._write_lines([json.dumps(asdict(e), ensure_ascii=False) for e in entries])
 
     def _write_lines(self, lines: list[str]) -> None:
+        target = self.path.resolve()
         if not lines:
-            self.path.unlink(missing_ok=True)
+            target.unlink(missing_ok=True)
+            self._forget_lines()
             return
-        tmp = self.path.with_suffix(".tmp")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
-        tmp.replace(self.path)  # atomic: never leaves a half-written history
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            tmp.replace(target)  # atomic: never leaves a half-written history
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        self._remember_lines(len(lines))
 
 
 # ---------------------------------------------------------------- statistics

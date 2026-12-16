@@ -23,14 +23,15 @@ class SettingsScreen(ModalScreen):
     DEFAULT_CSS = """
     SettingsScreen { align: center middle; }
     SettingsScreen > Vertical {
-        width: 76; max-width: 100%; height: auto; max-height: 100%; overflow-y: auto;
-        border: round $accent; background: $surface; padding: 1 2;
+        width: 78; max-width: 100%; height: auto; max-height: 100%; overflow-y: auto;
+        border: round $accent; background: $surface; padding: 0 2;
     }
-    SettingsScreen .title { text-style: bold; margin-bottom: 1; }
+    SettingsScreen .title { text-style: bold; margin: 1 0 0 0; }
     SettingsScreen Grid { grid-size: 2; grid-columns: 22 1fr; grid-rows: 3; height: auto; }
     SettingsScreen Grid Label { padding: 1 0; }
+    SettingsScreen Grid Button { width: 100%; content-align: left middle; text-align: left; padding: 0 2; }
     SettingsScreen .help { width: 100%; color: $text-muted; margin-top: 1; }
-    SettingsScreen #buttons { height: auto; margin-top: 1; align-horizontal: right; }
+    SettingsScreen #buttons { height: auto; margin: 1 0; align-horizontal: right; }
     SettingsScreen #buttons Button { margin-left: 1; }
     """
     BINDINGS = [Binding("escape", "cancel", "Cancel"), Binding("ctrl+s", "save", "Save")]
@@ -38,7 +39,6 @@ class SettingsScreen(ModalScreen):
     def __init__(self, settings: Settings) -> None:
         super().__init__()
         self.s = settings
-        self.guide = GuideResult(settings.cleanup_guide, settings.cleanup_guide_text)
 
     def compose(self) -> ComposeResult:
         s = self.s
@@ -57,6 +57,9 @@ class SettingsScreen(ModalScreen):
                              allow_blank=False, id="cleanup_reasoning")
                 yield Label("Cleanup provider")
                 yield Select(ROUTING_CHOICES, value=s.cleanup_routing, allow_blank=False, id="cleanup_routing")
+                yield Label("Cleanup instructions")
+                yield Input(s.cleanup_instructions or "", placeholder="extra rule, e.g. use British spelling",
+                            id="cleanup_instructions")
                 yield Label("Key terms")
                 yield Button(self._keyterms_label(), id="edit-keyterms")
                 yield Label("Cleanup guide")
@@ -68,6 +71,9 @@ class SettingsScreen(ModalScreen):
                 yield Switch(s.trailing_space, id="trailing_space")
                 yield Label("Sounds")
                 yield Switch(s.sounds, id="sounds")
+                yield Label("Max recording (s)")
+                yield Input(str(s.max_record_seconds), type="integer", placeholder="0 = no limit",
+                            id="max_record_seconds")
                 yield Label("Transcripts to keep")
                 yield Input(str(s.history_size), type="integer", placeholder="0 = don't save any",
                             id="history_size")
@@ -88,12 +94,12 @@ class SettingsScreen(ModalScreen):
             "mode": q("#mode", Select).value,
             "cleanup_reasoning": q("#cleanup_reasoning", Select).value,
             "cleanup_routing": q("#cleanup_routing", Select).value,
+            "cleanup_instructions": q("#cleanup_instructions", Input).value.strip() or None,
             "insert": q("#insert", Select).value,
             "trailing_space": q("#trailing_space", Switch).value,
             "sounds": q("#sounds", Switch).value,
-            "history_size": self._history_size(),
-            "cleanup_guide": self.guide.enabled,
-            "cleanup_guide_text": self.guide.text,
+            "max_record_seconds": self._int_field("#max_record_seconds", self.s.max_record_seconds),
+            "history_size": self._int_field("#history_size", self.s.history_size),
         }
 
     def _keyterms_label(self) -> str:
@@ -112,17 +118,21 @@ class SettingsScreen(ModalScreen):
         self.app.push_screen(KeytermsScreen(enabled=self.s.use_keyterms), done)
 
     def _guide_label(self) -> str:
-        g = self.guide
-        text = "your own text" if g.text else "built-in text"
-        return f"on, {text} · edit…" if g.enabled else f"off ({text} kept) · edit…"
+        text = "your own text" if self.s.cleanup_guide_text else "built-in text"
+        return f"on, {text} · edit…" if self.s.cleanup_guide else f"off ({text} kept) · edit…"
 
     @on(Button.Pressed, "#edit-guide")
     def _edit_guide(self) -> None:
         def done(result: GuideResult | None) -> None:
-            if result is not None:
-                self.guide = result
-                self.query_one("#edit-guide", Button).label = self._guide_label()
-        self.app.push_screen(GuideScreen(self.guide.enabled, self.guide.text), done)
+            if result is None:
+                return
+            if hasattr(self.app, "guide_edited"):
+                self.app.guide_edited(result)  # applied now, not on Settings save
+            else:
+                self.s.cleanup_guide = result.enabled
+                self.s.cleanup_guide_text = result.text
+            self.query_one("#edit-guide", Button).label = self._guide_label()
+        self.app.push_screen(GuideScreen(self.s.cleanup_guide, self.s.cleanup_guide_text), done)
 
     @on(Button.Pressed, "#check-updates")
     def _check_updates(self, event: Button.Pressed) -> None:
@@ -162,12 +172,12 @@ class SettingsScreen(ModalScreen):
             show(f"{__version__} · update failed, try again")
             tell(str(e) if isinstance(e, UpdateError) else f"update failed: {e!r}", "error")
 
-    def _history_size(self) -> int:
-        raw = self.query_one("#history_size", Input).value.strip()
+    def _int_field(self, selector: str, fallback: int) -> int:
+        raw = self.query_one(selector, Input).value.strip()
         try:
             return max(0, int(raw))
         except ValueError:
-            return self.s.history_size
+            return fallback
 
     def changes(self) -> dict:
         return {k: v for k, v in self.values().items() if getattr(self.s, k) != v}

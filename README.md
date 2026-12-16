@@ -64,8 +64,10 @@ The keys are listed on screen; the main ones:
 | `c` / `C` | cleanup on or off / cleanup model |
 | `k` | key terms: names and jargon to spell exactly |
 | `d` | microphone |
-| `s` | settings: language, hotkey, hold-to-talk, sounds… |
-| `v` / `enter` | show / copy the selected dictation |
+| `s` | settings: language, hotkey, hold-to-talk, cleanup instructions, recording limit… |
+| `/` | filter history |
+| `v` / `enter` | show (with `c` to re-clean) / copy the selected dictation |
+| `R` | retry the last failed recording |
 | `esc` | discard the recording, or the result of the transcription in progress |
 
 **Key terms** make a big difference for names. In a test with made-up names, every

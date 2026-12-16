@@ -123,17 +123,25 @@ clipboard via NSPasteboard on a 0.3 s timer off the worker thread, skipped if so
 was copied meanwhile; or `type`). Only common formats are saved (`typer.kept_types`:
 plain text, RTF, HTML, URLs, file URLs, and one image format only for items without
 text), because apps often create clipboard data on request and fetching an exotic
-format (a PDF or bitmap of an Excel range) would delay the paste. Other options: `history_size` (0 keeps none and deletes the file),
+format (a PDF or bitmap of an Excel range) would delay the paste. Other options: `history_size` (0 keeps none and deletes the file), `max_record_seconds` (default 600; 0 disables the auto-stop cap),
 `save_dir` (keep every clip, saved before transcription, with a draft transcript),
 `prompt`, `keyterms`, `cleanup_*`, `draft_model`/`bench_models`. Enum options carry
 `choices`; a bad value in config.toml is ignored with a warning (`config.problem`) and
-`config set` refuses it.
+`config set` refuses it. Config and `keyterms.txt` writes resolve symlinks first and use sibling temp files + `os.replace` (`config._write_atomic`) so symlinked dotfiles stay intact.
 
 **Reliability.** Each dictation runs on a frozen copy of `Settings`. Clips are written
 0600 in 0700 directories with millisecond names that never overwrite. When transcription
-fails, the audio is kept in `~/.local/share/whisperer/failed/` (or `save_dir`) and the
-error names the file. Saving clips, drafts or cleanup can only warn, never block the
-paste. Esc / `Engine.cancel()` discards results (the HTTP request may still finish and be
+fails, the audio is kept in `~/.local/share/whisperer/failed/` (or `save_dir`), the
+error names the file, and in the dashboard `Shift+R` (`Engine.retry_last_failed()`) re-queues
+it with current settings, copying the result to the clipboard instead of inserting into the
+terminal (reusing the same failed file on repeat failures and clearing `last_failed` only
+when that clip succeeds).
+STT requests scale their timeout to clip duration (`openrouter.stt_timeout`: `min(25 + 0.5*s, 120)` s).
+`ComboListener` reads each `CGEvent`'s own modifier flags (`CGEventGetFlags` on a listen-only
+tap) and enforces exact modifier matching so dropped key-ups (sleep, Secure Input) don't stick
+and fast presses/macros aren't missed.
+Saving clips, drafts or cleanup can only warn, never block the
+paste. Esc / `Engine.cancel()` discards results (including cancelling a `start()` still in flight; the HTTP request may still finish and be
 billed); jobs carry an epoch so a cancel can't miss one the worker just took. Every microphone call runs on one audio thread (`whisperer-audio`, a command
 queue); the hotkey and Esc only post to it, and the engine lock is never held across a
 CoreAudio call. Capture uses macOS `AudioQueue` (`AudioToolbox`) and live `CoreAudio`
@@ -248,7 +256,11 @@ not already running, the chime gets 0.3 s of -66 dBFS noise first.
 
 **Microphone.** `whisperer devices [list|select|set NAME|N|clear]` (N = number in the list), `-d NAME` per run.
 Stored by name; if unplugged, falls back to the system default and switches back when
-it returns. Bluetooth headset mics drop to call quality, so the built-in mic is often better.
+it returns. In the dashboard, `devices.watch_inputs()` registers CoreAudio HAL listeners
+(`kAudioHardwarePropertyDevices` and `kAudioHardwarePropertyDefaultInputDevice`, with
+`kAudioHardwarePropertyRunLoop = NULL` so notifications fire on HAL's own thread) and
+debounces updates to keep the Mic row live without polling. Bluetooth headset mics drop to
+call quality, so the built-in mic is often better.
 
 **History.** `history.jsonl` (mode 0600) stores raw and cleaned text, models, duration
 and cost, trimmed to `history_size`. Since Dec 2026 also timings in seconds (`queue_s`,

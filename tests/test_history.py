@@ -182,3 +182,28 @@ def test_stats_reports_stages_models_and_fallback_rate():
     assert "4 timed dictations" in out and "transcription · stt/a" in out and "cleanup · chat/b @Groq" in out
     assert "fell back to the raw text in 1 of 4 (25%)" in out
     assert "No timings yet" in history.stats([])
+
+
+def test_add_skips_trim_reads_under_size_and_detects_external_edits(monkeypatch):
+    h = History(4)
+    trims = 0
+    orig = h._trim
+
+    def counted():
+        nonlocal trims
+        trims += 1
+        return orig()
+
+    monkeypatch.setattr(h, "_trim", counted)
+    h.add(d(text="one"))
+    h.add(d(text="two"))
+    h.add(d(text="three"))
+    assert trims == 0  # under size with unchanged stat: append-only, no full reads
+    # An external write appends two extra lines; stat changes so next add() notices and trims.
+    with h.path.open("a") as f:
+        extra = h.path.read_text().splitlines()[-1]
+        f.write(extra + "\n" + extra + "\n")
+    h.add(d(text="four"))
+    assert trims == 1
+    assert len(h.path.read_text().splitlines()) == 4
+    assert h.load()[-1].text == "four"

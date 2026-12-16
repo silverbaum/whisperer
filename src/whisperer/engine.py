@@ -22,7 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Union
 
-from .openrouter import TranscriptionError, usage_cost
+from .openrouter import TranscriptionError, stt_timeout, usage_cost
 from .sounds import play
 
 MIN_SECONDS = 0.3
@@ -89,6 +89,7 @@ class Settings:
     hotkey: str = "<ctrl>+<alt>+<space>"
     mode: str = "toggle"
     history_size: int = 200  # used by the front ends, not the engine
+    max_record_seconds: int = 600  # 0 = no limit
 
     def active_keyterms(self) -> list[str]:
         return self.keyterms if self.use_keyterms else []
@@ -132,6 +133,7 @@ class RecordingStopped:
 class PhaseChanged:
     phase: Phase
     model: str | None = None  # the model doing the work, for display
+    queued: int = 0  # additional recordings waiting behind the current one
 
 
 @dataclass(frozen=True)
@@ -177,6 +179,7 @@ def timing_text(d) -> str:
 class Notice:
     message: str
     level: str = "info"  # info | warn | error
+    retryable: bool = False  # True when a failed clip is saved and can be retried (e.g. dashboard Shift+R)
 
 
 Event = Union[RecordingStarted, RecordingStopped, PhaseChanged, Dictation, Notice]
@@ -209,6 +212,11 @@ def _default_insert(text: str, method: str) -> None:
     insert_text(text, method=method)
 
 
+def _default_copy(text: str) -> None:
+    from .typer import copy_to_clipboard
+    copy_to_clipboard(text)
+
+
 def _default_recorder():
     from .recorder import Recorder
     return Recorder()
@@ -224,10 +232,23 @@ def _default_listener(spec, on_activate, on_deactivate=None):
     return ComboListener(spec, on_activate=on_activate, on_deactivate=on_deactivate)
 
 
+@dataclass(frozen=True)
+class _Job:
+    audio: bytes
+    seconds: float
+    epoch: int
+    queued_at: float
+    insert: bool = True
+    copy_only: bool = False  # retries copy to clipboard instead of inserting into the focused dashboard
+    source_clip: Path | None = None  # existing failed clip being retried (reused instead of duplicating)
+
+
 class _AudioCommand:
-    def __init__(self, fn: Callable[[], None], epoch: int) -> None:
+    def __init__(self, fn: Callable[[], None], epoch: int,
+                 on_overdue: Callable[[str], None] | None = None) -> None:
         self.fn = fn
         self.epoch = epoch  # a cancel() after posting discards what this command records
+        self.on_overdue = on_overdue  # notified if a watched mic call exceeds its deadline
         self.done = threading.Event()
         self.doing: str | None = None  # "starting" / "stopping" while inside a watched mic call
 
@@ -250,6 +271,7 @@ class Engine:
         transcribe=_default_transcribe,
         cleanup=_default_cleanup,
         insert=_default_insert,
+        copy=_default_copy,
         recorder=None,
         resolve_device=_default_resolve_device,
         listener_factory=_default_listener,
@@ -260,15 +282,16 @@ class Engine:
         self._transcribe = transcribe
         self._cleanup = cleanup
         self._insert = insert
+        self._copy = copy
         self._recorder_obj = recorder  # created on first use: `transcribe` never needs a mic
         self._resolve_device = resolve_device
         self._listener_factory = listener_factory
         self._sound = sound
         self._lock = threading.Lock()
         self._wav_only: set[str] = set()  # models that refused a compressed upload this session
-        # (audio, seconds, epoch, queued_at). cancel() bumps the epoch, so a job that was
-        # queued before a cancel is dropped even if the worker already took it.
-        self._jobs: queue.Queue[tuple[bytes, float, int, float]] = queue.Queue()
+        # _Job items carry an epoch bumped by cancel(), so queued work is dropped
+        # even if the worker already took it.
+        self._jobs: queue.Queue[_Job] = queue.Queue()
         self._epoch = 0
         self._listener = None
         self._worker: threading.Thread | None = None
@@ -277,8 +300,14 @@ class Engine:
         # from an older generation drops its result and exits.
         self._gen = 0
         self._busy = False  # the worker is processing a recording
+        self._phase = Phase.IDLE
+        self._phase_model: str | None = None
         self._local = threading.local()
         self._recording = False
+        self._starting = False  # True while Recorder.start() is running
+        self._record_seq = 0
+        self._cap_timer: threading.Timer | None = None
+        self.last_failed: tuple[Path, float] | None = None
         self._audio_q: queue.Queue[_AudioCommand] = queue.Queue()
         self._audio_thread: threading.Thread | None = None
         self._audio_current: _AudioCommand | None = None
@@ -291,6 +320,20 @@ class Engine:
     def _emit(self, event: Event) -> None:
         if not self._stale():
             self._emit_raw(event)
+
+    def _set_phase(self, phase: Phase, model: str | None = None) -> None:
+        with self._lock:
+            if self._stale():
+                return
+            self._phase = phase
+            self._phase_model = model
+            queued = self._jobs.qsize()
+        self._emit(PhaseChanged(phase, model, queued))
+
+    def _cancel_cap_locked(self) -> None:
+        timer, self._cap_timer = self._cap_timer, None
+        if timer is not None:
+            timer.cancel()
 
     @property
     def _recorder(self):
@@ -349,7 +392,8 @@ class Engine:
         """Drop the recording, queued jobs and the running job's result."""
         stopped = False
         with self._lock:
-            if self._recording:
+            self._cancel_cap_locked()
+            if self._recording or self._starting:
                 self._recording = False
                 stopped = True
             if self._recorder_obj is not None and not self._audio_stuck:
@@ -366,6 +410,8 @@ class Engine:
                 stopped = True
                 self._gen += 1
                 self._busy = False
+                self._phase = Phase.IDLE
+                self._phase_model = None
                 self._jobs.task_done()  # the abandoned job; its worker won't count it again
                 if self._worker is not None:
                     self._worker = None  # the old one exits after its request returns
@@ -392,8 +438,9 @@ class Engine:
 
     # ------------------------------------------------------------ audio thread
 
-    def _post_locked(self, fn: Callable[[], None]) -> _AudioCommand:
-        cmd = _AudioCommand(fn, self._epoch)
+    def _post_locked(self, fn: Callable[[], None],
+                     on_overdue: Callable[[str], None] | None = None) -> _AudioCommand:
+        cmd = _AudioCommand(fn, self._epoch, on_overdue=on_overdue)
         if self._audio_stuck:
             cmd.done.set()
             return cmd
@@ -403,11 +450,12 @@ class Engine:
         self._audio_q.put(cmd)
         return cmd
 
-    def _post(self, fn: Callable[[], None]) -> _AudioCommand:
+    def _post(self, fn: Callable[[], None],
+              on_overdue: Callable[[str], None] | None = None) -> _AudioCommand:
         """Queue a microphone command and return at once."""
         with self._lock:
             stuck = self._audio_stuck
-            cmd = self._post_locked(fn)
+            cmd = self._post_locked(fn, on_overdue=on_overdue)
         if stuck and fn in (self._toggle, self._start_recording, self._stop_recording):
             self._emit(Notice(STUCK_AGAIN, "error"))
             self._sound("error", self.settings.sounds)
@@ -457,8 +505,10 @@ class Engine:
         with self._lock:
             if self._audio_stuck or cmd.doing != doing or self._audio_current is not cmd:
                 return  # finished just in time
+            self._cancel_cap_locked()
             self._audio_stuck = True
             self._recording = False
+            self._starting = False
             pending = [cmd]
             while True:
                 try:
@@ -474,12 +524,74 @@ class Engine:
         self._sound("error", self.settings.sounds)
         self._emit(PhaseChanged(Phase.IDLE))
         for c in pending:  # release anyone waiting on them
+            if c.on_overdue is not None:
+                try:
+                    c.on_overdue(doing)
+                except Exception:
+                    pass
             c.done.set()
 
     @property
     def audio_stuck(self) -> bool:
         """True after a microphone call hung; recording is off until restart."""
         return self._audio_stuck
+
+    @property
+    def active(self) -> bool:
+        """True while recording, starting the mic, processing, or with queued work."""
+        with self._lock:
+            return self._recording or self._starting or self._busy or not self._jobs.empty()
+
+    def start_mic_test(self, device: str | None, on_done: Callable[[str | None], None]) -> None:
+        """Open the mic on the audio thread for a live level check (with START_DEADLINE).
+        Does not emit recording events or enqueue audio for transcription."""
+        if self._audio_stuck:
+            on_done(STUCK_AGAIN)
+            return
+
+        def run() -> None:
+            try:
+                if self._recorder.recording:
+                    with self._watch("stopping", STOP_DEADLINE):
+                        self._recorder.stop()
+                with self._watch("starting", START_DEADLINE):
+                    dev = self._resolve_device(device)
+                    self._recorder.device = (dev.uid or dev.index) if dev else None
+                    self._recorder.start()
+            except Exception as e:
+                if not self._audio_stuck:
+                    on_done(str(e))
+                return
+            if not self._audio_stuck:
+                on_done(None)
+
+        self._post(run, on_overdue=lambda doing: on_done(
+            f"macOS audio stopped responding while {doing} the mic test."))
+
+    def stop_mic_test(self, on_done: Callable[[int | None, str | None], None] | None = None) -> None:
+        """Stop an active mic test on the audio thread (with STOP_DEADLINE)."""
+        if self._audio_stuck:
+            if on_done is not None:
+                on_done(None, STUCK_AGAIN)
+            return
+
+        def run() -> None:
+            if not self._recorder.recording:
+                if on_done is not None and not self._audio_stuck:
+                    on_done(None, None)
+                return
+            try:
+                with self._watch("stopping", STOP_DEADLINE):
+                    self._recorder.stop()
+            except Exception as e:
+                if on_done is not None and not self._audio_stuck:
+                    on_done(None, str(e))
+                return
+            if on_done is not None and not self._audio_stuck:
+                on_done(getattr(self._recorder, "peak", 0), None)
+
+        overdue = (lambda doing: on_done(None, f"macOS audio stopped responding while {doing} the mic test.")) if on_done else None
+        self._post(run, on_overdue=overdue)
 
     # ------------------------------------------------------------ recording
 
@@ -510,14 +622,35 @@ class Engine:
             self._start_recording()
 
     def _discard(self) -> None:
+        with self._lock:
+            self._cancel_cap_locked()
         if self._recorder.recording:
             with self._watch("stopping", STOP_DEADLINE):
                 self._recorder.stop()
+        with self._lock:
+            self._recording = False
+            idle = not self._busy and self._jobs.empty()
+        if idle:
+            self._set_phase(Phase.IDLE)
+
+    def _auto_stop(self, seq: int, limit: float) -> None:
+        def run() -> None:
+            with self._lock:
+                if self._record_seq != seq or not self._recording:
+                    return
+            span = f"{int(limit) // 60}m" if limit >= 60 and limit % 60 == 0 else f"{limit:g}s"
+            self._emit(Notice(f"Reached {span} recording limit; stopping and transcribing.", "warn"))
+            self._stop_recording()
+        self._post(run)
 
     def _start_recording(self) -> None:
         s = self.settings
         if self._recorder.recording:
             return
+        with self._lock:
+            cmd = self._audio_current
+            epoch = cmd.epoch if cmd is not None else self._epoch
+            self._starting = True
         try:
             with self._watch("starting", START_DEADLINE):
                 # Resolve per recording so an unplugged/re-plugged mic is handled.
@@ -527,17 +660,43 @@ class Engine:
                 self._recorder.device = dev.index if dev else None
                 self._recorder.start()
         except Exception as e:  # mic unavailable / permission denied
+            with self._lock:
+                self._starting = False
             self._emit(Notice(f"could not start recording: {e}", "error"))
             self._sound("error", s.sounds)
             return
+        cancelled = False
         with self._lock:
+            self._starting = False
             if self._audio_stuck:  # finished after its deadline: too late
                 return
-            self._recording = True
+            if self._epoch != epoch:  # cancelled while start() was running
+                cancelled = True
+            else:
+                self._recording = True
+                self._record_seq += 1
+                seq = self._record_seq
+                self._cancel_cap_locked()
+                limit = max(0.0, float(getattr(s, "max_record_seconds", 0) or 0))
+                if limit > 0:
+                    self._cap_timer = threading.Timer(limit, self._auto_stop, (seq, limit))
+                    self._cap_timer.daemon = True
+                    self._cap_timer.start()
+        if cancelled:
+            if self._recorder.recording:
+                with self._watch("stopping", STOP_DEADLINE):
+                    self._recorder.stop()
+            with self._lock:
+                idle = not self._busy and self._jobs.empty()
+            if idle:
+                self._set_phase(Phase.IDLE)
+            return
         self._sound("start", s.sounds)
         self._emit(RecordingStarted())
 
     def _stop_recording(self) -> None:
+        with self._lock:
+            self._cancel_cap_locked()
         if not self._recorder.recording:
             return
         with self._lock:
@@ -573,36 +732,71 @@ class Engine:
             return
         self.enqueue(wav, seconds)
 
-    def enqueue(self, wav: bytes, seconds: float) -> None:
+    def enqueue(self, wav: bytes, seconds: float, *,
+                insert: bool = True, copy_only: bool = False, source_clip: Path | None = None) -> None:
         """Queue a recording for the worker."""
+        reemit = None
         with self._lock:
-            self._jobs.put((wav, seconds, self._epoch, time.monotonic()))
+            self._jobs.put(_Job(wav, seconds, self._epoch, time.monotonic(),
+                                insert=insert, copy_only=copy_only, source_clip=source_clip))
+            if self._busy and self._phase is not Phase.IDLE:
+                reemit = (self._phase, self._phase_model, self._jobs.qsize())
+        if reemit is not None:
+            self._emit(PhaseChanged(*reemit))
+
+    def retry_last_failed(self) -> bool:
+        """Re-queue the audio from the most recent failed transcription using current settings.
+        Retries copy to the clipboard rather than inserting (so triggering retry from the
+        dashboard never types or pastes into whisperer itself), and keep last_failed until
+        this same clip succeeds."""
+        with self._lock:
+            failed = self.last_failed
+        if failed is None:
+            return False
+        path, seconds = failed
+        try:
+            wav = path.read_bytes()
+        except OSError as e:
+            self._emit(Notice(f"could not read saved clip {path}: {e}", "error"))
+            with self._lock:
+                if self.last_failed is not None and self.last_failed[0] == path:
+                    self.last_failed = None
+            return False
+        self.enqueue(wav, seconds, insert=False, copy_only=True, source_clip=path)
+        return True
 
     # ------------------------------------------------------------ processing
 
     def _work(self, gen: int) -> None:
         self._local.gen = gen
         while not self._stale():
-            job = self._jobs.get()
+            raw_job = self._jobs.get()
             with self._lock:
                 if self._stale():  # cancelled while waiting: hand the job to the new worker
-                    self._jobs.put(job)
+                    self._jobs.put(raw_job)
                     self._jobs.task_done()
                     return
-                wav, seconds, epoch, queued_at = job
-                if epoch != self._epoch:  # cancelled after it was queued
+                if isinstance(raw_job, _Job):
+                    job = raw_job
+                else:  # backwards compatibility for tests putting raw 4-tuples into _jobs
+                    wav, seconds, epoch, queued_at = raw_job
+                    job = _Job(wav, seconds, epoch, queued_at)
+                if job.epoch != self._epoch:  # cancelled after it was queued
                     self._jobs.task_done()
                     continue
                 self._busy = True
             try:
-                self.process(wav, seconds=seconds, queued_at=queued_at)
+                self.process(job.audio, seconds=job.seconds, insert=job.insert,
+                             queued_at=job.queued_at, copy_only=job.copy_only,
+                             source_clip=job.source_clip)
             except Exception as e:  # never let one bad job kill the worker
                 self._emit(Notice(f"unexpected error: {e}", "error"))
-                self._emit(PhaseChanged(Phase.IDLE))
+                self._set_phase(Phase.IDLE)
             finally:
-                if not self._stale():  # if stale, cancel() already marked the job done
-                    self._busy = False
-                    self._jobs.task_done()
+                with self._lock:
+                    if not self._stale():  # if stale, cancel() already marked the job done
+                        self._busy = False
+                        self._jobs.task_done()
 
     def _save(self, directory: Path, audio: bytes) -> Path | None:
         try:
@@ -628,45 +822,54 @@ class Engine:
             return audio, audio_format
 
     def process(self, audio: bytes, *, seconds: float = 0.0, audio_format: str = "wav",
-                insert: bool = True, queued_at: float | None = None) -> Dictation | None:
+                insert: bool = True, queued_at: float | None = None,
+                copy_only: bool = False, source_clip: Path | None = None) -> Dictation | None:
         """Transcribe (and maybe clean up and insert) one recording.
         Returns the Dictation, or None if nothing usable came back."""
         # A frozen copy: changes made while this dictation runs apply from the next one.
         s = replace(self.settings, keyterms=list(self.settings.keyterms))
         try:
-            return self._process(s, audio, seconds, audio_format, insert, queued_at)
+            return self._process(s, audio, seconds, audio_format, insert, queued_at,
+                                 copy_only=copy_only, source_clip=source_clip)
         finally:
-            self._emit(PhaseChanged(Phase.IDLE))
+            self._set_phase(Phase.IDLE)
 
     def _process(self, s: Settings, audio: bytes, seconds: float, audio_format: str,
-                 insert: bool, queued_at: float | None = None) -> Dictation | None:
+                 insert: bool, queued_at: float | None = None, *,
+                 copy_only: bool = False, source_clip: Path | None = None) -> Dictation | None:
         started = time.monotonic()
         queue_s = started - queued_at if queued_at is not None else None
-        clip = None
-        if s.save_dir and audio_format == "wav":  # keep every clip, also when transcription fails
+        clip = source_clip
+        if clip is None and s.save_dir and audio_format == "wav":  # keep every clip, also when transcription fails
             clip = self._save(Path(s.save_dir), audio)
-        self._emit(PhaseChanged(Phase.TRANSCRIBING, s.model))
+        self._set_phase(Phase.TRANSCRIBING, s.model)
         t = time.monotonic()
         send, send_format = self._shrink(s, audio, audio_format)
+        timeout = stt_timeout(seconds)
         try:
             try:
                 res = self._transcribe(send, model=s.model, audio_format=send_format, language=s.language,
-                                       keyterms=s.active_keyterms(), prompt=s.prompt)
+                                       keyterms=s.active_keyterms(), prompt=s.prompt, timeout=timeout)
             except TranscriptionError as e:
                 if send is audio or e.status != 400:
                     raise
                 # The provider may not take this format: the recording as recorded always works.
                 res = self._transcribe(audio, model=s.model, audio_format=audio_format, language=s.language,
-                                       keyterms=s.active_keyterms(), prompt=s.prompt)
+                                       keyterms=s.active_keyterms(), prompt=s.prompt, timeout=timeout)
                 # It did: send this model WAV for the rest of the session instead of asking twice each time.
                 self._wav_only.add(s.model)
                 self._emit(Notice(f"{s.model} rejected the {send_format} upload ({e}); "
                                   "sent WAV, and will for this model until restart", "warn"))
         except TranscriptionError as e:
+            if self._stale():
+                return None
             if clip is None and audio_format == "wav":
                 clip = self._save(failed_dir(), audio)
+            if clip is not None:
+                with self._lock:
+                    self.last_failed = (clip, seconds)
             kept = f"; the recording is saved at {clip}" if clip else ""
-            self._emit(Notice(f"transcription failed: {e}{kept}", "error"))
+            self._emit(Notice(f"transcription failed: {e}{kept}", "error", retryable=clip is not None))
             self._sound("error", s.sounds)
             return None
         stt_s = time.monotonic() - t
@@ -679,7 +882,7 @@ class Engine:
             else:
                 msg = f"{s.model} doesn't accept the prompt hint; transcribed without it"
             self._emit(Notice(msg, "warn"))
-        if clip is not None:
+        if clip is not None and s.save_dir:
             try:
                 write_private(clip.with_suffix(".draft.txt"), (res.text + "\n").encode())
             except OSError as e:
@@ -691,7 +894,7 @@ class Engine:
         text, cleanup_cost = res.text, None
         cleanup_s = outcome = cleanup_provider = None
         if s.cleanup:
-            self._emit(PhaseChanged(Phase.CLEANING, s.cleanup_model))
+            self._set_phase(Phase.CLEANING, s.cleanup_model)
             usage: dict = {}
             t = time.monotonic()
             try:
@@ -710,9 +913,22 @@ class Engine:
 
         if self._stale():
             return None
+        if source_clip is not None:
+            with self._lock:
+                if self.last_failed is not None and self.last_failed[0] == source_clip:
+                    self.last_failed = None
         inserted = False
         insert_s = None
-        if insert:
+        if copy_only:
+            t = time.monotonic()
+            try:
+                self._copy(text)
+                self._emit(Notice("Retried clip copied to the clipboard. Paste with ⌘V.", "info"))
+            except Exception as e:
+                self._emit(Notice(f"could not copy retried transcript: {e}", "error"))
+                self._sound("error", s.sounds)
+            insert_s = time.monotonic() - t
+        elif insert:
             from .permissions import NeedsPermission
 
             t = time.monotonic()

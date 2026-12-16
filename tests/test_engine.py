@@ -39,7 +39,7 @@ class FakeRecorder:
 class Fakes:
     def __init__(self, text="um hello world", cost=0.001, transcribe_error=None,
                  cleanup_result=("Hello world.", None), cleanup_cost=0.0002, insert_error=None):
-        self.events, self.inserted, self.sounds = [], [], []
+        self.events, self.inserted, self.copied, self.sounds = [], [], [], []
         self.transcribe_calls, self.cleanup_calls = [], []
         self.text, self.cost, self.transcribe_error = text, cost, transcribe_error
         self.cleanup_result, self.cleanup_cost = cleanup_result, cleanup_cost
@@ -64,7 +64,8 @@ class Fakes:
     def engine(self, recorder=None, **settings):
         s = Settings(model="stt/model", cleanup_model="chat/model", **settings)
         return Engine(s, self.events.append, transcribe=lambda *a, **k: self.transcribe(*a, **k),
-                      cleanup=self.cleanup, insert=self.insert, recorder=recorder or FakeRecorder(),
+                      cleanup=self.cleanup, insert=self.insert, copy=self.copied.append,
+                      recorder=recorder or FakeRecorder(),
                       resolve_device=lambda spec: None,
                       sound=lambda name, enabled: self.sounds.append(name) if enabled else None)
 
@@ -626,3 +627,218 @@ def test_hotkey_listener_survives_a_raising_callback():
 
     ComboListener._run(boom)  # logged, not raised into pynput
     assert calls == [1]
+
+
+def test_cancel_during_slow_start_discards_cleanly():
+    class SlowStartRecorder(FakeRecorder):
+        def __init__(self):
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.stops = 0
+
+        def start(self):
+            self.entered.set()
+            self.release.wait(5)
+            self.recording = True
+
+        def stop(self):
+            self.stops += 1
+            return super().stop()
+
+    f = Fakes()
+    rec = SlowStartRecorder()
+    e = f.engine(recorder=rec, sounds=False)
+    e.start_worker()
+    e._post(e._start_recording)
+    assert rec.entered.wait(2)
+    assert e.cancel() is True
+    rec.release.set()
+    e.wait_idle()
+    assert not rec.recording and not e.recording and rec.stops == 1
+    assert f.of(RecordingStarted) == []
+    assert f.of(PhaseChanged)[-1].phase is Phase.IDLE
+
+
+def test_max_record_seconds_auto_stops_and_transcribes():
+    import time
+
+    f = Fakes()
+    e = f.engine(max_record_seconds=0.05, sounds=False)
+    e.start_worker()
+    e.start_recording()
+    deadline = time.monotonic() + 2.0
+    while e.recording and time.monotonic() < deadline:
+        time.sleep(0.01)
+    e.wait_idle()
+    assert not e.recording
+    assert any("recording limit" in n.message and n.level == "warn" for n in f.of(Notice))
+    assert f.inserted == [("um hello world", "paste")]
+
+
+def test_enqueue_reemits_phase_with_queued_count():
+    f = Fakes()
+    started, release = threading.Event(), threading.Event()
+
+    def slow(audio, **kw):
+        started.set()
+        release.wait(2)
+        return Result("ok", {})
+
+    f.transcribe = slow
+    e = f.engine(sounds=False)
+    e.start_worker()
+    e.enqueue(CLIP, 1.0)
+    assert started.wait(2)
+    e.enqueue(CLIP, 1.0)
+    assert any(p.phase is Phase.TRANSCRIBING and p.queued == 1 for p in f.of(PhaseChanged))
+    release.set()
+    e.wait_idle()
+
+
+def test_retry_last_failed_copies_instead_of_inserting(capsys):
+    from whisperer.plain import PlainUI
+
+    f = Fakes(text="fix", transcribe_error=TranscriptionError("HTTP 503: down", 503))
+    e = f.engine(insert="type", sounds=False)
+    e.start_worker()
+    assert e.process(CLIP, seconds=1.2) is None
+    assert e.last_failed is not None and e.last_failed[0].exists()
+    err_notice = [n for n in f.of(Notice) if n.level == "error"][0]
+    # Engine itself stays free of dashboard shortcuts (--plain and transcribe must not show shift+r).
+    assert err_notice.retryable is True and "shift+r" not in err_notice.message
+    ui = PlainUI()
+    ui.handle(err_notice)
+    assert "shift+r" not in capsys.readouterr().err
+
+    f.transcribe_error = None
+    assert e.retry_last_failed() is True
+    e.wait_idle()
+    # Retried transcript is copied to the clipboard, never typed/pasted into the dashboard.
+    assert f.inserted == [] and f.copied == ["fix"]
+    assert any("copied to the clipboard" in n.message for n in f.of(Notice))
+    assert e.last_failed is None
+    assert e.retry_last_failed() is False
+
+
+def test_last_failed_survives_other_dictations_and_cancelled_retry():
+    f = Fakes(transcribe_error=TranscriptionError("HTTP 503: down", 503))
+    e = f.engine(sounds=False)
+    e.start_worker()
+    assert e.process(CLIP, seconds=1.0) is None
+    failed_clip = e.last_failed
+    assert failed_clip is not None
+
+    # A subsequent successful normal dictation must NOT wipe out last_failed.
+    f.transcribe_error = None
+    assert e.process(CLIP, seconds=1.0) is not None
+    assert e.last_failed == failed_clip
+
+    # Cancelling a retry mid-flight must NOT wipe out last_failed either.
+    started, release = threading.Event(), threading.Event()
+
+    def slow(audio, **kw):
+        started.set()
+        release.wait(5)
+        return Result("late", {})
+
+    orig_transcribe = e._transcribe
+    e._transcribe = slow
+    assert e.retry_last_failed() is True
+    assert started.wait(2)
+    assert e.cancel() is True
+    release.set()
+    assert e.last_failed == failed_clip
+
+    # Once that same failed clip succeeds, last_failed is cleared.
+    e._transcribe = orig_transcribe
+    assert e.retry_last_failed() is True
+    e.wait_idle()
+    assert f.copied == ["um hello world"]
+    assert e.last_failed is None
+
+
+def test_repeated_failed_retries_reuse_file_instead_of_piling_up():
+    from whisperer.engine import failed_dir
+
+    f = Fakes(transcribe_error=TranscriptionError("HTTP 503: down", 503))
+    e = f.engine(sounds=False)
+    e.start_worker()
+    assert e.process(CLIP, seconds=1.0) is None
+    first_path = e.last_failed[0]
+    assert list(failed_dir().glob("*.wav")) == [first_path]
+
+    for _ in range(2):
+        assert e.retry_last_failed() is True
+        e.wait_idle()
+        assert e.last_failed is not None and e.last_failed[0] == first_path
+    assert list(failed_dir().glob("*.wav")) == [first_path]
+
+
+def test_stt_timeout_scales_with_duration():
+    from whisperer.openrouter import stt_timeout
+
+    assert stt_timeout(0.0) == 120.0
+    assert stt_timeout(10.0) == 30.0
+    assert stt_timeout(300.0) == 120.0
+    f = Fakes()
+    f.engine().process(CLIP, seconds=10.0)
+    assert f.transcribe_calls[0]["timeout"] == 30.0
+
+
+def test_combo_listener_exact_modifiers_fast_press_and_dropped_keyup_recovery(monkeypatch):
+    import sys
+
+    from pynput import keyboard
+
+    from whisperer.hotkey import ComboListener
+
+    events = []
+    ev_mods: set = set()
+    c = ComboListener(
+        "<ctrl>+<alt>+<space>",
+        on_activate=lambda: events.append("on"),
+        on_deactivate=lambda: events.append("off"),
+        event_modifiers=lambda: set(ev_mods),
+    )
+
+    # Extra modifier (Shift) must not trigger Ctrl+Alt+Space.
+    ev_mods = {keyboard.Key.ctrl, keyboard.Key.alt, keyboard.Key.shift}
+    c._press(keyboard.Key.space)
+    assert events == []
+    c._release(keyboard.Key.space)
+
+    # Exact modifiers on the event itself trigger cleanly, even with no prior FlagsChanged
+    # (fast press / macro where modifiers were already released before Python ran).
+    ev_mods = {keyboard.Key.ctrl, keyboard.Key.alt}
+    c._press(keyboard.Key.space)
+    assert events == ["on"]
+
+    # Simulate dropped key-ups (sleep / Secure Input): next event carries only Ctrl.
+    ev_mods = {keyboard.Key.ctrl}
+    c._press(keyboard.Key.ctrl)
+    assert events == ["on", "off"]
+    ev_mods = {keyboard.Key.ctrl, keyboard.Key.alt}
+    c._press(keyboard.Key.alt)
+    assert events == ["on", "off"]
+
+    # Now pressing Space with Ctrl+Alt activates again.
+    c._press(keyboard.Key.space)
+    assert events == ["on", "off", "on"]
+    c._release(keyboard.Key.space)
+    assert events == ["on", "off", "on", "off"]
+
+    if sys.platform == "darwin":
+        import Quartz
+
+        fast_hits = []
+        c2 = ComboListener("<ctrl>+<alt>+<space>", on_activate=lambda: fast_hits.append("hit"))
+        # Stays listen-only (no Accessibility-requiring intercept tap).
+        assert c2._listener._intercept is None and not c2._listener.suppress
+        # Feed a KeyDown(space) whose CGEvent flags carry Ctrl+Alt even though no real
+        # modifiers are currently held on the machine.
+        monkeypatch.setattr(Quartz, "CGEventGetFlags", lambda _ev: 0x00040000 | 0x00080000)
+        monkeypatch.setattr(c2._listener, "_event_to_key", lambda _ev: keyboard.Key.space)
+        c2._listener._handle_message(None, Quartz.kCGEventKeyDown, object(), None, False)
+        assert fast_hits == ["hit"]
+        assert c2._listener.event_flags is None  # cleared after dispatch

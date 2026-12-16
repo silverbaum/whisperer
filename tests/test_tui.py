@@ -41,19 +41,35 @@ class FakeEngine:
         self.cancelled = True
         return True
 
+    def retry_last_failed(self):
+        self.retried = getattr(self, "retried", 0) + 1
+        return getattr(self, "has_failed", False)
+
     def restart_listener(self):
         if self.fail_restart:
             raise ValueError("unknown key 'nope'")
         self.restarts += 1
 
 
-def make_app(fail_start=False, history_size=200, history=None, missing=None, **settings):
+def make_app(fail_start=False, history_size=200, history=None, missing=None, device_label=None, **settings):
     saved, copied, requested = [], [], []
-    holder = {"copied": copied, "requested": requested, "missing": list(missing or [])}
+    holder = {
+        "copied": copied, "requested": requested, "missing": list(missing or []),
+        "devices_changed": None, "watcher_stopped": False,
+    }
 
     def factory(s, emit):
         holder["engine"] = FakeEngine(s, emit, fail_start)
         return holder["engine"]
+
+    def fake_watch(cb):
+        holder["devices_changed"] = cb
+
+        class Watcher:
+            def stop(self):
+                holder["watcher_stopped"] = True
+
+        return Watcher()
 
     s = Settings(**{"model": "microsoft/mai-transcribe-2.5", "cleanup_model": "openai/gpt-6-luna",
                     "history_size": history_size, **settings})
@@ -63,9 +79,10 @@ def make_app(fail_start=False, history_size=200, history=None, missing=None, **s
         check_permissions=lambda: list(holder["missing"]), request_permission=requested.append,
         persist=lambda k, v: saved.append((k, v)),
         fetch_models=lambda kind: (STT if kind == "stt" else CHAT, "live"),
-        device_label=lambda spec: spec or "system default (MacBook Air Microphone)",
+        device_label=device_label or (lambda spec: spec or "system default (MacBook Air Microphone)"),
         list_inputs=lambda: [SimpleNamespace(index=0, name="MacBook Air Microphone", is_default=True),
-                             SimpleNamespace(index=1, name="USB Mic", is_default=False)])
+                             SimpleNamespace(index=1, name="USB Mic", is_default=False)],
+        watch_inputs=fake_watch)
     return app, saved, holder
 
 
@@ -634,3 +651,278 @@ async def test_settings_update_errors_are_reported(monkeypatch, error, shown):
 async def test_settings_closed_during_install_still_tells_the_outcome(monkeypatch):
     _, _, notes, installed = await run_update(monkeypatch, newer, close_early=True)
     assert installed == ["v0.3.0"] and notes and "0.3.0 is installed" in notes[0][1]
+
+
+async def test_cleanup_row_shows_effective_auto_reasoning_and_shift_c_warns_when_off(monkeypatch):
+    app, _, _ = make_app(cleanup=True, cleanup_model="openai/gpt-6-luna")
+    async with app.run_test(size=(110, 32)):
+        assert "thinking auto: low" in row(app, "cleanup")
+        app.settings.cleanup_model = "deepseek/deepseek-v4.1-flash-1214"
+        app.refresh_panel()
+        assert "thinking auto: off" in row(app, "cleanup")
+        app.settings.cleanup_model = "meta/muse-ember-1.1:free"
+        app.refresh_panel()
+        assert "thinking auto: minimal" in row(app, "cleanup")
+
+    notes = []
+    app2, _, _ = make_app(cleanup=False)
+    monkeypatch.setattr(app2, "notify", lambda msg, **kw: notes.append(msg))
+    async with app2.run_test(size=(110, 32)) as pilot:
+        await pilot.press("C")
+        await pilot.pause()
+        await pilot.press(*"hydrogen", "enter")
+        await pilot.pause()
+        assert any("cleanup is off — press c to enable" in m for m in notes)
+
+
+async def test_state_view_shows_queued_count():
+    app, _, holder = make_app()
+    async with app.run_test(size=(110, 32)):
+        state = app.query_one(StateView)
+        holder["engine"].emit(PhaseChanged(Phase.TRANSCRIBING, "stt/m", queued=2))
+        assert "(2 queued)" in state.label
+
+
+async def test_history_size_zero_in_settings_clears_screen():
+    h = History(200)
+    h.add(dictation(text="private"))
+    app, _, _ = make_app(history=h)
+    async with app.run_test(size=(110, 44)) as pilot:
+        assert app.query_one("#history", DataTable).row_count == 1
+        await pilot.press("s")
+        await pilot.pause()
+        app.screen.query_one("#history_size", Input).value = "0"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert app.entries == [] and app.query_one("#history", DataTable).row_count == 0
+        assert not h.path.exists()
+
+
+async def test_guide_save_persists_even_when_settings_cancelled():
+    from textual.widgets import TextArea
+
+    app, saved, _ = make_app()
+    async with app.run_test(size=(110, 44)) as pilot:
+        await pilot.press("s")
+        await pilot.pause()
+        await pilot.click("#edit-guide")
+        await pilot.pause()
+        app.screen.query_one("#text", TextArea).text = "Keep sentences short."
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        await pilot.press("escape")  # cancel Settings after saving Guide
+        await pilot.pause()
+        assert app.settings.cleanup_guide_text == "Keep sentences short."
+        assert ("cleanup_guide_text", "Keep sentences short.") in saved
+
+
+async def test_settings_saves_cleanup_instructions_and_max_record_seconds():
+    app, saved, _ = make_app()
+    async with app.run_test(size=(110, 44)) as pilot:
+        await pilot.press("s")
+        await pilot.pause()
+        app.screen.query_one("#cleanup_instructions", Input).value = "use British spelling"
+        app.screen.query_one("#max_record_seconds", Input).value = "180"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert app.settings.cleanup_instructions == "use British spelling"
+        assert app.settings.max_record_seconds == 180
+        assert ("cleanup_instructions", "use British spelling") in saved
+        assert ("max_record_seconds", 180) in saved
+
+
+async def test_history_filter_copies_filtered_entry_and_escape_clears_it():
+    app, _, holder = make_app()
+    async with app.run_test(size=(110, 32)) as pilot:
+        holder["engine"].emit(dictation(raw="apple raw", text="Apple pie."))
+        holder["engine"].emit(dictation(raw="banana raw", text="Banana bread."))
+        await pilot.pause()
+        await pilot.press("/")
+        await pilot.pause()
+        await pilot.press(*"apple", "enter")
+        await pilot.pause()
+        table = app.query_one("#history", DataTable)
+        assert table.row_count == 1
+        assert "1/2 matching" in str(app.query_one("#history-title").render())
+        await pilot.press("y")
+        assert holder["copied"] == ["Apple pie."]
+        await pilot.press("escape")  # clears/hides filter without cancelling engine
+        await pilot.pause()
+        assert table.row_count == 2 and not app.query_one("#history-filter").display
+        assert not getattr(holder["engine"], "cancelled", False)
+        await pilot.press("escape")  # now calls engine.cancel()
+        assert getattr(holder["engine"], "cancelled", False)
+
+
+async def test_escape_discards_active_dictation_even_with_history_filter_open():
+    app, _, holder = make_app()
+    async with app.run_test(size=(110, 32)) as pilot:
+        # Filter open & focused while transcribing: Esc must cancel dictation, not just close filter.
+        holder["engine"].emit(PhaseChanged(Phase.TRANSCRIBING, "stt/m"))
+        await pilot.press("/")
+        await pilot.pause()
+        assert app.query_one("#history-filter").has_focus
+        await pilot.press("escape")
+        await pilot.pause()
+        assert getattr(holder["engine"], "cancelled", False)
+        assert app.query_one("#history-filter").display
+
+        # Filter open & unfocused while transcribing: Esc still cancels dictation.
+        holder["engine"].cancelled = False
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.press("escape")
+        assert getattr(holder["engine"], "cancelled", False)
+
+        # Filter open & focused while recording: Esc still cancels recording.
+        holder["engine"].cancelled = False
+        holder["engine"].recording = True
+        holder["engine"].emit(RecordingStarted())
+        await pilot.press("/")
+        await pilot.pause()
+        await pilot.press("escape")
+        assert getattr(holder["engine"], "cancelled", False)
+
+
+async def test_fulltext_enter_copies_and_closes_and_c_recleans():
+    from whisperer.tui.fulltext import FullTextScreen, RecleanResult
+
+    app, _, holder = make_app()
+    app._reclean = lambda e: RecleanResult("Clean version.", None, model="chat/m", cost=0.0004,
+                                           provider="Groq", seconds=0.3)
+    async with app.run_test(size=(100, 30)) as pilot:
+        holder["engine"].emit(dictation(raw="um raw text", text="um raw text",
+                                        cleanup_model=None, stt_cost=0.001, cleanup_cost=None))
+        await pilot.pause()
+        assert app.costs_text == "last $0.00100 · session $0.0010 (1 dictation) · today $0.0010"
+        await pilot.press("v")
+        await pilot.pause()
+        assert isinstance(app.screen, FullTextScreen)
+        await pilot.press("c")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert "Clean version." in str(app.screen.query_one("#text").render())
+        assert "um raw text" in str(app.screen.query_one("#raw").render())
+        # Re-clean cost and cleaned text are persisted to history and counted in session + today totals.
+        assert app.session_cost == pytest.approx(0.0014)
+        assert "session $0.0014 (1 dictation) · today $0.0014" in app.costs_text
+        loaded = holder["history"].load()
+        assert loaded[0].text == "Clean version." and loaded[0].cleanup_cost == pytest.approx(0.0004)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert not isinstance(app.screen, FullTextScreen)
+        assert holder["copied"] == ["Clean version."]
+        # Reopening the entry still shows the persisted re-cleaned text.
+        await pilot.press("v")
+        await pilot.pause()
+        assert "Clean version." in str(app.screen.query_one("#text").render())
+
+
+async def test_reclean_fallback_still_counts_billed_cost():
+    from whisperer.tui.fulltext import RecleanResult
+
+    app, _, holder = make_app()
+    app._reclean = lambda e: RecleanResult(e.raw, "output length changed 2.0x", model="chat/m", cost=0.0002)
+    async with app.run_test(size=(100, 30)) as pilot:
+        holder["engine"].emit(dictation(raw="raw text", text="raw text",
+                                        cleanup_model=None, stt_cost=0.001, cleanup_cost=None))
+        await pilot.pause()
+        await pilot.press("v")
+        await pilot.pause()
+        await pilot.press("c")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.session_cost == pytest.approx(0.0012)
+        assert "today $0.0012" in app.costs_text
+        assert holder["history"].load()[0].text == "raw text"
+
+
+async def test_dashboard_appends_retry_hint_only_for_retryable_notices(monkeypatch):
+    notes = []
+    app, _, holder = make_app()
+    monkeypatch.setattr(app, "notify", lambda msg, **kw: notes.append(msg))
+    async with app.run_test(size=(110, 32)):
+        holder["engine"].emit(Notice("transcription failed: 503; saved at /tmp/a.wav", "error", retryable=True))
+        holder["engine"].emit(Notice("plain error", "error"))
+        assert "(press shift+r to retry)" in notes[0]
+        assert "shift+r" not in notes[1]
+
+
+async def test_shift_r_retries_last_failed():
+    app, _, holder = make_app()
+    async with app.run_test(size=(110, 32)) as pilot:
+        holder["engine"].has_failed = True
+        await pilot.press("R")
+        await pilot.pause()
+        assert holder["engine"].retried == 1
+
+
+def test_keyterms_count_handles_csharp_and_deduplicates():
+    from whisperer.tui.keyterms import count_terms
+
+    assert count_terms("# header\nC#\nF#  # functional\nC#\n   \n") == 2
+
+
+def test_device_label_queries_list_inputs_once(monkeypatch):
+    from whisperer import devices
+    from whisperer.tui.app import _device_label
+
+    calls = 0
+    devs = [devices.InputDevice(1, "Built-in Mic", 1, True)]
+
+    def fake_list(refresh=False):
+        nonlocal calls
+        calls += 1
+        return devs
+
+    monkeypatch.setattr(devices, "list_inputs", fake_list)
+    assert "Built-in Mic" in _device_label("Missing Mic")
+    assert calls == 1
+    assert "Built-in Mic" in _device_label(None)
+    assert calls == 2
+
+
+async def test_mic_row_updates_live_on_device_change_and_debounces_bursts():
+    import threading
+
+    current = ["system default (MacBook Air Microphone)"]
+    label_calls = 0
+
+    def dyn_label(spec):
+        nonlocal label_calls
+        label_calls += 1
+        return current[0]
+
+    app, _, holder = make_app(device_label=dyn_label)
+    app.MIC_REFRESH_DEBOUNCE = 0.05
+    async with app.run_test(size=(110, 44)) as pilot:
+        assert "MacBook Air Microphone" in row(app, "mic")
+        assert holder["devices_changed"] is not None
+        before = label_calls
+
+        # Burst of 3 CoreAudio notifications from a background thread (like CoreAudio HAL):
+        # coalesced into one UI refresh.
+        current[0] = "system default (USB Mic)"
+
+        def fire_burst():
+            for _ in range(3):
+                holder["devices_changed"]()
+
+        t = threading.Thread(target=fire_burst)
+        t.start()
+        t.join(2)
+        await pilot.pause(0.15)
+        assert label_calls == before + 1
+        assert "USB Mic" in row(app, "mic")
+
+        # Also updates safely while a modal screen (Settings) is open on top.
+        await pilot.press("s")
+        await pilot.pause()
+        assert isinstance(app.screen, SettingsScreen)
+        current[0] = "'USB Mic' not connected, using system default (MacBook Air Microphone)"
+        t = threading.Thread(target=holder["devices_changed"])
+        t.start()
+        t.join(2)
+        await pilot.pause(0.15)
+        assert "not connected" in row(app, "mic")
+    assert holder["watcher_stopped"] is True

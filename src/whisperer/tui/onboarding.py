@@ -3,19 +3,35 @@ Dismisses with {"device": name-or-"default"} when the user starts dictating."""
 
 from __future__ import annotations
 
+import time
+from collections import deque
 from typing import Callable
 
 from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.message import Message
 from textual.screen import Screen
 from textual.widgets import Button, Input, Label, OptionList
 from textual.widgets.option_list import Option
 
 from .. import credentials, permissions
+from ..indicator import level_bar
 from .pickers import DEFAULT_ID
 from .widgets import pretty_hotkey
+
+
+class _MicStarted(Message):
+    def __init__(self, gen: int, error: str | None) -> None:
+        super().__init__()
+        self.gen, self.error = gen, error
+
+
+class _MicStopped(Message):
+    def __init__(self, gen: int, peak: int | None, error: str | None, clear: bool) -> None:
+        super().__init__()
+        self.gen, self.peak, self.error, self.clear = gen, peak, error, clear
 
 
 class OnboardingScreen(Screen):
@@ -31,6 +47,9 @@ class OnboardingScreen(Screen):
     OnboardingScreen Horizontal { height: auto; }
     OnboardingScreen #key-input { width: 1fr; }
     OnboardingScreen #mics { height: auto; max-height: 8; border: round $panel; }
+    OnboardingScreen #mic-test-row { height: 3; margin-top: 1; }
+    OnboardingScreen #mic-test-row Button { width: auto; margin-right: 1; }
+    OnboardingScreen #mic-meter { width: 1fr; padding: 1 0; }
     OnboardingScreen #perm-box { height: auto; border: round $warning; padding: 0 1; margin-top: 1; }
     OnboardingScreen .perm-row { height: 3; }
     OnboardingScreen .perm-row Label { width: 1fr; padding: 1 0; }
@@ -38,21 +57,38 @@ class OnboardingScreen(Screen):
     OnboardingScreen #start { margin-top: 1; width: 100%; }
     """
 
+    MIC_TEST_SECONDS = 4.0
+    METER_WIDTH = 24
+
     def __init__(self, *, hotkey: str, device: str | None,
                  api_key: Callable[[], tuple[str | None, str | None]] = credentials.api_key,
                  check_key: Callable[[str], credentials.KeyCheck] = credentials.check_api_key,
                  save_key: Callable[[str], None] = credentials.save_api_key,
                  list_inputs: Callable | None = None,
                  check_permissions: Callable[[], list] = lambda: permissions.missing(),
-                 request_permission: Callable[[str], None] = lambda k: permissions.request(k)) -> None:
+                 request_permission: Callable[[str], None] = lambda k: permissions.request(k),
+                 start_mic_test: Callable[[str | None, Callable[[str | None], None]], None] | None = None,
+                 stop_mic_test: Callable[[Callable[[int | None, str | None], None] | None], None] | None = None,
+                 mic_level: Callable[[], float] | None = None,
+                 test_recorder: Callable[[], object] | None = None) -> None:
         super().__init__()
         self.hotkey, self.device = hotkey, device
         self._api_key, self._check_key, self._save_key = api_key, check_key, save_key
         self._list_inputs = list_inputs
         self._check_permissions, self._request_permission = check_permissions, request_permission
+        self._start_mic_test = start_mic_test
+        self._stop_mic_test_fn = stop_mic_test
+        self._mic_level = mic_level
+        self._test_recorder = test_recorder
+        self._local_engine = None  # created only if no engine mic-test hooks were supplied
         self.has_key = self._api_key()[0] is not None
         self.missing: list = []
         self._timer = None
+        self._mic_state = "idle"  # idle | starting | running | stopping
+        self._mic_gen = 0
+        self._mic_timer = None
+        self._mic_since = 0.0
+        self._mic_bars: deque[str] = deque(" " * self.METER_WIDTH, maxlen=self.METER_WIDTH)
 
     # ------------------------------------------------------------ layout
 
@@ -79,6 +115,9 @@ class OnboardingScreen(Screen):
             yield Label("The built-in mic usually beats a Bluetooth headset, which drops to call quality.",
                         classes="muted")
             yield OptionList(id="mics")
+            with Horizontal(id="mic-test-row"):
+                yield Button("Test mic", id="test-mic")
+                yield Label("", id="mic-meter", classes="muted")
 
             yield Vertical(id="perm-box")
 
@@ -160,6 +199,114 @@ class OnboardingScreen(Screen):
     def _mic_selected(self) -> None:
         self.query_one("#start", Button).focus()
 
+    @on(OptionList.OptionHighlighted, "#mics")
+    def _mic_highlighted(self) -> None:
+        if self._mic_state in ("starting", "running"):
+            self._stop_mic_test(clear=True)
+
+    def _mic_runner(self):
+        """Return (start_fn, stop_fn, level_fn) backed by an Engine audio thread
+        with START_DEADLINE / STOP_DEADLINE so CoreAudio never runs on the UI thread."""
+        if self._start_mic_test is not None and self._stop_mic_test_fn is not None:
+            return self._start_mic_test, self._stop_mic_test_fn, self._mic_level or (lambda: 0.0)
+        if self._local_engine is None:
+            from ..engine import Engine, Settings, _default_resolve_device
+            rec = self._test_recorder() if self._test_recorder is not None else None
+            resolve_fn = (lambda _: None) if self._test_recorder is not None else _default_resolve_device
+            self._local_engine = Engine(
+                Settings(model=""), lambda _: None, recorder=rec,
+                resolve_device=resolve_fn, sound=lambda *_: None,
+            )
+        eng = self._local_engine
+        return eng.start_mic_test, eng.stop_mic_test, (lambda: eng.level)
+
+    def _post_ui(self, msg: Message) -> None:
+        """Deliver a mic-test result from the audio thread without blocking it."""
+        try:
+            self.post_message(msg)
+        except RuntimeError:  # loop closed during shutdown
+            pass
+
+    @on(Button.Pressed, "#test-mic")
+    def _toggle_mic_test(self) -> None:
+        if self._mic_state in ("starting", "running"):
+            self._stop_mic_test()
+            return
+        spec = self.chosen_device()
+        start_fn, _, _ = self._mic_runner()
+        self._mic_gen += 1
+        gen = self._mic_gen
+        self._mic_state = "starting"
+        self.query_one("#test-mic", Button).label = "Stop test"
+        self.query_one("#mic-meter", Label).update(Text("Opening mic…", style="dim"))
+        start_fn(None if spec == "default" else spec, lambda err: self._post_ui(_MicStarted(gen, err)))
+
+    @on(_MicStarted)
+    def _mic_started(self, msg: _MicStarted) -> None:
+        if msg.gen != self._mic_gen or not self.is_attached or not self.query("#test-mic"):
+            return
+        if msg.error:
+            self._mic_state = "idle"
+            self.query_one("#test-mic", Button).label = "Test mic"
+            self.query_one("#mic-meter", Label).update(Text(f"Could not open mic: {msg.error}", style="red"))
+            return
+        self._mic_state = "running"
+        self._mic_since = time.monotonic()
+        self._mic_bars = deque(" " * self.METER_WIDTH, maxlen=self.METER_WIDTH)
+        self._mic_timer = self.set_interval(1 / 15, self._tick_mic_test)
+        self._tick_mic_test()
+
+    def _tick_mic_test(self) -> None:
+        if self._mic_state != "running":
+            return
+        elapsed = time.monotonic() - self._mic_since
+        if elapsed >= self.MIC_TEST_SECONDS:
+            self._stop_mic_test()
+            return
+        _, _, level_fn = self._mic_runner()
+        self._mic_bars.append(level_bar(level_fn()))
+        rem = max(0.0, self.MIC_TEST_SECONDS - elapsed)
+        self.query_one("#mic-meter", Label).update(Text.assemble(
+            ("│", "dim"), ("".join(self._mic_bars), "green"), ("│", "dim"),
+            (f" speak now… {rem:.0f}s", "dim"),
+        ))
+
+    def _stop_mic_test(self, *, clear: bool = False, update_ui: bool = True) -> None:
+        if self._mic_timer is not None:
+            self._mic_timer.stop()
+            self._mic_timer = None
+        if self._mic_state in ("idle", "stopping"):
+            return
+        self._mic_gen += 1
+        gen = self._mic_gen
+        self._mic_state = "stopping"
+        if update_ui and self.is_attached and self.query("#test-mic"):
+            self.query_one("#test-mic", Button).label = "Test mic"
+            if clear:
+                self.query_one("#mic-meter", Label).update("")
+        _, stop_fn, _ = self._mic_runner()
+        if update_ui:
+            stop_fn(lambda peak, err: self._post_ui(_MicStopped(gen, peak, err, clear)))
+        else:
+            stop_fn(None)
+
+    @on(_MicStopped)
+    def _mic_stopped(self, msg: _MicStopped) -> None:
+        if msg.gen == self._mic_gen:
+            self._mic_state = "idle"
+        if msg.gen != self._mic_gen or not self.is_attached or not self.query("#test-mic"):
+            return
+        self.query_one("#test-mic", Button).label = "Test mic"
+        meter = self.query_one("#mic-meter", Label)
+        if msg.error:
+            meter.update(Text(f"Mic test failed: {msg.error}", style="red"))
+        elif msg.clear:
+            meter.update("")
+        elif msg.peak is not None and msg.peak > 0:
+            meter.update(Text("✓ Mic heard audio.", style="green"))
+        elif msg.peak is not None:
+            meter.update(Text("No audio heard — check the mic or macOS Microphone permission.", style="yellow"))
+
     # ------------------------------------------------------------ permissions
 
     def refresh_permissions(self) -> None:
@@ -189,9 +336,16 @@ class OnboardingScreen(Screen):
 
     # ------------------------------------------------------------ done
 
+    def on_unmount(self) -> None:
+        self._stop_mic_test(clear=True, update_ui=False)
+        if self._timer is not None:
+            self._timer.stop()
+            self._timer = None
+
     @on(Button.Pressed, "#start")
     def _start(self) -> None:
         if self.has_key:
+            self._stop_mic_test(clear=True)
             if self._timer is not None:
                 self._timer.stop()
             self.dismiss({"device": self.chosen_device()})

@@ -63,6 +63,7 @@ OPTIONS: dict[str, Option] = {
     "cleanup_guide": Option(bool, True, "add the guide (self-correction rule and examples) to the cleanup prompt"),
     "cleanup_guide_text": Option(str, None, "your own guide in place of the built-in one; unset = built-in"),
     "history_size": Option(int, 200, "how many dictations to keep in history.jsonl; 0 = keep none"),
+    "max_record_seconds": Option(int, 600, "auto-stop a recording after this many seconds (0 = no limit)"),
     "bench_models": Option(list, BENCH_MODELS, "models `whisperer bench` compares when no -m is given"),
 }
 
@@ -74,14 +75,16 @@ def env_name(key: str) -> str:
 # ---------------------------------------------------------------- reading
 
 
-def load_config() -> dict:
+def load_config(*, strict: bool = True) -> dict:
     _migrate_legacy()
     try:
         return tomllib.loads(CONFIG_FILE.read_text())
     except FileNotFoundError:
         return {}
     except tomllib.TOMLDecodeError as e:
-        raise SystemExit(f"whisperer: {CONFIG_FILE} is not valid TOML: {e}")
+        if strict:
+            raise SystemExit(f"whisperer: {CONFIG_FILE} is not valid TOML: {e}")
+        raise ValueError(f"{CONFIG_FILE} is not valid TOML: {e}") from e
 
 
 def parse_value(key: str, raw: str):
@@ -170,10 +173,27 @@ def template() -> str:
     return "\n".join(lines)
 
 
+def _write_atomic(path: Path, text: str) -> None:
+    """Write via a sibling temp file + os.replace so a crash never leaves a truncated file.
+    Resolves symlinks first so symlinked dotfiles (config.toml, keyterms.txt) stay symlinks."""
+    import threading
+
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        tmp.replace(target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def ensure_config_file() -> Path:
     if not CONFIG_FILE.exists():
-        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(template())
+        _write_atomic(CONFIG_FILE, template())
     return CONFIG_FILE
 
 
@@ -199,7 +219,7 @@ def set_value(key: str, value) -> None:
         else:
             text = text.rstrip("\n") + f"\n{line}\n"
     tomllib.loads(text)  # never write a broken file
-    CONFIG_FILE.write_text(text)
+    _write_atomic(CONFIG_FILE, text)
 
 
 def _migrate_legacy() -> None:

@@ -134,6 +134,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 1
 
     settings = Settings.from_args(args, keyterms_from(args))
+    settings.max_record_seconds = resolve("max_record_seconds")[0]
     if not args.plain and sys.stdin.isatty() and sys.stdout.isatty():
         from .tui import run_dashboard
 

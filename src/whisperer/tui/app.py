@@ -5,21 +5,27 @@ cleanup and the microphone without editing config.toml."""
 from __future__ import annotations
 
 import os
+import threading
+import time
+from dataclasses import replace
 from datetime import date
 from typing import Callable
 
 from rich.text import Text
+from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
-from textual.widgets import DataTable, Footer, Label, Static
+from textual.message import Message
+from textual.widgets import DataTable, Footer, Input, Label, Static
 
 from .. import catalog, permissions
+from ..cleanup import effective_reasoning
 from ..config import env_name, set_value
 from ..history import Entry, History
 from ..engine import (Dictation, Engine, Event, Notice, Phase, PhaseChanged, RecordingStarted,
                       RecordingStopped, Settings)
-from .fulltext import FullTextScreen
+from .fulltext import FullTextScreen, RecleanResult
 from .keyterms import KeytermsScreen
 from .onboarding import OnboardingScreen
 from .pickers import DEFAULT_ID, MicPicker, ModelPicker
@@ -28,13 +34,17 @@ from .widgets import SettingRow, StateView, pretty_hotkey
 
 
 def _device_label(spec: str | None) -> str:
-    from ..devices import list_inputs, resolve
+    from ..devices import _match, list_inputs
 
-    dev = resolve(spec)
-    if dev:
-        return dev.name
-    default = next((d.name for d in list_inputs() if d.is_default), "none")
-    missing = f"'{spec}' not connected, using " if spec and spec.casefold() != "default" else ""
+    devs = list_inputs()
+    if spec and spec.casefold() != "default":
+        dev = _match(spec, devs)
+        if dev:
+            return dev.name
+        missing = f"'{spec}' not connected, using "
+    else:
+        missing = ""
+    default = next((d.name for d in devs if d.is_default), "none")
     return f"{missing}system default ({default})"
 
 
@@ -50,6 +60,18 @@ def money(v: float | None, digits: int = 5) -> str:
     return "n/a" if v is None else f"${v:.{digits}f}"
 
 
+class _EngineEvent(Message):
+    """Non-blocking bridge from engine threads onto Textual's message queue."""
+
+    def __init__(self, event: Event) -> None:
+        super().__init__()
+        self.event = event
+
+
+class _DevicesChanged(Message):
+    """Non-blocking bridge from CoreAudio's HAL thread onto Textual's message queue."""
+
+
 class WhispererApp(App):
     TITLE = "whisperer"
     CSS = """
@@ -58,10 +80,13 @@ class WhispererApp(App):
     #panel { height: auto; border: round $panel; padding: 0 1; }
     StateView { border: round $panel; }
     #history-title { text-style: bold; padding: 0 1; }
+    #history-filter { display: none; margin: 0 1; }
     #history { height: 1fr; border: round $panel; }
     #costs { height: 1; padding: 0 1; color: $text-muted; }
     #permissions { height: auto; padding: 0 1; background: $warning 15%; color: $warning; }
     """
+    SESSION_HISTORY_CAP = 200
+    MIC_REFRESH_DEBOUNCE = 0.15  # seconds: coalesce macOS devices + default-input bursts
     BINDINGS = [
         Binding("escape", "stop", "Stop", show=False),  # the status line says so while busy
         Binding("m", "pick_model", "Model"),
@@ -70,8 +95,10 @@ class WhispererApp(App):
         Binding("d", "pick_mic", "Mic"),
         Binding("k", "edit_keyterms", "Key terms", show=False),  # shown in the panel
         Binding("s", "settings", "Settings"),
-        Binding("y", "copy", "Copy", show=False),  # listed in the History title
+        Binding("/", "filter_history", "Filter", show=False),  # listed in the History title
+        Binding("y", "copy", "Copy", show=False),
         Binding("r", "copy_raw", "Copy raw", show=False),
+        Binding("R", "retry_failed", "Retry failed", key_display="shift+r", show=False),
         Binding("x", "delete_entry", "Delete entry", show=False),
         Binding("v", "show_full", "Show more", show=False),
         Binding("p", "fix_permissions", "Fix permissions", show=False),  # the warning line says so
@@ -85,8 +112,10 @@ class WhispererApp(App):
                  fetch_models: Callable = catalog.fetch_models,
                  device_label: Callable[[str | None], str] = _device_label,
                  list_inputs: Callable | None = None,
+                 watch_inputs: Callable[[Callable[[], None]], object] | None = None,
                  history: History | None = None,
                  copy: Callable[[str], None] | None = None,
+                 reclean: Callable[[Entry], RecleanResult | tuple[str, str | None]] | None = None,
                  check_permissions: Callable[[], list] | None = None,
                  request_permission: Callable[[str], None] | None = None,
                  onboarding: bool = False,
@@ -98,8 +127,10 @@ class WhispererApp(App):
         self._fetch_models = fetch_models
         self._device_label = device_label
         self._list_inputs = list_inputs
+        self._watch_inputs = watch_inputs
         self.history = history if history is not None else History(settings.history_size)
         self._copy = copy
+        self._reclean = reclean
         # Looked up at call time so tests can stub the module functions.
         # Re-checks only what is still missing, so polling gets cheaper as grants arrive.
         self._check_permissions = check_permissions or (
@@ -107,10 +138,17 @@ class WhispererApp(App):
         self._request_permission = request_permission or (lambda key: permissions.request(key))
         self.missing: list = []
         self._permission_timer = None
+        self._device_watcher = None
+        self._mic_refresh_timer = None
         self.onboarding = onboarding
         self._onboarding_kwargs = onboarding_kwargs or {}
         self.engine: Engine | None = None
-        self.entries: list[Entry] = []  # shown in the table, oldest first
+        self._engine_started = False
+        self._thread_id: int | None = None
+        self._last_phase: tuple[Phase, str] | None = None
+        self.entries: list[Entry] = []  # all loaded/session entries, oldest first
+        self._shown: list[Entry] = []  # filtered slice currently in the DataTable
+        self._filter_query = ""
         self.session_cost = 0.0
         self.session_count = 0
         self.last_cost: float | None = None
@@ -129,49 +167,113 @@ class WhispererApp(App):
             yield SettingRow(id="row-hotkey")
         yield StateView(id="state")
         yield Label("History", id="history-title")
+        filter_input = Input(placeholder="Filter history… (Esc clears)", id="history-filter")
+        filter_input.can_focus = False
+        yield filter_input
         yield DataTable(id="history", cursor_type="row", zebra_stripes=True)
         yield Static("", id="costs")
         yield Footer()
 
     def on_mount(self) -> None:
+        self._thread_id = threading.get_ident()
         self.entries = self.history.load()
         self.rebuild_table()
         self.refresh_panel()
         self.refresh_costs()
         self.engine = self._engine_factory(self.settings, self._from_engine)
+        if self._copy is not None and hasattr(self.engine, "_copy"):
+            self.engine._copy = self._copy
         self.query_one(StateView).level = lambda: self.engine.level if self.engine else 0.0
+        self.show_idle()
+        if self.onboarding:
+            self.query_one("#permissions", Static).display = False
+            ob_kw = dict(self._onboarding_kwargs)
+            if "test_recorder" not in ob_kw and hasattr(self.engine, "start_mic_test"):
+                ob_kw.setdefault("start_mic_test", self.engine.start_mic_test)
+                ob_kw.setdefault("stop_mic_test", self.engine.stop_mic_test)
+                ob_kw.setdefault("mic_level", lambda: self.engine.level)
+            self.push_screen(OnboardingScreen(
+                hotkey=self.settings.hotkey, device=self.settings.device, list_inputs=self._list_inputs,
+                check_permissions=self._check_permissions, request_permission=self._request_permission,
+                **ob_kw), self._onboarded)
+        else:
+            self._start_engine()
+            self.check_permissions()
+            self._start_device_watcher()
+
+    def _start_engine(self) -> None:
+        if self.engine is None or self._engine_started:
+            return
+        self._engine_started = True
         try:
             self.engine.start()
         except Exception as e:  # bad hotkey spec, listener failure
             self.notify(f"hotkey listener failed: {e}", severity="error", timeout=15)
-        self.show_idle()
-        self.check_permissions()
-        if self.onboarding:
-            self.push_screen(OnboardingScreen(
-                hotkey=self.settings.hotkey, device=self.settings.device, list_inputs=self._list_inputs,
-                check_permissions=self._check_permissions, request_permission=self._request_permission,
-                **self._onboarding_kwargs), self._onboarded)
+
+    def _start_device_watcher(self) -> None:
+        if self._device_watcher is not None:
+            return
+        watch = self._watch_inputs
+        if watch is None:
+            from ..devices import watch_inputs
+            watch = watch_inputs
+        try:
+            self._device_watcher = watch(self._on_devices_changed)
+        except Exception:
+            self._device_watcher = None
+
+    def _on_devices_changed(self) -> None:
+        """CoreAudio HAL callback (runs on CoreAudio's thread): post without blocking
+        so HAL removal on unmount or list_inputs() on the UI thread can never deadlock."""
+        if not self.is_running:
+            return
+        try:
+            self.post_message(_DevicesChanged())
+        except RuntimeError:  # loop closed during shutdown
+            pass
+
+    @on(_DevicesChanged)
+    def _schedule_mic_refresh(self) -> None:
+        if not self.is_running:
+            return
+        if self._mic_refresh_timer is not None:
+            self._mic_refresh_timer.stop()
+        self._mic_refresh_timer = self.set_timer(self.MIC_REFRESH_DEBOUNCE, self.refresh_mic)
+
+    def refresh_mic(self) -> None:
+        self._mic_refresh_timer = None
+        if not self.is_mounted:
+            return
+        self.query_one("#row-mic", SettingRow).show("Mic", self._device_label(self.settings.device), "d change")
 
     def _onboarded(self, result: dict | None) -> None:
         self.onboarding = False
-        if not result:
-            return
-        device = result["device"]
-        self.settings.device = None if device == "default" else device
-        warning = self._persist("device", device)  # also creates config.toml on first run
-        self.refresh_panel()
+        if result:
+            device = result["device"]
+            self.settings.device = None if device == "default" else device
+            warning = self._persist("device", device)  # also creates config.toml on first run
+            self.refresh_panel()
+            self.notify(f"Ready. Press {pretty_hotkey(self.settings.hotkey)} in any app to dictate.", timeout=6)
+            if warning:
+                self.notify(warning, severity="warning")
+        self._start_engine()
         self.check_permissions()
-        self.notify(f"Ready. Press {pretty_hotkey(self.settings.hotkey)} in any app to dictate.", timeout=6)
-        if warning:
-            self.notify(warning, severity="warning")
+        self._start_device_watcher()
 
     def on_unmount(self) -> None:
-        if self.engine is not None:
+        if self._mic_refresh_timer is not None:
+            self._mic_refresh_timer.stop()
+            self._mic_refresh_timer = None
+        if self._device_watcher is not None:
+            self._device_watcher.stop()
+            self._device_watcher = None
+        if self.engine is not None and self._engine_started:
             self.engine.shutdown()
 
     # ------------------------------------------------------------ display
 
     def show_idle(self) -> None:
+        self._last_phase = None
         self.query_one(StateView).idle(f"Press {pretty_hotkey(self.settings.hotkey)} in any app to dictate")
 
     def refresh_panel(self) -> None:
@@ -179,7 +281,9 @@ class WhispererApp(App):
         q = self.query_one
         q("#row-model", SettingRow).show("Model", s.model, "m change")
         route = "" if s.cleanup_routing == "auto" else f", {s.cleanup_routing} provider"
-        cleanup = f"on · {s.cleanup_model} (thinking {s.cleanup_reasoning}{route})" if s.cleanup else "off"
+        thinking = (f"auto: {effective_reasoning(s.cleanup_model, 'auto')}"
+                    if s.cleanup_reasoning == "auto" else s.cleanup_reasoning)
+        cleanup = f"on · {s.cleanup_model} (thinking {thinking}{route})" if s.cleanup else "off"
         q("#row-cleanup", SettingRow).show("Cleanup", cleanup, "c toggle · shift+c model")
         q("#row-mic", SettingRow).show("Mic", self._device_label(s.device), "d change")
         n = len(s.keyterms)
@@ -197,7 +301,9 @@ class WhispererApp(App):
         last = f"last {money(self.last_cost)}" + (f" in {self.last_time:.1f}s" if self.last_time is not None else "")
         parts = [last, f"session {money(self.session_cost, 4)} ({n} dictation{'s' * (n != 1)})"]
         if self.history.size:
-            parts.append(f"today {money(self.history.cost_on(date.today()), 4)}")
+            today = date.today()
+            today_cost = sum(e.cost or 0.0 for e in self.entries if e.when.date() == today)
+            parts.append(f"today {money(today_cost, 4)}")
         self.costs_text = " · ".join(parts)
         self.query_one("#costs", Static).update(self.costs_text)
 
@@ -229,6 +335,12 @@ class WhispererApp(App):
 
     _text_width = 0
 
+    def _matches_filter(self, e: Entry) -> bool:
+        q = self._filter_query
+        if not q:
+            return True
+        return q in e.text.casefold() or q in e.raw.casefold()
+
     def rebuild_table(self) -> None:
         table = self.query_one("#history", DataTable)
         cursor = table.cursor_row if table.row_count else None
@@ -237,28 +349,35 @@ class WhispererApp(App):
         table.add_column("when", width=self.WHEN_W)
         table.add_column("text", key="text", width=self._text_width)
         table.add_column("cost", width=self.COST_W)
-        for i, e in enumerate(self.entries):
+        self._shown = [e for e in self.entries if self._matches_filter(e)]
+        for i, e in enumerate(self._shown):
             table.add_row(*self._row(e), key=str(i))
-        if self.entries:
-            keep = cursor is not None and cursor < len(self.entries) - 1
-            table.move_cursor(row=cursor if keep else len(self.entries) - 1)
+        if self._shown:
+            keep = cursor is not None and cursor < len(self._shown) - 1
+            table.move_cursor(row=cursor if keep else len(self._shown) - 1)
         self.refresh_history_title()
 
     def refresh_history_title(self) -> None:
-        n = len(self.entries)
+        shown, total = len(self._shown), len(self.entries)
+        count = f"{shown}/{total} matching" if self._filter_query else f"{total} shown"
         kept = f"keeping the last {self.history.size}" if self.history.size else "not saved (history_size = 0)"
         self.query_one("#history-title", Label).update(
-            f"History · {n} shown · {kept} · v show more · enter/y copy · r copy raw · x delete")
+            f"History · {count} · {kept} · / filter · v show more · enter/y copy · r copy raw · x delete")
 
     def add_history(self, d: Dictation) -> None:
         entry = self.history.add(d) or Entry.from_dictation(d)
         self.entries.append(entry)
-        if self.history.size and len(self.entries) > self.history.size:
-            self.entries = self.entries[-self.history.size:]
+        cap = self.history.size or self.SESSION_HISTORY_CAP
+        if len(self.entries) > cap:
+            self.entries = self.entries[-cap:]
             self.rebuild_table()
             return
+        if not self._matches_filter(entry):
+            self.refresh_history_title()
+            return
+        self._shown.append(entry)
         table = self.query_one("#history", DataTable)
-        table.add_row(*self._row(entry), key=str(len(self.entries) - 1))
+        table.add_row(*self._row(entry), key=str(len(self._shown) - 1))
         table.move_cursor(row=table.row_count - 1)
         self.refresh_history_title()
 
@@ -305,16 +424,26 @@ class WhispererApp(App):
     # ------------------------------------------------------------ engine events
 
     def _from_engine(self, event: Event) -> None:
-        """Engine callbacks arrive on its threads; hop onto the UI thread."""
+        """Engine callbacks arrive on its threads; hop onto the UI thread without blocking
+        so Engine.shutdown() in on_unmount() can never deadlock with whisperer-audio."""
+        if not self.is_running:
+            return
+        if threading.get_ident() == self._thread_id:
+            self.handle_event(event)
+            return
         try:
-            self.call_from_thread(self.handle_event, event)
-        except RuntimeError:  # already on the UI thread, or shutting down
-            if self.is_running:
-                self.handle_event(event)
+            self.post_message(_EngineEvent(event))
+        except RuntimeError:  # loop closed during shutdown
+            pass
+
+    @on(_EngineEvent)
+    def _on_engine_event(self, message: _EngineEvent) -> None:
+        self.handle_event(message.event)
 
     def handle_event(self, event: Event) -> None:
         state = self.query_one(StateView)
         if isinstance(event, RecordingStarted):
+            self._last_phase = None
             state.recording()
         elif isinstance(event, RecordingStopped):
             if not event.accepted:
@@ -325,7 +454,11 @@ class WhispererApp(App):
                 if not (self.engine and self.engine.recording):
                     self.show_idle()
             elif not (self.engine and self.engine.recording):
-                state.working(f"{event.phase.value} with {event.model}…")
+                key = (event.phase, event.model)
+                reset = key != self._last_phase
+                self._last_phase = key
+                q = f" ({event.queued} queued)" if event.queued else ""
+                state.working(f"{event.phase.value} with {event.model}{q}…", reset_timer=reset)
         elif isinstance(event, Dictation):
             self.session_cost += event.cost or 0.0
             self.session_count += 1
@@ -335,14 +468,52 @@ class WhispererApp(App):
             self.refresh_costs()
         elif isinstance(event, Notice):
             severity = {"error": "error", "warn": "warning"}.get(event.level, "information")
-            self.notify(event.message, severity=severity, timeout=8 if severity != "information" else 4)
+            msg = event.message + (" (press shift+r to retry)" if event.retryable else "")
+            self.notify(msg, severity=severity, timeout=8 if severity != "information" else 4)
 
     # ------------------------------------------------------------ actions
 
     def action_stop(self) -> None:
-        """Esc: abandon the recording or the transcription in progress."""
+        """Esc: discard a recording or transcription in progress; when idle, clear the history filter."""
+        active = bool((self.engine and getattr(self.engine, "active", False))
+                      or self.query_one(StateView).mode != "idle")
+        box = self.query_one("#history-filter", Input)
+        if not active and box.display:
+            box.value = ""
+            box.display = False
+            box.can_focus = False
+            if self._filter_query:
+                self._filter_query = ""
+                self.rebuild_table()
+            self.query_one("#history", DataTable).focus()
+            return
         if self.engine is not None:
             self.engine.cancel()
+
+    def action_filter_history(self) -> None:
+        box = self.query_one("#history-filter", Input)
+        box.display = True
+        box.can_focus = True
+        box.focus()
+
+    @on(Input.Changed, "#history-filter")
+    def _on_filter_changed(self, event: Input.Changed) -> None:
+        query = event.value.strip().casefold()
+        if query != self._filter_query:
+            self._filter_query = query
+            self.rebuild_table()
+
+    @on(Input.Submitted, "#history-filter")
+    def _on_filter_submitted(self) -> None:
+        self.query_one("#history", DataTable).focus()
+
+    def action_retry_failed(self) -> None:
+        if self.engine is None:
+            return
+        if self.engine.retry_last_failed():
+            self.notify("Retrying saved clip…", timeout=3)
+        else:
+            self.notify("No failed recording to retry", timeout=3)
 
     def _apply(self, key: str, value, label: str | None = None) -> None:
         setattr(self.settings, key, value)
@@ -366,7 +537,9 @@ class WhispererApp(App):
     def action_pick_cleanup_model(self) -> None:
         def chosen(model_id: str | None) -> None:
             if model_id and model_id != self.settings.cleanup_model:
-                self._apply("cleanup_model", model_id, f"Cleanup model: {model_id}")
+                note = (f"Cleanup model: {model_id}" if self.settings.cleanup
+                        else f"Cleanup model: {model_id} (cleanup is off — press c to enable)")
+                self._apply("cleanup_model", model_id, note)
         self.push_screen(ModelPicker("cleanup", self.settings.cleanup_model, fetch=self._fetch_models), chosen)
 
     def action_pick_mic(self) -> None:
@@ -400,19 +573,46 @@ class WhispererApp(App):
         if result.file_changed:
             self.reload_keyterms()
 
+    def guide_edited(self, result) -> None:
+        """Apply a GuideResult immediately (like keyterms_edited)."""
+        if result is None:
+            return
+        warnings = []
+        changed = False
+        if result.enabled != self.settings.cleanup_guide:
+            self.settings.cleanup_guide = result.enabled
+            if w := self._persist("cleanup_guide", result.enabled):
+                warnings.append(w)
+            changed = True
+        if result.text != self.settings.cleanup_guide_text:
+            self.settings.cleanup_guide_text = result.text
+            if w := self._persist("cleanup_guide_text", result.text):
+                warnings.append(w)
+            changed = True
+        if changed:
+            self.refresh_panel()
+            self.notify("Cleanup guide saved", timeout=3)
+        for w in warnings:
+            self.notify(w, severity="warning", timeout=8)
+
     def reload_keyterms(self) -> None:
         """Re-read keyterms.txt plus the config list; used from the next dictation."""
-        from ..config import load_keyterms, resolve
-        self.settings.keyterms = load_keyterms(None, None, resolve("keyterms")[0])
+        from ..config import load_config, load_keyterms, resolve
+        try:
+            cfg = load_config(strict=False)
+        except ValueError as e:
+            self.notify(f"config.toml is invalid: {e}", severity="error", timeout=10)
+            cfg = {}
+        self.settings.keyterms = load_keyterms(None, None, resolve("keyterms", config=cfg)[0])
         self.refresh_panel()
         n = len(self.settings.keyterms)
         self.notify(f"{n} key term{'s' * (n != 1)} in use", timeout=3)
 
     def _selected(self) -> Entry | None:
         table = self.query_one("#history", DataTable)
-        if not self.entries or table.cursor_row is None or not 0 <= table.cursor_row < len(self.entries):
+        if not self._shown or table.cursor_row is None or not 0 <= table.cursor_row < len(self._shown):
             return None
-        return self.entries[table.cursor_row]
+        return self._shown[table.cursor_row]
 
     def _copy_text(self, text: str, what: str) -> None:
         try:
@@ -425,6 +625,54 @@ class WhispererApp(App):
             self.notify(f"Could not copy: {e}", severity="error")
             return
         self.notify(f"Copied {what}. Paste with ⌘V.", timeout=3)
+
+    def _reclean_entry(self, entry: Entry) -> RecleanResult:
+        from ..cleanup import cleanup
+        from ..openrouter import usage_cost
+        s = self.settings
+        usage: dict = {}
+        t = time.monotonic()
+        cleaned, err = cleanup(
+            entry.raw, model=s.cleanup_model, keyterms=s.active_keyterms(),
+            instructions=s.cleanup_instructions, guide=s.guide(),
+            reasoning=s.cleanup_reasoning, routing=s.cleanup_routing,
+            usage=usage,
+        )
+        return RecleanResult(
+            text=cleaned, error=err, model=s.cleanup_model,
+            cost=usage_cost(usage), provider=usage.get("provider"),
+            seconds=time.monotonic() - t,
+        )
+
+    def _apply_reclean(self, old: Entry, res: RecleanResult) -> Entry:
+        if res.cost is not None:
+            self.session_cost += res.cost
+        costs = [c for c in (old.cleanup_cost, res.cost) if c is not None]
+        new_cleanup_cost = sum(costs) if costs else None
+        if res.error:
+            new = replace(old, cleanup_cost=new_cleanup_cost) if new_cleanup_cost != old.cleanup_cost else old
+        else:
+            outcome = "changed" if res.text != old.raw else "unchanged"
+            new = replace(
+                old,
+                text=res.text,
+                cleanup_model=res.model or self.settings.cleanup_model,
+                cleanup_cost=new_cleanup_cost,
+                cleanup_s=round(res.seconds, 3) if res.seconds is not None else old.cleanup_s,
+                cleanup_outcome=outcome,
+                cleanup_provider=res.provider or old.cleanup_provider,
+            )
+        if new != old:
+            if self.history.size:
+                self.history.replace(old, new)
+            for i in range(len(self.entries) - 1, -1, -1):
+                if self.entries[i] == old:
+                    self.entries[i] = new
+                    break
+            self.rebuild_table()
+        if new != old or res.cost is not None:
+            self.refresh_costs()
+        return new
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         self.action_copy()
@@ -439,7 +687,11 @@ class WhispererApp(App):
 
     def action_show_full(self) -> None:
         if e := self._selected():
-            self.push_screen(FullTextScreen(e, self._copy_text))
+            self.push_screen(FullTextScreen(
+                e, self._copy_text,
+                reclean=self._reclean or self._reclean_entry,
+                on_recleaned=self._apply_reclean,
+            ))
 
     def action_delete_entry(self) -> None:
         e = self._selected()
@@ -469,7 +721,7 @@ class WhispererApp(App):
                     self.notify(f"Hotkey not changed: {e}", severity="error", timeout=10)
             if "history_size" in changes:
                 self.history.resize(changes["history_size"])
-                self.entries = self.history.load() if self.history.size else self.entries
+                self.entries = self.history.load() if self.history.size else []
                 self.rebuild_table()
                 self.refresh_costs()
             warnings = [w for k, v in changes.items() if (w := self._persist(k, v))]

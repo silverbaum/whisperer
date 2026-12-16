@@ -39,7 +39,12 @@ def _tilde(path: Path) -> str:
 
 
 def count_terms(text: str) -> int:
-    return sum(1 for line in text.splitlines() if line.split("#", 1)[0].strip())
+    seen: set[str] = set()
+    for line in text.splitlines():
+        term = config._COMMENT.split(line, 1)[0].strip()
+        if term:
+            seen.add(term)
+    return len(seen)
 
 
 def read_file(path: Path) -> str:
@@ -50,8 +55,7 @@ def read_file(path: Path) -> str:
 
 
 def write_file(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text.rstrip("\n") + "\n")
+    config._write_atomic(path, text.rstrip("\n") + "\n")
 
 
 class KeytermsScreen(ModalScreen):

@@ -10,6 +10,7 @@ import ctypes
 import functools
 import sys
 from dataclasses import dataclass
+from typing import Callable
 
 IS_MAC = sys.platform == "darwin"
 
@@ -29,6 +30,7 @@ _SCOPE_GLOBAL = fourcc("glob")  # kAudioObjectPropertyScopeGlobal
 _SCOPE_INPUT = fourcc("inpt")  # kAudioObjectPropertyScopeInput
 _PROP_DEVICES = fourcc("dev#")  # kAudioHardwarePropertyDevices (array of AudioDeviceID)
 _PROP_DEFAULT_IN = fourcc("dIn ")  # kAudioHardwarePropertyDefaultInputDevice (AudioDeviceID)
+_PROP_RUN_LOOP = fourcc("rnlp")  # kAudioHardwarePropertyRunLoop (CFRunLoopRef; NULL = HAL's own thread)
 _PROP_NAME = fourcc("lnam")  # kAudioObjectPropertyName (retained CFStringRef)
 _PROP_UID = fourcc("uid ")  # kAudioDevicePropertyDeviceUID (retained CFStringRef)
 _PROP_STREAM_CONFIG = fourcc("slay")  # kAudioDevicePropertyStreamConfiguration (AudioBufferList)
@@ -58,12 +60,24 @@ class InputDevice:
     uid: str = ""  # CoreAudio persistent device UID (kAudioDevicePropertyDeviceUID)
 
 
+# OSStatus (*AudioObjectPropertyListenerProc)(
+#     AudioObjectID inObjectID, UInt32 inNumberAddresses,
+#     const AudioObjectPropertyAddress *inAddresses, void *inClientData)
+_LISTENER_PROC = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.POINTER(AudioObjectPropertyAddress),
+    ctypes.c_void_p,
+)
+
+
 # ------------------------------------------------------------ CoreAudio / CF
 
 
 @functools.cache
 def _coreaudio():
-    """Bind CoreAudio HAL property getters (OSStatus return: 0 = noErr)."""
+    """Bind CoreAudio HAL property getters, setters and listener functions (OSStatus: 0 = noErr)."""
     from .permissions import _framework
 
     ca = _framework("CoreAudio")
@@ -84,6 +98,29 @@ def _coreaudio():
         ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p,
     ]
     ca.AudioObjectGetPropertyData.restype = ctypes.c_int32
+    # OSStatus AudioObjectSetPropertyData(
+    #     AudioObjectID inObjectID, const AudioObjectPropertyAddress *inAddress,
+    #     UInt32 inQualifierDataSize, const void *inQualifierData,
+    #     UInt32 inDataSize, const void *inData)
+    ca.AudioObjectSetPropertyData.argtypes = [
+        ctypes.c_uint32, ctypes.POINTER(AudioObjectPropertyAddress),
+        ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    ca.AudioObjectSetPropertyData.restype = ctypes.c_int32
+    # OSStatus AudioObjectAddPropertyListener(
+    #     AudioObjectID inObjectID, const AudioObjectPropertyAddress *inAddress,
+    #     AudioObjectPropertyListenerProc inListener, void *inClientData)
+    ca.AudioObjectAddPropertyListener.argtypes = [
+        ctypes.c_uint32, ctypes.POINTER(AudioObjectPropertyAddress), _LISTENER_PROC, ctypes.c_void_p,
+    ]
+    ca.AudioObjectAddPropertyListener.restype = ctypes.c_int32
+    # OSStatus AudioObjectRemovePropertyListener(
+    #     AudioObjectID inObjectID, const AudioObjectPropertyAddress *inAddress,
+    #     AudioObjectPropertyListenerProc inListener, void *inClientData)
+    ca.AudioObjectRemovePropertyListener.argtypes = [
+        ctypes.c_uint32, ctypes.POINTER(AudioObjectPropertyAddress), _LISTENER_PROC, ctypes.c_void_p,
+    ]
+    ca.AudioObjectRemovePropertyListener.restype = ctypes.c_int32
     return ca
 
 
@@ -307,3 +344,72 @@ def choose_interactive(selected: str | None = None) -> str | None:
         if raw.isdigit() and 1 <= int(raw) <= len(devices):
             return devices[int(raw) - 1].name
         print(f"  enter a number 0-{len(devices)}")
+
+
+def _detach_hal_runloop(ca) -> None:
+    """Tell CoreAudio HAL to deliver property notifications on its own internal thread
+    instead of CFRunLoopGetMain(), which is not running in a CLI/Textual process."""
+    addr = AudioObjectPropertyAddress(_PROP_RUN_LOOP, _SCOPE_GLOBAL, _ELEMENT_MAIN)
+    null_rl = ctypes.c_void_p(0)
+    ca.AudioObjectSetPropertyData(
+        _SYSTEM_OBJECT, ctypes.byref(addr), 0, None, ctypes.sizeof(null_rl), ctypes.byref(null_rl),
+    )
+
+
+class DeviceWatcher:
+    """Listens for CoreAudio input device connect/disconnect and default-input changes.
+
+    `on_change` is invoked on CoreAudio's internal notification thread; keep it
+    fast and never call back into CoreAudio from inside it (hop to your own thread
+    or UI event loop first). Call `stop()` when done to unregister.
+    """
+
+    def __init__(self, on_change: Callable[[], None]) -> None:
+        self._on_change = on_change
+        self._stopped = False
+        self._registered: list[AudioObjectPropertyAddress] = []
+        self._ca = None
+        # Keep the CFUNCTYPE trampoline strongly referenced for the watcher's lifetime.
+        self._cb = _LISTENER_PROC(self._handle)
+        if not IS_MAC:
+            return
+        try:
+            ca = _coreaudio()
+            self._ca = ca
+            _detach_hal_runloop(ca)
+            for selector in (_PROP_DEVICES, _PROP_DEFAULT_IN):
+                addr = AudioObjectPropertyAddress(selector, _SCOPE_GLOBAL, _ELEMENT_MAIN)
+                if ca.AudioObjectAddPropertyListener(_SYSTEM_OBJECT, ctypes.byref(addr), self._cb, None) == 0:
+                    self._registered.append(addr)
+        except Exception:
+            self.stop()
+
+    @property
+    def active(self) -> bool:
+        return not self._stopped and bool(self._registered)
+
+    def _handle(self, _obj: int, _n: int, _addrs, _ctx) -> int:
+        if not self._stopped:
+            try:
+                self._on_change()
+            except Exception:
+                pass  # never let a Python exception propagate into CoreAudio's C thread
+        return 0  # noErr
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        ca, addrs = self._ca, self._registered
+        self._registered = []
+        if ca is not None:
+            for addr in addrs:
+                try:
+                    ca.AudioObjectRemovePropertyListener(_SYSTEM_OBJECT, ctypes.byref(addr), self._cb, None)
+                except Exception:
+                    pass
+
+
+def watch_inputs(on_change: Callable[[], None]) -> DeviceWatcher:
+    """Watch macOS CoreAudio for microphone connect/disconnect and default-input changes."""
+    return DeviceWatcher(on_change)

@@ -126,6 +126,14 @@ def _post(payload: dict, key: str, timeout: float) -> dict:
     return body
 
 
+def stt_timeout(seconds: float) -> float:
+    """Request timeout scaled to clip length so a stuck STT endpoint fails in
+    ~25-30 s on typical short dictations instead of waiting 2 full minutes."""
+    if seconds <= 0:
+        return 120.0
+    return min(25.0 + seconds * 0.5, 120.0)
+
+
 def transcribe_full(
     audio: bytes,
     *,

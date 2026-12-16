@@ -53,10 +53,13 @@ class PlainUI:
         elif isinstance(event, PhaseChanged):
             if event.phase is Phase.IDLE:
                 self.status.clear()
-            elif self.status.enabled:
-                self.status.spinner(f"{event.phase.value} with {event.model}…")
             else:
-                log(f"{event.phase.value} with {event.model}…")
+                q = f" ({event.queued} queued)" if event.queued else ""
+                label = f"{event.phase.value} with {event.model}…{q}"
+                if self.status.enabled:
+                    self.status.spinner(label)
+                else:
+                    log(label)
         elif isinstance(event, Dictation):
             if event.cleanup_model and event.text != event.raw:
                 log(f"raw: {event.raw}")

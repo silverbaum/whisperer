@@ -52,8 +52,11 @@ class StateView(Widget):
         self._history = deque(" " * self.METER_WIDTH, maxlen=self.METER_WIDTH)
         self._set("recording")
 
-    def working(self, label: str) -> None:
+    def working(self, label: str, *, reset_timer: bool = True) -> None:
         self.label = label
+        if self.mode == "working" and not reset_timer:
+            self.refresh()
+            return
         self._set("working")
 
     def _set(self, mode: str) -> None:

@@ -179,3 +179,63 @@ def test_device_match_supports_id_uid_exact_and_substring():
     assert devices._match("MacBook Air Microphone", devs) is devs[0]
     assert devices._match("airpods", devs) is devs[1]
     assert devices._match("nonexistent", devs) is None
+
+
+def test_device_watcher_registers_fires_and_unregisters(monkeypatch):
+    added, removed, set_props = [], [], []
+
+    class FakeCA:
+        def AudioObjectSetPropertyData(self, obj, addr_ptr, _qs, _qd, size, data_ptr):
+            addr = addr_ptr._obj
+            set_props.append((obj, addr.mSelector, size, ctypes.cast(data_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value))
+            return 0
+
+        def AudioObjectAddPropertyListener(self, obj, addr_ptr, cb, _ctx):
+            addr = addr_ptr._obj
+            added.append((obj, addr.mSelector, cb))
+            return 0
+
+        def AudioObjectRemovePropertyListener(self, obj, addr_ptr, cb, _ctx):
+            addr = addr_ptr._obj
+            removed.append((obj, addr.mSelector, cb))
+            return 0
+
+    monkeypatch.setattr(devices, "IS_MAC", True)
+    monkeypatch.setattr(devices, "_coreaudio", lambda: FakeCA())
+
+    hits = []
+    fail = False
+
+    def on_change():
+        if fail:
+            raise RuntimeError("boom")
+        hits.append(1)
+
+    w = devices.watch_inputs(on_change)
+    assert w.active
+    assert set_props == [(devices._SYSTEM_OBJECT, devices._PROP_RUN_LOOP, ctypes.sizeof(ctypes.c_void_p), None)]
+    assert [sel for _, sel, _ in added] == [devices._PROP_DEVICES, devices._PROP_DEFAULT_IN]
+
+    # Trigger registered C callback; exceptions from on_change are swallowed so C never crashes.
+    cb = added[0][2]
+    assert cb(devices._SYSTEM_OBJECT, 1, None, None) == 0
+    assert hits == [1]
+    fail = True
+    assert cb(devices._SYSTEM_OBJECT, 1, None, None) == 0
+    assert hits == [1]
+    fail = False
+
+    # Stop unregisters both properties, is idempotent, and suppresses further callbacks.
+    w.stop()
+    w.stop()
+    assert not w.active
+    assert [sel for _, sel, _ in removed] == [devices._PROP_DEVICES, devices._PROP_DEFAULT_IN]
+    assert cb(devices._SYSTEM_OBJECT, 1, None, None) == 0
+    assert hits == [1]
+
+
+def test_device_watcher_noop_off_macos(monkeypatch):
+    monkeypatch.setattr(devices, "IS_MAC", False)
+    w = devices.watch_inputs(lambda: None)
+    assert not w.active
+    w.stop()
