@@ -237,7 +237,7 @@ def cmd_record(args: argparse.Namespace) -> int:
             draft = ""
             try:
                 draft = transcribe_full(wav, model=args.draft_model, language=args.language,
-                                        keyterms=keyterms, prompt=args.prompt).text
+                                        keyterms=keyterms, prompt=args.prompt, data_policy=args.data_policy).text
             except TranscriptionError as e:
                 print(f"  (draft transcription failed: {e})")
             print(f"  {seconds:.1f}s recorded\n  draft: {draft}")
@@ -276,7 +276,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
     trims = {"off": [False], "on": [True], "both": [False, True]}[args.trim]
     variants = [(f, t) for f in (args.audio_format or ["wav"]) for t in trims]
     runs = run_bench(files, models, language=args.language, keyterms=keyterms,
-                     prompt=args.prompt, keyterms_ab=args.keyterms_ab, workers=args.workers,
+                     prompt=args.prompt, keyterms_ab=args.keyterms_ab, data_policy=args.data_policy, workers=args.workers,
                      audio_variants=variants)
     print(report(runs))
     return 0
@@ -530,6 +530,8 @@ def build_parser() -> argparse.ArgumentParser:
     hints.add_argument("--prompt", default=d("prompt"), help=h("prompt"))
     hints.add_argument("--use-keyterms", action=argparse.BooleanOptionalAction, default=d("use_keyterms"),
                        help=h("use_keyterms"))
+    hints.add_argument("--data-policy", choices=OPTIONS["data_policy"].choices, default=d("data_policy"),
+                       help=h("data_policy"))
 
     single = argparse.ArgumentParser(add_help=False, parents=[hints])
     single.add_argument("-m", "--model", default=d("model"), help=h("model"))

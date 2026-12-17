@@ -15,7 +15,9 @@ import time
 import httpx
 
 from .credentials import get_api_key
-from .openrouter import BASE_URL, pin, post_with_retry, split_provider
+from .openrouter import (
+    BASE_URL, DEFAULT_DATA_POLICY, explain, pin, post_with_retry, provider_body, split_provider,
+)
 
 DEFAULT_CLEANUP_MODEL = "openai/gpt-6-luna"
 DEFAULT_CLEANUP_REASONING = "auto"  # "auto", "off", or an effort: minimal / low / medium / high
@@ -25,7 +27,7 @@ DEFAULT_CLEANUP_REASONING = "auto"  # "auto", "off", or an effort: minimal / low
 # and Muse Ember requires reasoning (defaulting to max, which exhausts the output budget).
 AUTO_REASONING = {
     "openai/gpt-6-luna": "low",
-    "meta/muse-ember-1.1:free": "minimal",
+    "meta/muse-ember-1.1": "minimal",
     "meta/muse-ember": "minimal",
 }
 
@@ -148,6 +150,7 @@ def cleanup(
     guide: str | None = DEFAULT_GUIDE,
     reasoning: str = DEFAULT_CLEANUP_REASONING,
     routing: str = DEFAULT_CLEANUP_ROUTING,
+    data_policy: str = DEFAULT_DATA_POLICY,
     timeout: float = 6.0,
     api_key: str | None = None,
     usage: dict | None = None,
@@ -179,10 +182,10 @@ def cleanup(
             {"role": "user", "content": f"<transcript>\n{_escape(text)}\n</transcript>"},
         ],
     }
-    if provider:  # model@provider wins over the routing setting
-        body["provider"] = pin(provider)
-    elif ROUTING.get(routing):  # an unknown value (validated elsewhere) means auto
-        body["provider"] = ROUTING[routing]
+    # model@provider wins over the routing setting; an unknown routing
+    # (validated elsewhere) means auto
+    if prefs := provider_body(pin(provider) if provider else ROUTING.get(routing), data_policy):
+        body["provider"] = prefs
     headers = {
         "Authorization": f"Bearer {api_key or get_api_key() or ''}",
         "X-Title": "whisperer",
@@ -212,7 +215,7 @@ def cleanup(
             msg = e.response.json()["error"]["message"]
         except (ValueError, KeyError, TypeError):
             msg = e.response.text[:200]
-        return text, f"failed: HTTP {e.response.status_code}: {msg}"
+        return text, f"failed: HTTP {e.response.status_code}: {explain(str(msg), data_policy)}"
     except (httpx.HTTPError, KeyError, IndexError, ValueError) as e:
         return text, f"failed: {e}"
 

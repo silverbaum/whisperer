@@ -636,7 +636,7 @@ class WhispererApp(App):
             entry.raw, model=s.cleanup_model, keyterms=s.active_keyterms(),
             instructions=s.cleanup_instructions, guide=s.guide(),
             reasoning=s.cleanup_reasoning, routing=s.cleanup_routing,
-            usage=usage,
+            data_policy=s.data_policy, usage=usage,
         )
         return RecleanResult(
             text=cleaned, error=err, model=s.cleanup_model,

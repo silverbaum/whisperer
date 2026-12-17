@@ -16,6 +16,7 @@ from pathlib import Path
 
 from . import BENCH_MODELS, DEFAULT_MODEL, DRAFT_MODEL
 from .cleanup import DEFAULT_CLEANUP_MODEL, DEFAULT_CLEANUP_REASONING, DEFAULT_CLEANUP_ROUTING
+from .openrouter import DATA_POLICIES, DEFAULT_DATA_POLICY
 
 
 def _xdg(var: str, fallback: str) -> Path:
@@ -62,6 +63,7 @@ OPTIONS: dict[str, Option] = {
     "cleanup_instructions": Option(str, None, 'extra cleanup rules, e.g. "use British spelling"'),
     "cleanup_guide": Option(bool, True, "add the guide (self-correction rule and examples) to the cleanup prompt"),
     "cleanup_guide_text": Option(str, None, "your own guide in place of the built-in one; unset = built-in"),
+    "data_policy": Option(str, DEFAULT_DATA_POLICY, 'what transcription and cleanup providers may do with your data: "zdr" (zero data retention), "deny" (no data collection, but they may keep requests for a while) or "any"; a model with no matching provider fails', choices=tuple(DATA_POLICIES)),
     "history_size": Option(int, 200, "how many dictations to keep in history.jsonl; 0 = keep none"),
     "max_record_seconds": Option(int, 600, "auto-stop a recording after this many seconds (0 = no limit)"),
     "bench_models": Option(list, BENCH_MODELS, "models `whisperer bench` compares when no -m is given"),

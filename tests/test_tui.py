@@ -228,10 +228,12 @@ async def test_settings_screen_saves_changes_and_restarts_hotkey():
         app.screen.query_one("#language", Input).value = "fi"
         app.screen.query_one("#hotkey", Input).value = "<f13>"
         app.screen.query_one("#cleanup_routing", Select).value = "balanced"
+        app.screen.query_one("#data_policy", Select).value = "deny"
         await pilot.press("ctrl+s")
         await pilot.pause()
         assert app.settings.language == "fi" and app.settings.hotkey == "<f13>"
         assert app.settings.cleanup_routing == "balanced" and ("cleanup_routing", "balanced") in saved
+        assert app.settings.data_policy == "deny" and ("data_policy", "deny") in saved
         assert ("language", "fi") in saved and ("hotkey", "<f13>") in saved
         assert holder["engine"].restarts == 1
         assert "f13" in app.query_one(StateView).hint
@@ -597,7 +599,7 @@ async def run_update(monkeypatch, check, install=None, close_early=False):
     monkeypatch.setattr(update, "install", fake_install)
     app, _, _ = make_app()
     monkeypatch.setattr(app, "notify", lambda msg, **kw: notes.append((kw.get("severity"), msg)))
-    async with app.run_test(size=(110, 44)) as pilot:
+    async with app.run_test(size=(110, 50)) as pilot:
         await pilot.press("s")
         await pilot.pause()
         await pilot.click("#check-updates")
@@ -660,7 +662,7 @@ async def test_cleanup_row_shows_effective_auto_reasoning_and_shift_c_warns_when
         app.settings.cleanup_model = "deepseek/deepseek-v4.1-flash-1214"
         app.refresh_panel()
         assert "thinking auto: off" in row(app, "cleanup")
-        app.settings.cleanup_model = "meta/muse-ember-1.1:free"
+        app.settings.cleanup_model = "meta/muse-ember-1.1"
         app.refresh_panel()
         assert "thinking auto: minimal" in row(app, "cleanup")
 

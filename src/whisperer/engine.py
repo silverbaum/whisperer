@@ -72,6 +72,7 @@ class Settings:
     keyterms: list[str] = field(default_factory=list)
     use_keyterms: bool = True
     prompt: str | None = None
+    data_policy: str = "zdr"  # zdr | deny | any
     audio_format: str = "flac"  # upload format: wav | flac | opus | vorbis
     trim_silence: bool = False
     cleanup: bool = False
@@ -849,13 +850,13 @@ class Engine:
         try:
             try:
                 res = self._transcribe(send, model=s.model, audio_format=send_format, language=s.language,
-                                       keyterms=s.active_keyterms(), prompt=s.prompt, timeout=timeout)
+                                       keyterms=s.active_keyterms(), prompt=s.prompt, data_policy=s.data_policy, timeout=timeout)
             except TranscriptionError as e:
                 if send is audio or e.status != 400:
                     raise
                 # The provider may not take this format: the recording as recorded always works.
                 res = self._transcribe(audio, model=s.model, audio_format=audio_format, language=s.language,
-                                       keyterms=s.active_keyterms(), prompt=s.prompt, timeout=timeout)
+                                       keyterms=s.active_keyterms(), prompt=s.prompt, data_policy=s.data_policy, timeout=timeout)
                 # It did: send this model WAV for the rest of the session instead of asking twice each time.
                 self._wav_only.add(s.model)
                 self._emit(Notice(f"{s.model} rejected the {send_format} upload ({e}); "
@@ -901,7 +902,7 @@ class Engine:
                 text, problem = self._cleanup(res.text, model=s.cleanup_model, keyterms=s.active_keyterms(),
                                               instructions=s.cleanup_instructions, guide=s.guide(),
                                               reasoning=s.cleanup_reasoning, routing=s.cleanup_routing,
-                                              usage=usage)
+                                              data_policy=s.data_policy, usage=usage)
             except Exception as e:  # cleanup is optional: never lose the transcript to it
                 text, problem = res.text, f"failed unexpectedly ({e})"
             cleanup_s = time.monotonic() - t

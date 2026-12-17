@@ -48,8 +48,8 @@ def test_usage_cost_includes_byok_upstream_charge(usage, cost):
 
 
 @pytest.mark.parametrize("model, sent, provider", [
-    ("openai/gpt-oss-20b@groq", "openai/gpt-oss-20b", {"order": ["groq"], "allow_fallbacks": False}),
-    ("amazon/nova-micro-v1", "amazon/nova-micro-v1", None),
+    ("openai/gpt-oss-20b@groq", "openai/gpt-oss-20b", {"order": ["groq"], "allow_fallbacks": False, "zdr": True}),
+    ("amazon/nova-micro-v1", "amazon/nova-micro-v1", {"zdr": True}),
 ])
 def test_at_suffix_pins_one_provider(post, model, sent, provider):
     bodies = []
@@ -135,8 +135,8 @@ def test_blank_input_skips_request(post):
 
 @pytest.mark.parametrize("model, setting, sent", [
     ("openai/gpt-6-luna", "auto", {"effort": "low", "exclude": True}),
-    ("meta/muse-ember-1.1:free", "auto", {"effort": "minimal", "exclude": True}),
-    ("meta/muse-ember-1.1:free@meta", "auto", {"effort": "minimal", "exclude": True}),
+    ("meta/muse-ember-1.1", "auto", {"effort": "minimal", "exclude": True}),
+    ("meta/muse-ember-1.1@meta", "auto", {"effort": "minimal", "exclude": True}),
     ("qwen/qwen4-35b-a3b", "auto", {"enabled": False}),
     ("qwen/qwen4-35b-a3b@deepinfra", "auto", {"enabled": False}),
     ("qwen/qwen4-35b-a3b", "medium", {"effort": "medium", "exclude": True}),
@@ -155,12 +155,12 @@ def test_auto_thinking_picks_model_default_and_off_for_others(post, model, setti
 
 
 @pytest.mark.parametrize("model, routing, provider", [
-    ("deepseek/deepseek-v4.1-flash-1214", "auto", None),
-    ("deepseek/deepseek-v4.1-flash-1214", "latency", {"sort": "latency"}),
-    ("deepseek/deepseek-v4.1-flash-1214", "price", {"sort": "price"}),
+    ("deepseek/deepseek-v4.1-flash-1214", "auto", {"zdr": True}),
+    ("deepseek/deepseek-v4.1-flash-1214", "latency", {"sort": "latency", "zdr": True}),
+    ("deepseek/deepseek-v4.1-flash-1214", "price", {"sort": "price", "zdr": True}),
     ("deepseek/deepseek-v4.1-flash-1214", "balanced",
-     {"sort": "price", "preferred_min_throughput": {"p50": 100}, "preferred_max_latency": {"p90": 1.5}}),
-    ("openai/gpt-oss-20b@groq", "price", {"order": ["groq"], "allow_fallbacks": False}),  # pin wins
+     {"sort": "price", "preferred_min_throughput": {"p50": 100}, "preferred_max_latency": {"p90": 1.5}, "zdr": True}),
+    ("openai/gpt-oss-20b@groq", "price", {"order": ["groq"], "allow_fallbacks": False, "zdr": True}),  # pin wins
 ])
 def test_routing_sets_provider_preferences(post, model, routing, provider):
     bodies = []
@@ -171,8 +171,8 @@ def test_routing_sets_provider_preferences(post, model, routing, provider):
 
 
 @pytest.mark.parametrize("model, sent, provider", [
-    ("openai/whisper-large-v3-turbo@groq", "openai/whisper-large-v3-turbo", {"order": ["groq"], "allow_fallbacks": False}),
-    ("microsoft/mai-transcribe-2.5", "microsoft/mai-transcribe-2.5", None),
+    ("openai/whisper-large-v3-turbo@groq", "openai/whisper-large-v3-turbo", {"order": ["groq"], "allow_fallbacks": False, "zdr": True}),
+    ("microsoft/mai-transcribe-2.5", "microsoft/mai-transcribe-2.5", {"zdr": True}),
 ])
 def test_transcription_model_at_provider_pins_it(post, model, sent, provider):
     bodies = []
@@ -207,7 +207,28 @@ def test_unknown_routing_is_treated_as_auto(post):
     fake = reply("<clean>Mä meen sitte ylihuomenna.</clean>")
     post(lambda url, **kw: bodies.append(kw["json"]) or fake(url, **kw))
     assert cl.cleanup(TEXT, routing="fastest-please", api_key="k")[1] is None
-    assert "provider" not in bodies[0]
+    assert bodies[0]["provider"] == {"zdr": True}
+
+
+def test_other_data_policies_in_both_requests(post):
+    bodies = []
+
+    def fake(url, **kw):
+        bodies.append(kw["json"])
+        body = {"text": "hei"} if url.endswith("transcriptions") else {
+            "choices": [{"message": {"content": "<clean>Fine.</clean>"}, "finish_reason": "stop"}]}
+        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+    post(fake)
+    for policy in ("any", "deny"):
+        openrouter.transcribe_full(b"WAV", model="m", data_policy=policy, api_key="k")
+        cl.cleanup("fine", model="m", data_policy=policy, api_key="k")
+        cl.cleanup("fine", model="m", routing="price", data_policy=policy, api_key="k")
+    deny = {"data_collection": "deny"}
+    assert [b.get("provider") for b in bodies] == [None, None, {"sort": "price"}, deny, deny, {"sort": "price", **deny}]
+    with pytest.raises(ValueError):  # a typo must not send data under no policy at all
+        openrouter.transcribe_full(b"WAV", model="m", data_policy="zrd", api_key="k")
+    assert len(bodies) == 6
+    assert all("zdr" not in (r or {}) for r in cl.ROUTING.values())
 
 
 def test_retries_stop_at_the_deadline(post, monkeypatch):
@@ -244,3 +265,23 @@ def test_reports_which_provider_served_cleanup(post):
     usage = {}
     cl.cleanup("fine", api_key="k", usage=usage)
     assert usage["provider"] == "DeepInfra"
+
+
+@pytest.mark.parametrize("data_policy, reason", [
+    ("zdr", "Zero data retention"),
+    ("zdr", "Free model training"),
+    ("deny", "Zero data retention"),
+    ("deny", "Free model training"),
+    ("any", "Zero data retention"),
+])
+def test_data_policy_error_preserves_openrouter_reason(post, data_policy, reason):
+    msg = f"No endpoints found matching your data policy ({reason}). Configure: https://openrouter.ai/settings/privacy"
+    post(lambda url, **kw: httpx.Response(404, json={"error": {"message": msg}}, request=httpx.Request("POST", url)))
+    with pytest.raises(openrouter.TranscriptionError) as exc:
+        openrouter.transcribe_full(b"WAV", model="m", data_policy=data_policy, api_key="k")
+    assert exc.value.status == 404
+    out, problem = cl.cleanup("fine", model="m", data_policy=data_policy, api_key="k")
+    assert out == "fine"
+    for error in (str(exc.value), problem):
+        assert msg in error
+        assert f'data_policy = "{data_policy}"' in error

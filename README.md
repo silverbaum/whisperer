@@ -117,5 +117,13 @@ alternative and Scribe the accurate one.
   types the text instead and leaves the clipboard alone.
 - Recordings are uploaded as FLAC: lossless and about half the size of WAV. If a model
   refuses it, whisperer resends WAV; `whisperer config set audio_format wav` always sends WAV.
+- By default, whisperer requests OpenRouter's zero data retention (ZDR) routing.
+  Self-serve accounts allow Safety Retention endpoints by default: these can keep audio
+  and text from any request to prevent abuse. To exclude them, choose **ZDR only** in
+  [OpenRouter's privacy settings](https://openrouter.ai/settings/privacy).
+  If a model has no eligible provider, pick another or choose "no data collection" in
+  Settings → Data policy, which permits temporary retention. Use `--data-policy deny`
+  to do that for one command. `any` lifts whisperer's restriction; OpenRouter account
+  settings and guardrails still apply.
 - `whisperer run --plain` prints a simple log instead of the dashboard.
 - Developing: `uv sync`, `uv run whisperer`, `uv run pytest`. See [AGENTS.md](AGENTS.md).

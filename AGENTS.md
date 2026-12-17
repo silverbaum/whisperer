@@ -167,6 +167,18 @@ than one (`GET /models/{id}/endpoints` lists them with per-second price and upti
 preferences, not filters). A pinned `@provider` wins. `:nitro` / `:floor` model
 suffixes pass through unchanged.
 
+**Data policy.** `data_policy` (Settings, `--data-policy`): `zdr` (default) sends
+`provider.zdr: true` with STT and cleanup requests, `deny` sends `provider.data_collection:
+"deny"`, `any` neither; merged with a pin or the routing (`openrouter.provider_body`).
+A model without a matching provider gets a 404, never a silent fallback;
+`openrouter.explain` preserves the OpenRouter error and adds the request's policy.
+OpenRouter account settings and guardrails still apply under `any`.
+`GET /api/v1/endpoints/zdr` lists the ZDR endpoints.
+Dec 2026: both defaults have one; 16 of 40 STT models don't (OpenAI's own, Azure LLM
+Speech, Grok, Gemini, Muse Voice, Qwen audio, StepAudio, Fish, Voxtral batch); the 11 of
+those tried all worked with `deny`. The default bench list uses ZDR-compatible models;
+to try others with a less restrictive policy, use `bench -m MODEL --data-policy deny`.
+
 **Cleanup.** Prompt = fixed rules (`cleanup.SYSTEM_PROMPT`) + the guide
 (`DEFAULT_GUIDE`: a self-correction rule and five examples; config `cleanup_guide`
 on/off, `cleanup_guide_text` unset = built-in; `--no-cleanup-guide` for one run) +
@@ -204,7 +216,7 @@ the same suite: Luna (low) 25/26, 4.6, ~176 tok/s, $0.090/1000, Parakeet FI 27.6
 4 26B-A4B 25/26, 4.0, 1.49 s long (110–216 tok/s), $0.057/1000, Parakeet FI 52.3%; Qwen
 3.7 Flash 25/26, 3.8, ~121 tok/s, $0.025/1000, Parakeet FI 65.6%; Haiku 5.5 24/26, 3.6,
 ~256 tok/s, $0.136/1000, Parakeet FI 44.0%. Candidate bench on the same Dec 15 suite
-swapped Haiku 5.5 for `meta/muse-ember-1.1:free` (minimal: 26/26, 4.8/5, 1.08 s short /
+swapped Haiku 5.5 for `meta/muse-ember-1.1:free` (withdrawn by OpenRouter days later, so off the shortlist; minimal: 26/26, 4.8/5, 1.08 s short /
 1.98 s long, ~346 tok/s, $0, Parakeet FI 46.5%; rate-limited free tier; mandatory
 reasoning fails under `off` so `AUTO_REASONING` pins `minimal`) and Gemma 4 26B-A4B for
 `qwen/qwen4-35b-a3b` (off: 23/26 — misses a double FI self-correction and truncates

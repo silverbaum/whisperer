@@ -25,6 +25,31 @@ def pin(provider: str) -> dict:
     return {"order": [provider], "allow_fallbacks": False}
 
 
+# What we demand of providers. A model without a matching one fails; OpenRouter
+# never falls back to a provider that doesn't meet the demand.
+DEFAULT_DATA_POLICY = "zdr"
+DATA_POLICIES: dict[str, dict] = {
+    "zdr": {"zdr": True},
+    "deny": {"data_collection": "deny"},
+    "any": {},
+}
+
+
+def provider_body(preferences: dict | None, data_policy: str) -> dict | None:
+    """The request's `provider` object, or None when there is nothing to ask for."""
+    if data_policy not in DATA_POLICIES:  # never send data under a laxer policy than asked for
+        raise ValueError(f"data_policy must be one of {', '.join(DATA_POLICIES)}, not {data_policy!r}")
+    return {**(preferences or {}), **DATA_POLICIES[data_policy]} or None
+
+
+def explain(message: str, data_policy: str) -> str:
+    """Show the request policy alongside OpenRouter's own explanation."""
+    if "data policy" not in message.lower():
+        return message
+    return (f'{message} (whisperer data_policy = "{data_policy}"; '
+            'OpenRouter account settings and guardrails still apply)')
+
+
 class TranscriptionError(RuntimeError):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
@@ -104,7 +129,7 @@ def post_with_retry(url: str, *, retries: int = 2, base_delay: float = 0.6,
     return resp
 
 
-def _post(payload: dict, key: str, timeout: float) -> dict:
+def _post(payload: dict, key: str, timeout: float, data_policy: str) -> dict:
     try:
         resp = post_with_retry(
             API_URL,
@@ -120,7 +145,8 @@ def _post(payload: dict, key: str, timeout: float) -> dict:
         body = None
     if resp.status_code != 200:
         msg = body.get("error", {}).get("message") if isinstance(body, dict) else None
-        raise TranscriptionError(f"HTTP {resp.status_code}: {msg or resp.text[:500]}", resp.status_code)
+        detail = explain(str(msg or resp.text[:500]), data_policy)
+        raise TranscriptionError(f"HTTP {resp.status_code}: {detail}", resp.status_code)
     if not isinstance(body, dict) or "text" not in body:
         raise TranscriptionError(f"unexpected response: {resp.text[:500]}")
     return body
@@ -142,6 +168,7 @@ def transcribe_full(
     language: str | None = None,
     keyterms: list[str] | None = None,
     prompt: str | None = None,
+    data_policy: str = DEFAULT_DATA_POLICY,
     api_key: str | None = None,
     timeout: float = 120.0,
 ) -> Result:
@@ -162,8 +189,8 @@ def transcribe_full(
     }
     if language:
         payload["language"] = language
-    if provider:
-        payload["provider"] = pin(provider)
+    if prefs := provider_body(pin(provider) if provider else None, data_policy):
+        payload["provider"] = prefs
     hints = {}
     if keyterms:
         hints["keyterms"] = keyterms
@@ -171,12 +198,12 @@ def transcribe_full(
         hints["prompt"] = prompt
 
     try:
-        body = _post({**payload, **hints}, key, timeout)
+        body = _post({**payload, **hints}, key, timeout, data_policy)
         dropped = False
     except TranscriptionError as e:
         if not hints or e.status != 400:
             raise
-        body = _post(payload, key, timeout)
+        body = _post(payload, key, timeout, data_policy)
         dropped = True
     provider = body.get("provider")
     return Result(clean(body["text"]), body.get("usage") or {}, dropped,

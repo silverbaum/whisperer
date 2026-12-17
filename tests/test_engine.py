@@ -382,6 +382,13 @@ def test_keyterms_switch_off_sends_none_anywhere():
     assert f.transcribe_calls[0]["keyterms"] == ["Kvasir"] and f.cleanup_calls[0]["keyterms"] == ["Kvasir"]
 
 
+@pytest.mark.parametrize("policy", ["zdr", "deny", "any"])
+def test_data_policy_reaches_both_requests(policy):
+    f = Fakes()
+    f.engine(data_policy=policy, cleanup=True).process(CLIP, seconds=1.0)
+    assert f.transcribe_calls[0]["data_policy"] == f.cleanup_calls[0]["data_policy"] == policy
+
+
 def test_warns_when_model_rejects_keyterms():
     f = Fakes()
     f.transcribe = lambda audio, **kw: Result("hello", {}, keyterms_dropped=True)

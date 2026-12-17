@@ -17,6 +17,8 @@ from .guide import GuideResult, GuideScreen
 REASONING = ["auto", "off", "minimal", "low", "medium", "high"]
 ROUTING_CHOICES = [("auto: OpenRouter decides", "auto"), ("quickest reply", "latency"),
                    ("cheapest", "price"), ("balanced: cheapest of the quick", "balanced")]
+DATA_POLICY_CHOICES = [("zero data retention", "zdr"), ("no data collection (more models)", "deny"),
+                       ("any provider", "any")]
 
 
 class SettingsScreen(ModalScreen):
@@ -64,6 +66,8 @@ class SettingsScreen(ModalScreen):
                 yield Button(self._keyterms_label(), id="edit-keyterms")
                 yield Label("Cleanup guide")
                 yield Button(self._guide_label(), id="edit-guide")
+                yield Label("Data policy")
+                yield Select(DATA_POLICY_CHOICES, value=s.data_policy, allow_blank=False, id="data_policy")
                 yield Label("Insert text by")
                 yield Select([("pasting (fast)", "paste"), ("typing keystrokes", "type")],
                              value=s.insert, allow_blank=False, id="insert")
@@ -95,6 +99,7 @@ class SettingsScreen(ModalScreen):
             "cleanup_reasoning": q("#cleanup_reasoning", Select).value,
             "cleanup_routing": q("#cleanup_routing", Select).value,
             "cleanup_instructions": q("#cleanup_instructions", Input).value.strip() or None,
+            "data_policy": q("#data_policy", Select).value,
             "insert": q("#insert", Select).value,
             "trailing_space": q("#trailing_space", Switch).value,
             "sounds": q("#sounds", Switch).value,

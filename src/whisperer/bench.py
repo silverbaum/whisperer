@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from .openrouter import EVENT_TAG, TranscriptionError, transcribe_full
+from .openrouter import DEFAULT_DATA_POLICY, EVENT_TAG, TranscriptionError, transcribe_full
 
 RETRIES = 3
 AUDIO_EXTS ={".wav", ".mp3", ".m4a", ".flac", ".ogg", ".webm", ".aac"}
@@ -74,6 +74,7 @@ def run_bench(
     keyterms: list[str],
     prompt: str | None,
     keyterms_ab: bool,
+    data_policy: str = DEFAULT_DATA_POLICY,
     workers: int = 2,
     audio_variants: list[tuple[str, bool]] | None = None,
 ) -> list[Run]:
@@ -102,6 +103,7 @@ def run_bench(
                     language=language,
                     keyterms=keyterms if use_hints else None,
                     prompt=prompt if use_hints else None,
+                    data_policy=data_policy,
                 )
                 elapsed += time.perf_counter() - t0
                 break
