@@ -40,6 +40,8 @@ CURATED: dict[str, list[tuple[str, str]]] = {
         ("deepseek/deepseek-v4.1-flash-1214", "open · 26/26 · meaning 4.2/5 · ~240 tok/s · $0.045 per 1000"),
         ("qwen/qwen4-35b-a3b", "open · 23/26 · meaning 4.6/5 · fastest (~1.2 s, ~270 tok/s) · "
                                "occasional missed correction · $0.045 per 1000"),
+        ("meta/muse-ember-1.1", "20/20 · changes English least · ~0.9 s (1.1 s long) · $0.06 per 1000 · "
+                                "zero data retention only via Google"),
     ],
 }
 DEFAULTS = {"stt": DEFAULT_MODEL, "cleanup": DEFAULT_CLEANUP_MODEL}

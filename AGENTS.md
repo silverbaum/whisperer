@@ -196,44 +196,58 @@ under 0.4× (0.2× for inputs under 150 characters, which are often mostly fille
 logged. `<transcript>`/`<clean>` inside the transcript are escaped. Rules: keep the language mix, never
 translate, treat dictated questions as text, not prompts.
 
-Cleanup bench (Dec 2026, new prompt; 26 short checks, 5 long dictations graded 1–5 for
-meaning by Claude Sonnet 5.5): DeepSeek V4.1 Flash (off) 25/26, 4.8, $0.04/1000;
-Luna (low) 26/26, 4.6, $0.07; Qwen 3.7 Flash (off) 26/26, 4.4, $0.02; Haiku 5.5 (off)
-24/26, 4.4, $0.10; Nova Micro 20/26, 3.6 (translates, obeys dictated requests);
-Ministral 3B/8B/14B 20–22/26, 2.3–2.9. Open-weight rerun with throughput on long
-dictations: DeepSeek V4.1 Flash 4.8, ~150 tok/s; Gemma 4 26B-A4B 4.2, ~240 tok/s;
-Qwen4 35B-A3B 4.5 but misses self-corrections; Gemma 4 31B 4.2; gpt-oss 20B/120B
-17–21/26; Mistral Small 3.2 39 tok/s (over the 6 s timeout); GLM 5.3 Flash can't turn
-thinking off. On Parakeet transcripts only Luna repaired misheard Finnish (WER 51% →
-32%); the open models stayed at 45–52%. Dec 15 2026 shortlist rerun (26 EN/FI short
-checks, 5 long EN/FI/mixed dictations graded 1–5 by Claude Sonnet 5.5, Parakeet FI
-baseline 52.9% WER): `deepseek-v4.1-flash-1214` (off) 26/26, 4.2/5, ~240 tok/s, 0.51 s
-short / 1.74 s long, $0.045/1000, Parakeet FI 50.0% — matches `1017` across providers
-(`1017` 26/26, 4.8 on its initial Relace draw, same multi-provider behaviour on long FI
-self-corrections, ~234 tok/s, $0.054/1000) at lower cost; `1214` (low) hits 5.0/5 and
-45.1% Parakeet FI but 4.78 s median long / 5.73 s TTFT, so `auto` stays off. Others on
-the same suite: Luna (low) 25/26, 4.6, ~176 tok/s, $0.090/1000, Parakeet FI 27.6%; Gemma
-4 26B-A4B 25/26, 4.0, 1.49 s long (110–216 tok/s), $0.057/1000, Parakeet FI 52.3%; Qwen
-3.7 Flash 25/26, 3.8, ~121 tok/s, $0.025/1000, Parakeet FI 65.6%; Haiku 5.5 24/26, 3.6,
-~256 tok/s, $0.136/1000, Parakeet FI 44.0%. Candidate bench on the same Dec 15 suite
-swapped Haiku 5.5 for `meta/muse-ember-1.1:free` (withdrawn by OpenRouter days later, so off the shortlist; minimal: 26/26, 4.8/5, 1.08 s short /
-1.98 s long, ~346 tok/s, $0, Parakeet FI 46.5%; rate-limited free tier; mandatory
-reasoning fails under `off` so `AUTO_REASONING` pins `minimal`) and Gemma 4 26B-A4B for
-`qwen/qwen4-35b-a3b` (off: 23/26 — misses a double FI self-correction and truncates
-literal `<clean>`, 4.6/5, fastest long replies at 1.15 s / ~271 tok/s, $0.045/1000,
-Parakeet FI 55.1%), and dropped the 5th slot (`qwen/qwen3.7-flash`). Other Dec 15
-candidates left off: `tencent/hy4-flash` (25/26, 4.4/5, $0.030/1000, Parakeet FI 46.2%,
-but slow: 2.01 s short / 3.04 s long); `upstage/solar-mini-4-5` (5/5 EN, $0.009/1000,
-~366 tok/s, but weak FI: 19/26, 3.6/5, Parakeet FI 65.8%); `mistralai/mistral-small-2603`
-(25/26, 4.0/5, 2.45 s long, $0.057/1000); `qwen/qwen3.5-9b` (22/26, 3.6/5, $0.098/1000);
-`mistralai/ministral-8b-2512` (20/26, 3.2/5, obeys prompt injection);
-`cohere/command-r7b-12-2024` (14/26, 3.6/5, answers questions, translates mixed FI/EN).
+**Model benchmarks** (state as of Dec 19 2026). One person's English/Finnish dictation,
+several rounds Dec 4–19 with slightly different suites, so compare numbers within a group,
+not across rounds. The cleanup suite: short checks (self-corrections incl. a double Finnish
+one, fillers, dictated questions and requests that must not be answered, prompt injection,
+mixed EN/FI, profanity, a literal `<clean>`), long dictations graded 1–5 for meaning by
+Claude Sonnet 5.5, and cleanup of Parakeet transcripts (Finnish WER 43–53% before cleanup)
+to see whether a model repairs misheard Finnish. Sonnet marks every model down for
+garbled Parakeet Finnish it can't repair, so grades on those clips (3.2–3.8) run lower than
+on clean dictations. The cleanup scripts were throwaway and are not in the repo.
 
-STT bench (Dec 2026, 11 clips, 6 EN / 5 FI): Scribe v2 13%, MAI 2/2.5 14%, Parakeet v3
-25% (EN 3%, FI 51%), Whisper large-v3 and turbo 25–30%, Muse Voice 25%, Parakeet Ultra
-27%, Nemotron 3.5 / Qwen3 ASR 1.7B / Fish free / Grok STT 2.0 32–34%, Voxtral and the
-0.6B models 38–50%. Whisper turbo translated one mixed EN/FI clip. MAI 2.5's $0.10/h is
-promotional.
+Cleanup shortlist (thinking as `auto` sets it):
+- **Luna** (default, low): 25–26/26 and 19/20 checks, meaning 4.6, the only affordable model
+  that repairs misheard Finnish (Parakeet FI 51→32%, 53→28%, 43→39%). It rephrases English
+  (EN WER 2→6%) and dropped "vittu". ~0.5 s short / 1.25 s long, $0.07–0.11 per 1000.
+- **DeepSeek V4.1 Flash 1214** (off): perfect checks (26/26, 20/20), meaning 4.2–4.8
+  (varies by provider), fastest and cheapest of the four (0.4 s / 0.6–1.7 s, $0.03–0.045),
+  but doesn't repair Finnish. With low thinking: 5.0/5 and Parakeet FI 45%, but 4.8 s on
+  long dictations, so `auto` stays off. Replaced `1017` (same quality, dearer).
+- **Qwen4 35B-A3B** (off): 23/26 (misses a double FI self-correction, truncates a literal
+  `<clean>`), meaning 4.5–4.6, quickest long replies (1.15 s, ~270 tok/s), $0.045.
+- **Muse Ember 1.1** (minimal; thinking is mandatory): 26/26 and 4.8 as the withdrawn
+  `:free` variant, 20/20 paid, changes English least (EN WER 1.7%), ~0.9 s / 1.1 s, $0.058.
+  ZDR only via Google.
+
+Good, but left off: Inkling 2 Small (best Finnish repair, 43→33%, but needs minimal
+thinking, $0.30 per 1000, 1.5 s long); Haiku 5.5 (24/26, 3.6–4.4, $0.10–0.14, Parakeet
+FI 44%); Qwen 3.7 Flash (25–26/26, 3.8–4.4, $0.02, but no ZDR endpoint, Parakeet FI
+worse at 66%, and thinking took it from 0.8 s to 12 s); Gemma 4 26B-A4B (25/26, 4.0–4.2,
+1.5 s long) and 31B (4.2); Hy4 Flash (25/26, 4.4, but 2–3 s); Mistral Small 2603 (25/26,
+4.0, 2.45 s long); Muse Glimmer 1.5 (needs minimal; 20/20, 3.3, 2.3 s long, $0.25).
+
+Weak: Command R7B (14/26, answers questions and translates mixed EN/FI: the worst);
+gpt-oss 20B/120B (17–21/26 on every provider); Ministral 3B/8B/14B (20–22/26, meaning
+2.3–3.2, obeys prompt injection); Nova Micro (20/26, translates, obeys dictated requests);
+Solar Mini 4.5 (fine in English, 19/26 overall, weak Finnish); Qwen 3.5 9B (22/26,
+over-thinks); Inkling 2 Mini (18/20, keeps fillers, drops profanity, dropped a negation);
+Mistral 5 Flash (made Finnish worse, 4.6 s long); Mistral Small 3.2 (39 tok/s, over the
+6 s deadline). Inkling 2 Small, Glimmer 1.5 and Mistral 5 Flash fail under `off` (most
+replies hit the token limit) and need minimal thinking; GLM 5.3 Flash can't turn it off.
+
+STT (mean WER on the 11 Dec 3–4 clips, 6 EN / 5 FI; rechecked Dec 19 with 9 more, whose
+references were drafted by MAI 2.5 and so flatter it):
+- **Best:** Scribe v2 13% and MAI 2/2.5 14%, both ~1.5–2% in English. In Finnish MAI
+  beat Scribe on the new clips (13% vs 28%), partly from that bias. MAI 2.5's $0.10/h is
+  promotional.
+- **Middle:** Voxtral Small Transcribe 3 19% (EN 3.5%, FI 38%, 0.6 s); AssemblyAI
+  Universal 3.6 Pro 23% (EN 3%, FI 46%, fastest at 0.32 s); Gemini 3.5 Transcribe 24%;
+  Parakeet v3 25% (EN 3%, FI 51%); Muse Voice 25%; Whisper large-v3 and turbo 25–30%
+  (turbo translated a mixed EN/FI clip); Parakeet Ultra 27%.
+- **Weak:** Nemotron 3.5, Qwen3 ASR 1.7B, Fish free and Grok STT 2.0 32–34%; Qwen Audio
+  3.1 ASR Flash 33%; older Voxtral and the 0.6B models 38–50%; Cohere Transcribe 2 46%
+  (outputs Japanese for Finnish: the worst).
 
 **Upload format** (`audio.py`; `audio_format` flac (default)/wav/opus/vorbis, `trim_silence`;
 bench `--audio-format`, `--trim`). Encoded with `soundfile` (libsndfile), imported only for a
