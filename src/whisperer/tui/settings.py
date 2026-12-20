@@ -17,7 +17,8 @@ from .guide import GuideResult, GuideScreen
 REASONING = ["auto", "off", "minimal", "low", "medium", "high"]
 ROUTING_CHOICES = [("auto: OpenRouter decides", "auto"), ("quickest reply", "latency"),
                    ("cheapest", "price"), ("balanced: cheapest of the quick", "balanced")]
-DATA_POLICY_CHOICES = [("zero data retention", "zdr"), ("no data collection (more models)", "deny"),
+DATA_POLICY_CHOICES = [("request ZDR (OpenRouter policy applies)", "zdr"),
+                       ("no data collection (more models)", "deny"),
                        ("any provider", "any")]
 
 
@@ -85,7 +86,9 @@ class SettingsScreen(ModalScreen):
                 yield Button(f"{__version__} · check for updates", id="check-updates")
             yield Label("Hotkey syntax: <ctrl>, <alt>, <cmd>, <shift>, <space>, <f13>, letters. "
                         "Transcripts are kept in ~/.local/share/whisperer/history.jsonl; 0 deletes it. "
-                        "Changes are saved to config.toml.", classes="help")
+                        "Changes are saved to config.toml.\n"
+                        "To exclude Safety Retention, select ZDR only in OpenRouter privacy settings.",
+                        classes="help")
             with Horizontal(id="buttons"):
                 yield Button("Cancel", id="cancel")
                 yield Button("Save", variant="primary", id="save")

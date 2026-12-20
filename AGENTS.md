@@ -172,7 +172,8 @@ suffixes pass through unchanged.
 "deny"`, `any` neither; merged with a pin or the routing (`openrouter.provider_body`).
 A model without a matching provider gets a 404, never a silent fallback;
 `openrouter.explain` preserves the OpenRouter error and adds the request's policy.
-OpenRouter account settings and guardrails still apply under `any`.
+OpenRouter account settings and guardrails apply to all three options. To exclude
+Safety Retention endpoints under `zdr`, select ZDR only in OpenRouter privacy settings.
 `GET /api/v1/endpoints/zdr` lists the ZDR endpoints.
 Dec 2026: both defaults have one; 16 of 40 STT models don't (OpenAI's own, Azure LLM
 Speech, Grok, Gemini, Muse Voice, Qwen audio, StepAudio, Fish, Voxtral batch); the 11 of
