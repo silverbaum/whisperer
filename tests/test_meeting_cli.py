@@ -560,6 +560,10 @@ def test_finalize_writes_cleaned_transcript_and_summarizes_it():
     assert seen == [text]
     again = store.load_meta(m.path)
     assert again.cleanup_status == "ok" and again.cost_cleanup == 0.003
+    assert again.cleanup_model == "c" and again.summary_model == "s"
+    mcli.finalize(again, model="m", data_policy="zdr", summary_model="s2", out=out.append, **_deps())
+    again = store.load_meta(m.path)  # rendered again without cleanup
+    assert (again.cleanup_model, again.cleanup_status, again.summary_model) == (None, None, "s2")
 
 
 def _clean_with(reply):
@@ -580,6 +584,7 @@ def test_finalize_cleanup_failure_keeps_raw_counts_cost_and_still_summarizes():
     assert "hello there" in text and seen == [text]
     again = store.load_meta(m.path)
     assert again.cleanup_status.startswith("failed: ") and again.cost_cleanup == 0.004  # billed either way
+    assert again.cleanup_model is None
     assert again.summary_status == "ok"
     assert any("cleanup failed" in line for line in out)
 

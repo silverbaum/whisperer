@@ -78,8 +78,8 @@ tmp dir first. TUI tests use Textual's `run_test()` / Pilot (`make_app()` in
 | `history.py` | `~/.local/share/whisperer/history.jsonl` (0600) |
 | `bench.py` | WER/latency/cost comparison on recorded clips |
 | `plain.py`, `indicator.py` | plain-mode front end |
-| `meeting/` | `whisperer meetings start`: `capture.py` (ScreenCaptureKit mic + system audio), `chunker.py`, `channels.py` (who is on the mic, who on the call), `pipeline.py` (diarized STT per chunk), `voices.py` (the same speaker across chunks, by voice), `speakers.py` (labels, render; matching by text as the fallback), `summary.py`, `cleanup.py` (transcript cleanup), `store.py` (meeting folders), `query.py` (read-only queries: list, transcript turns, notes, fuzzy search), `mcp.py` (stdio MCP server over `query`), `mcp_install.py` (register with Claude), `session.py` (UI-free: run a meeting in a child process, for the dashboard), `cli.py` (`Runner`, `finalize`, `meetings`) |
-| `tui/` | Textual app: `app.py` dashboard, `onboarding.py`, `settings.py`, `pickers.py`, `keyterms.py`, `guide.py`, `fulltext.py`, `meetings.py` (recording bar, list, details), `widgets.py` |
+| `meeting/` | `whisperer meetings start`: `capture.py` (ScreenCaptureKit mic + system audio), `chunker.py`, `channels.py` (who is on the mic, who on the call), `pipeline.py` (diarized STT per chunk), `voices.py` (the same speaker across chunks, by voice), `speakers.py` (labels, render; matching by text as the fallback), `summary.py`, `cleanup.py` (transcript cleanup), `store.py` (meeting folders), `labels.py` (names and "You", samples per speaker; UI- and capture-free), `query.py` (read-only queries: list, transcript turns, notes, fuzzy search), `mcp.py` (stdio MCP server over `query`), `mcp_install.py` (register with Claude), `session.py` (UI-free: run a meeting in a child process, for the dashboard), `cli.py` (`Runner`, `finalize`, `meetings`) |
+| `tui/` | Textual app: `app.py` dashboard, `onboarding.py`, `settings.py`, `meeting_settings.py`, `speakers.py` (name a meeting's speakers), `pickers.py`, `keyterms.py`, `guide.py`, `fulltext.py`, `meetings.py` (recording bar, list, details), `widgets.py` |
 
 User files: `~/.config/whisperer/config.toml`, `~/.config/whisperer/keyterms.txt`,
 `~/.local/share/whisperer/history.jsonl`, `~/.cache/whisperer/`.
@@ -349,7 +349,10 @@ audible in the system audio, whatever leaks into the mic. Both ways of matching 
 never merge a mic speaker with one on the call. `speakers.find_you` labels only the sole mic voice during a call, and
 nobody if two mic voices share a chunk, an unsure voice spoke 5 s or more, or the merge failed: a wrong
 label is worse than none. `you` in meta holds the `Speaker N` labels shown as "You" (None: unknown, []: the
-user said none); `speakers` keeps the numbers, so it can be undone. Synthetic check (Dec 2026: TTS voices,
+user said none); `speakers` keeps the numbers, so it can be undone.
+`names` in meta (`{"Speaker 2": "Anna"}`) works the same way, given in the dashboard (`tui/speakers.py`); `labels.assign` swaps
+only the headers of `transcript.md`, and `labels.carry_over` moves names and `you` along when `finalize` renumbers. The screen's
+guess (`labels.guess_you`) may be unsure, because the user confirms it: `find_you`, else whoever spoke most on the mic. Synthetic check (Dec 2026: TTS voices,
 ~10 min EN/FI scripts, leak, overlap, line noise, real STT and merge; 18 meetings with voices and conditions
 not used for tuning): 9 of 9 calls with one person in the room labelled right (5887 words right, 2 wrong),
 0 of 9 labelled where two people shared the mic or the user hardly spoke. With real
@@ -365,6 +368,27 @@ Dictation settings that apply: `device` (`_microphone`: the CoreAudio UID is SCK
 examples keep spoken Finnish, meetings are turned into standard written language.
 All requests follow `data_policy` (default `zdr`); `meeting_model` must have an
 endpoint that diarizes under it (`openrouter.meeting_model_problem`), checked before recording.
+
+**Meetings: known gaps and future tests** (Dec 23 2026; nothing here is built).
+- *FaceTime: the call side is silent.* A FaceTime audio call on macOS 26.7.3 (AirPods as output) was recorded with the system
+  channel at digital zero, while the mic and a few other Mac sounds came through. Other apps report the same for FaceTime and iPhone
+  calls taken on the Mac: the audio is played by the daemons `avconferenced` / `callservicesd`, which ScreenCaptureKit
+  leaves out (altic-dev/FluidVoice#1530, tenequm/blackbox#49). Zoom and Meet in a browser are reported to work. README, `meetings help
+  start` and the recording bar warn about it; remove those notes when it is fixed.
+  Trial: a Core Audio process tap (`AudioHardwareCreateProcessTap` with a global `CATapDescription` that excludes only
+  our own process, in a private aggregate device, not auto-started; macOS 14.2+). First a stand-alone script that prints only
+  loudness, run from the user's terminal during a FaceTime call, with speakers and with AirPods. Settle: does the
+  tap hear the call; does it get permission when the responsible app is a terminal (a refused tap reports success
+  and delivers zeros, reportedly also when the app lacks `NSAudioCaptureUsageDescription`); do its timestamps line up with SCK's
+  mic. If it works, use it for the system channel with SCK as the fallback, and warn when the call side stays at zero.
+- *Boosting faint speech, for in-person meetings.* People far from the mic come in at about -55 to -65 dBFS (someone close:
+  -20 to -35) and are transcribed and diarized badly. One trial on one 5.6 min Finnish recording, a slow gain
+  towards -26 dBFS of at most +30 dB on everything quiet: 30 -> 39 turns, 5 -> 4 speakers, several garbled words became right ("Ovenaste
+  alkoholi juoma" -> "Omenasta tehty alkoholijuoma"), some mistakes stayed. The same audio in one piece without gain was
+  no better than in chunks, so chunking wasn't the cause. To build: gain on the mic only, before the mix; only on likely
+  speech clearly over the noise floor; capped and smoothed; clear speech untouched; the original audio kept. Not while
+  the call side is active: it would lift leaked call audio. Before turning it on by default, compare WER, speaker count and invented words
+  in noise-only stretches over several in-person recordings.
 
 **Meetings in the dashboard.** The TUI never imports capture or `meeting.cli`: `MeetingSession` (`meeting/session.py`)
 starts `python -P -m whisperer meetings start --events` in its own session and reads JSON lines (`started`,

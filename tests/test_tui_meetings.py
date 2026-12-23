@@ -3,14 +3,16 @@
 import datetime
 
 import pytest
-from textual.widgets import Button, DataTable, Markdown, OptionList, Switch
+from textual.widgets import Button, Checkbox, DataTable, Input, Label, Markdown, OptionList, Switch
 
 from whisperer import config
 from whisperer.engine import RecordingStarted
-from whisperer.meeting import store
-from whisperer.tui.meetings import MeetingDetails, MeetingsScreen, MeetingView
-from whisperer.tui.pickers import ModelPicker
+from whisperer.meeting import labels, store
+from whisperer.tui.meetings import MeetingDetails, MeetingsScreen, MeetingView, _cleaned_by
+from whisperer.tui.meeting_settings import MeetingSettingsScreen
+from whisperer.tui.pickers import FOLLOW_ID, ModelPicker
 from whisperer.tui.settings import SettingsScreen
+from whisperer.tui.speakers import SpeakersScreen
 from whisperer.tui.widgets import StateView
 
 from test_tui import make_app
@@ -217,11 +219,18 @@ async def test_list_keys_cannot_touch_the_dictation_history():
         assert saved == []
 
 
+async def _open_meeting_settings(app, pilot):
+    app.screen.query_one("#edit-meetings", Button).press()
+    await pilot.pause()
+    assert isinstance(app.screen, MeetingSettingsScreen)
+
+
 async def test_meeting_switches_in_settings():
     app, saved, _ = _app()
     async with app.run_test(size=(120, 90)) as pilot:
         await pilot.press("s")
         assert isinstance(app.screen, SettingsScreen)
+        await _open_meeting_settings(app, pilot)
         assert app.screen.query_one("#meeting_label_you", Switch).value is True
         app.screen.query_one("#meeting_label_you", Switch).value = False
         await pilot.press("ctrl+s")
@@ -262,6 +271,7 @@ async def test_meeting_cleanup_model_is_picked_in_settings():
     app, saved, _ = _app()
     async with app.run_test(size=(120, 90)) as pilot:
         await pilot.press("s")
+        await _open_meeting_settings(app, pilot)
         button = app.screen.query_one("#meeting_cleanup_model", Button)
         assert "same as dictation" in str(button.label) and "openai/gpt-6-luna" in str(button.label)
         button.press()
@@ -280,6 +290,7 @@ async def test_meeting_cleanup_model_can_follow_dictation_again():
     app, saved, _ = _app()
     async with app.run_test(size=(120, 90)) as pilot:
         await pilot.press("s")
+        await _open_meeting_settings(app, pilot)
         button = app.screen.query_one("#meeting_cleanup_model", Button)
         assert "google/gemini-4-hydrogen" in str(button.label)
         button.press()
@@ -293,3 +304,138 @@ async def test_meeting_cleanup_model_can_follow_dictation_again():
         await pilot.pause()
         await pilot.press("ctrl+s")
         assert saved == [("meeting_cleanup_model", None)]
+
+
+def test_details_name_the_cleanup_model():
+    m = _meeting()
+    assert _cleaned_by(m) == "not cleaned up"
+    m.cleanup_status = "ok"  # recorded before the model was kept
+    assert _cleaned_by(m) == "cleaned up (model not recorded)"
+    m.cleanup_model = "llm/z"
+    assert _cleaned_by(m) == "cleaned up by llm/z"
+    assert "cleaned up by llm/z" in MeetingDetails(m, copy=None, open_path=None).header_text
+    m.cleanup_status = "partial: 1 of 3 turns kept as transcribed"
+    assert _cleaned_by(m) == "partly cleaned up by llm/z"
+    m.cleanup_model, m.cleanup_status = None, "failed: no answer"
+    assert _cleaned_by(m) == "cleanup failed"
+
+
+async def test_summary_model_and_instructions_in_meeting_settings():
+    app, saved, _ = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.press("s")
+        await _open_meeting_settings(app, pilot)
+        screen = app.screen
+        button = screen.query_one("#meeting_summary_model", Button)
+        assert "default (anthropic/claude-sonnet-5.6)" in str(button.label)
+        button.press()
+        await pilot.pause()
+        await app.workers.wait_for_complete()
+        assert app.screen.query_one("#options", OptionList).get_option_at_index(0).id == FOLLOW_ID
+        await pilot.press(*"hydrogen", "enter")
+        await pilot.pause()
+        screen.query_one("#meeting_summary_instructions", Input).value = "list decisions first"
+        await pilot.press("ctrl+s")
+        assert saved == [("meeting_summary_model", "google/gemini-4-hydrogen"),
+                         ("meeting_summary_instructions", "list decisions first")]
+        assert isinstance(app.screen, SettingsScreen)
+
+
+def _talk(sides=("mic", "mic")):
+    m = _meeting()
+    m.chunks = [store.ChunkMeta(1, 0.0, 60.0, "done", sides={"0": sides[0], "1": sides[1]}, segments=[
+        {"start": 0.0, "end": 4.0, "speaker": 0, "text": "um shall we start with the budget"},
+        {"start": 5.0, "end": 25.0, "speaker": 1, "text": "yes the rent went up again"}])]
+    m.transcript_path().write_text("# Meeting transcript\n\n**Speaker 1** (00:00) Shall we start with the budget?\n"
+                                   "**Speaker 2** (00:05) Yes, the rent went up again.\n")
+    store.save_meta(m)
+    return m
+
+
+async def _open_speakers(pilot):
+    await pilot.press("h", "enter")
+    await pilot.pause()
+    await pilot.press("s")
+    await pilot.pause()
+
+
+async def test_speakers_are_named_from_the_details():
+    m = _talk()
+    app, _, _ = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        await _open_speakers(pilot)
+        assert isinstance(app.screen, SpeakersScreen)
+        assert "yes the rent went up again" in app.screen._about(app.screen.voices[1]).plain
+        await pilot.press(*"Anna", "enter", *"Ben *B*", "ctrl+s")
+        await pilot.pause()
+        assert isinstance(app.screen, MeetingDetails) and "speakers: Anna, Ben B" in app.screen.header_text
+    text = m.transcript_path().read_text()
+    assert "**Anna** (00:00) Shall we start" in text and "**Ben B** (00:05) Yes, the rent" in text  # cleaned text stays
+    again = store.load_meta(m.path)
+    assert again.names == {"Speaker 1": "Anna", "Speaker 2": "Ben B"} and again.you is None
+
+
+async def test_guessing_me_only_ticks_the_box_until_saved():
+    m = _talk()
+    app, _, holder = _app()
+    done = []
+    app._summarize_meeting = lambda id: done.append(id) or (True, "saved")
+    async with app.run_test(size=SIZE) as pilot:
+        await _open_speakers(pilot)
+        screen = app.screen
+        screen.query_one("#guess", Button).press()
+        await pilot.pause()
+        assert screen.query_one("#me-1", Checkbox).value and not screen.query_one("#me-0", Checkbox).value
+        assert screen.query_one("#name-1", Input).disabled
+        assert "might be you" in str(screen.query_one("#hint", Label).render())
+        assert store.load_meta(m.path).you is None
+        screen.query_one("#summarize", Button).press()
+        await pilot.pause(0.3)
+        assert done == [m.id] and "summary is rewritten" in _notes(app)
+    assert store.load_meta(m.path).you == ["Speaker 2"] and "**You** (00:05)" in m.transcript_path().read_text()
+
+
+async def test_nobody_on_the_microphone_is_not_guessed():
+    _talk(sides=("call", "unsure"))
+    app, _, _ = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        await _open_speakers(pilot)
+        app.screen.query_one("#guess", Button).press()
+        await pilot.pause()
+        assert "Can't guess" in str(app.screen.query_one("#hint", Label).render())
+        assert not any(b.value for b in app.screen.query(Checkbox))
+
+
+async def test_names_are_not_saved_while_the_meeting_is_in_use():
+    m = _talk()
+    app, _, _ = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        await _open_speakers(pilot)
+        held = store.acquire(m)
+        await pilot.press(*"Anna", "ctrl+s")
+        await pilot.pause()
+        assert isinstance(app.screen, SpeakersScreen) and "still being processed" in _notes(app)  # typed names kept
+        held.close()
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+    assert store.load_meta(m.path).names == {"Speaker 1": "Anna"}
+
+
+def test_names_follow_the_voices_when_speakers_are_numbered_again():
+    m = _talk()
+    m.names, m.you = {"Speaker 2": "Anna"}, ["Speaker 1"]
+    before, m.speakers = m.speakers, {"c1:0": "Speaker 2", "c1:1": "Speaker 1"}
+    labels.carry_over(m, before)
+    assert m.names == {"Speaker 1": "Anna"} and m.you == ["Speaker 2"]
+
+
+async def test_speakers_screen_fits_a_small_terminal():
+    m = _talk()
+    m.speakers = {f"c1:{i}": f"Speaker {i + 1}" for i in range(8)}
+    m.chunks[0].segments = [{"start": i * 5.0, "end": i * 5.0 + 4, "speaker": i, "text": "words " * 60} for i in range(8)]
+    store.save_meta(m)
+    app, _, _ = _app()
+    async with app.run_test(size=(80, 24)) as pilot:
+        await _open_speakers(pilot)
+        for b in app.screen.query("#buttons Button"):
+            assert b.region.bottom <= 24 and b.region.right <= 80 and b.region.height

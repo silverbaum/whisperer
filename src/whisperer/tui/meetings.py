@@ -17,7 +17,8 @@ from textual.screen import ModalScreen
 from textual.widgets import DataTable, Footer, Label, Markdown, Static
 
 from ..indicator import SPINNER
-from ..meeting import query, store
+from ..meeting import labels, query, store
+from .speakers import SpeakersScreen
 from .widgets import StateView
 
 
@@ -91,8 +92,17 @@ class MeetingView(StateView):
         elif self.excerpt:
             line.append(_tail(self.excerpt, room))
         else:
-            line.append(_tail("the transcript follows a few minutes behind", room), style="dim")
+            line.append(_tail("transcript follows in minutes · FaceTime: only your side", room), style="dim")
         return line + keys
+
+
+def _cleaned_by(m: store.Meeting) -> str:
+    status = m.cleanup_status or ""
+    if m.cleanup_model:
+        return f"{'partly ' if status.startswith('partial') else ''}cleaned up by {m.cleanup_model}"
+    if status.startswith("failed"):
+        return "cleanup failed"
+    return "cleaned up (model not recorded)" if status else "not cleaned up"
 
 
 def _cost(m: store.Meeting) -> str:
@@ -171,6 +181,7 @@ class MeetingDetails(ModalScreen):
     """
     BINDINGS = [
         Binding("escape,v,q", "close", "Close"),
+        Binding("s", "speakers", "Name speakers"),
         Binding("o", "open('summary')", "Open summary"),
         Binding("t", "open('transcript')", "Open transcript"),
         Binding("f", "reveal", "Show in Finder"),
@@ -182,6 +193,10 @@ class MeetingDetails(ModalScreen):
         super().__init__()
         self.meeting = meeting
         self._copy, self._open = copy, open_path
+        self._read()
+
+    def _read(self) -> None:
+        meeting = self.meeting
         self.summary = ""
         if meeting.summary_status == "ok":
             try:
@@ -199,10 +214,14 @@ class MeetingDetails(ModalScreen):
                 when += f"–{datetime.fromisoformat(m.ended):%H:%M}"
             except ValueError:
                 pass
-        people = len(set(m.speakers.values()))
+        who = list(dict.fromkeys(labels.shown(m, label) for label in m.speakers.values()))
+        people = len(who)
         facts = [when, clock(query.length_s(m)), f"{people} speaker{'s' * (people != 1)}" if people else "", _cost(m)]
         t = Text.assemble((query.display_name(m) or m.id, "bold"), "\n", (" · ".join(f for f in facts if f), "dim"),
-                          "\n", (f"transcribed by {m.model} · summary by {m.summary_model}", "dim"))
+                          "\n", (f"transcribed by {m.model} · {_cleaned_by(m)} · summary by {m.summary_model}", "dim"))
+        if who:
+            t.append(f"\nspeakers: {', '.join(who)}")
+            t.append("  (s names them)" if any(w in m.speakers.values() for w in who) else "", style="dim")
         if note := query.attention(m):
             what, action = note
             reason = (m.summary_status or "").removeprefix("failed: ") if action == "summarize" else ""
@@ -220,6 +239,30 @@ class MeetingDetails(ModalScreen):
 
     def action_close(self) -> None:
         self.dismiss()
+
+    def reload(self) -> None:
+        """Show the meeting as it is on disk now."""
+        try:
+            self.meeting = store.load_meta(self.meeting.path)
+        except (OSError, ValueError, TypeError):
+            return  # deleted meanwhile; keep what is shown
+        self._read()
+        self.refresh(recompose=True)
+
+    def action_speakers(self) -> None:
+        if not labels.voices(self.meeting) or not self.meeting.transcript_path().exists():
+            self.app.notify("This meeting has no transcribed speakers yet", severity="warning", timeout=4)
+            return
+
+        def done(result: str | None) -> None:
+            if result is None:
+                return
+            self.app.reload_meetings()
+            if result == "summarize":
+                self.app.rewrite_summary(self.meeting.id, query.display_name(self.meeting) or self.meeting.id)
+            else:
+                self.app.notify("Speaker names saved in the transcript", timeout=4)
+        self.app.push_screen(SpeakersScreen(self.meeting), done)
 
     def _file(self, what: str) -> Path | None:
         """The wanted file, else the other one."""

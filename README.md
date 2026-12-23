@@ -69,8 +69,8 @@ The keys are listed on screen; the main ones:
 | `k` | key terms: names and jargon to spell exactly |
 | `d` | microphone |
 | `M` (shift+m) | record a meeting; twice to stop (macOS 15+, see [Meetings](#more)) |
-| `h` | meetings: list, details and summary; `o` / `t` opens the summary / transcript, `f` shows it in Finder |
-| `s` | settings: language, hotkey, hold-to-talk, cleanup instructions, recording limit… |
+| `h` | meetings: list, details and summary; in the details `s` names the speakers, `o` / `t` opens the summary / transcript, `f` shows it in Finder |
+| `s` | settings: language, hotkey, hold-to-talk, cleanup instructions, recording limit, meetings… |
 | `/` | filter history |
 | `v` / `enter` | show (with `c` to re-clean) / copy the selected dictation |
 | `R` | retry the last failed recording |
@@ -149,6 +149,9 @@ alternative and Scribe the accurate one.
   several people in the room, or nobody on a call, whisperer asks which speaker is you (Enter skips) rather
   than guess. It can't tell when only someone else spoke into your microphone, and a second person who says very
   little next to you may be taken for you. `meetings you N none` removes the label.
+  To name speakers, open the meeting in the dashboard (`h`, `enter`) and press `s`: each voice is shown with things it
+  said, a name field and a Me box, and whisperer can guess which one is you. The names go into the transcript at once;
+  "Save + rewrite summary" also has the summary written again with them (one paid request).
   Meetings use the microphone, `language`, key terms and `cleanup_*` model settings you chose for dictation
   (`meetings start -d NAME` for another microphone), but not the cleanup guide or the `cleanup` switch.
   Everything is sent according to your `data_policy` (ZDR by default). Under `zdr`,
@@ -178,7 +181,8 @@ alternative and Scribe the accurate one.
   | `whisperer meetings delete N` | delete the meeting folder, audio included; asks first (`--yes` doesn't) |
   | `whisperer meetings help [ACTION]` | explain what each action does and costs |
 
-  Meeting settings (`whisperer config set KEY VALUE`):
+  Meeting settings (`s` → Meetings in the dashboard has the cleanup, summary and `You` ones; or
+  `whisperer config set KEY VALUE`):
 
   | Key | Default | |
   |---|---|---|
@@ -189,6 +193,9 @@ alternative and Scribe the accurate one.
   | `meeting_cleanup_model` | unset | model that tidies it; unset = the same as dictation (`cleanup_model`) |
   | `meeting_label_you` | `true` | label your turns `You` when that is clear, and ask when it isn't |
   | `meeting_chunk_seconds` | `600` | longest audio chunk, 60–900; chunks are cut at a pause after 3 minutes, or after half of this if that is shorter |
+
+  **FaceTime calls:** only your side is recorded. macOS doesn't pass FaceTime's call audio to whisperer, and iPhone
+  calls answered on the Mac are probably affected too. Before an important call in any app, record a short test.
 
   Meetings also need Screen & System Audio Recording permission. Dictation never asks for it.
 - Meetings MCP: `whisperer mcp` runs a read-only [MCP](https://modelcontextprotocol.io) server on stdio, so an

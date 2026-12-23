@@ -180,6 +180,16 @@ def test_checkpoint_saves_audio_without_transcribing_it():
     assert len(sent) == 1 and [c.status for c in store.load_meta(m.path).chunks] == ["done"]
 
 
+def test_late_checkpoint_does_not_replace_a_submitted_chunk():
+    m = _meeting()
+    p = Pipeline(m, model="m", data_policy="zdr", api_key="k",
+                 transcribe=lambda audio, **kw: openrouter.DiarizedResult([], {}, False))
+    p.submit(_chunk(1))
+    p.checkpoint(_chunk(1))  # its snapshot was taken just before the chunk was cut
+    p.join()
+    assert [c.status for c in store.load_meta(m.path).chunks] == ["done"]
+
+
 def test_failed_checkpoint_only_reports(monkeypatch):
     m = _meeting()
     p = Pipeline(m, model="m", data_policy="zdr", api_key="k", transcribe=None)

@@ -4,10 +4,14 @@ Buffers arrive per channel, at irregular sizes, each with a PTS on the shared me
 clock. Both channels are placed on one timeline (sample index = (pts - origin) * rate,
 origin = the first buffer's PTS), summed (mic x0.7, system x1.0) and cut into chunks:
 at the first quiet stretch once `min_s` is reached, or exactly at `max_s`.
+
+SCK may deliver the two channels on different threads at once, so every public method
+takes the chunker's lock.
 """
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -52,6 +56,7 @@ class Chunker:
         silence_s: float = 0.8,
         silence_db: float = -50.0,
     ) -> None:
+        self._lock = threading.RLock()  # reentrant: _emit takes a snapshot
         self._on_chunk = on_chunk
         self._sr = sample_rate
         self._min_n = int(min_s * sample_rate)
@@ -82,6 +87,10 @@ class Chunker:
         samples = np.asarray(samples, np.float32).reshape(-1)
         if not len(samples):
             return
+        with self._lock:
+            self._feed(channel, samples, pts_s)
+
+    def _feed(self, channel: str, samples: np.ndarray, pts_s: float) -> None:
         if self._origin is None:
             self._origin = pts_s
         start = round((pts_s - self._origin) * self._sr)
@@ -144,19 +153,20 @@ class Chunker:
         return out
 
     def snapshot(self) -> Chunk | None:
-        """The open chunk so far, as `on_chunk` would get it if it were cut now. Call it
-        from the thread that feeds."""
-        if not self._cur_n:
-            return None
-        return Chunk(index=self._index + 1, offset_s=self._cur_start / self._sr,
-                     samples=np.clip(self._cur[: self._cur_n], -1.0, 1.0), sample_rate=self._sr,
-                     levels=self._levels(self._cur_start, self._cur_n))
+        """The open chunk so far, as `on_chunk` would get it if it were cut now."""
+        with self._lock:
+            if not self._cur_n:
+                return None
+            return Chunk(index=self._index + 1, offset_s=self._cur_start / self._sr,
+                         samples=np.clip(self._cur[: self._cur_n], -1.0, 1.0), sample_rate=self._sr,
+                         levels=self._levels(self._cur_start, self._cur_n))
 
     def flush(self) -> None:
-        if self._ends:
-            self._release(max(self._ends.values()))
-        if self._cur_n:
-            self._emit()
+        with self._lock:
+            if self._ends:
+                self._release(max(self._ends.values()))
+            if self._cur_n:
+                self._emit()
 
     def _release(self, upto: int) -> None:
         n = upto - self._base

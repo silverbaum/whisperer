@@ -27,8 +27,8 @@ speaker who took it on and the time it was said. If there are none, write \
 "- None recorded."
 
 Rules:
-- `You` is the person who recorded the meeting; the others are `Speaker N`. Use these labels \
-as they are, also in action items.
+- `You` is the person who recorded the meeting; the others are `Speaker N`, or \
+a name if it is known. Use these labels as they are, also in action items.
 - The title is what someone would look for to find this meeting again: 3 to 8 words naming \
 its actual subject, not "Meeting" or "Discussion", with no date, quotes or final period.
 - Use only what is in the transcript. Never invent decisions, dates, owners or \

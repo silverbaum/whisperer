@@ -32,6 +32,8 @@ class Pipeline:
         self._transcribe = transcribe
         self._queue: queue.Queue[int | None] = queue.Queue()
         self._lock = threading.Lock()  # guards meeting.chunks/meta and the fields below
+        self._save_lock = threading.Lock()  # one chunk save at a time; taken before _lock
+        self._submitted = 0  # newest finished chunk; guarded by _save_lock
         self._segments: dict[int, list[openrouter.Segment]] = {}
         self._last_text: str | None = None
         self._excerpt: str | None = None
@@ -50,7 +52,9 @@ class Pipeline:
             if self._closed:
                 raise RuntimeError("pipeline is closed")
         try:
-            store.save_chunk(self.meeting, chunk, lock=self._lock)  # encode and IO outside the lock
+            with self._save_lock:
+                self._submitted = max(self._submitted, chunk.index)
+                store.save_chunk(self.meeting, chunk, lock=self._lock)  # encode and IO outside _lock
         except Exception as e:
             with self._lock:
                 self._lost += 1
@@ -60,9 +64,13 @@ class Pipeline:
 
     def checkpoint(self, chunk: Chunk) -> None:
         """Save the chunk still being recorded, without transcribing it, so that a crash
-        loses seconds instead of minutes; `submit` replaces it. Never raises."""
+        loses seconds instead of minutes; `submit` replaces it. A snapshot
+        older than the submitted chunk is ignored. Never raises."""
         try:
-            store.save_chunk(self.meeting, chunk, lock=self._lock, status="open")
+            with self._save_lock:
+                if chunk.index <= self._submitted:
+                    return
+                store.save_chunk(self.meeting, chunk, lock=self._lock, status="open")
         except Exception as e:  # nothing is lost yet: the audio is still in memory
             with self._lock:
                 self._last_error = f"chunk {chunk.index} not saved yet: {type(e).__name__}: {e}"

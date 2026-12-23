@@ -1,3 +1,6 @@
+import sys
+import threading
+
 import numpy as np
 
 from whisperer.meeting.chunker import Chunker
@@ -131,6 +134,33 @@ def test_snapshot_is_the_open_chunk():
     assert (s.index, s.offset_s, s.duration_s) == (2, 2.0, 1.0)
     c.flush()
     assert got[1].index == 2 and np.array_equal(got[1].samples, s.samples)
+
+
+def test_channels_fed_from_two_threads():
+    got, errors = [], []
+    c = Chunker(got.append, min_s=5.0, max_s=5.0)
+
+    def run(channel, size):
+        try:
+            for i in range(0, 16000 * 20, size):
+                c.feed(channel, np.full(size, 0.1, np.float32), i / 16000)
+                c.snapshot()
+        except Exception as e:
+            errors.append(e)
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        threads = [threading.Thread(target=run, args=a) for a in (("mic", 512), ("system", 320))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        sys.setswitchinterval(interval)
+    c.flush()
+    assert not errors
+    assert [ch.index for ch in got] == [1, 2, 3, 4] and sum(len(ch.samples) for ch in got) == 16000 * 20
 
 
 def test_chunk_carries_both_channels_levels():

@@ -17,7 +17,7 @@ import numpy as np
 
 from .. import config, credentials, devices, openrouter, permissions, sounds
 from ..config import resolve
-from . import capture, query, speakers, store, summary, voices
+from . import capture, labels, query, speakers, store, summary, voices
 from . import cleanup as tcleanup
 from .chunker import Chunker
 from .pipeline import Pipeline
@@ -131,6 +131,7 @@ def _summarize(meeting: Meeting, transcript: str, *, summary_model: str, summary
         meeting.title = title
     config._write_atomic(meeting.summary_path(), text if text.endswith("\n") else text + "\n")
     meeting.summary_status = "ok"
+    meeting.summary_model = summary_model
     meeting.cost_summary += openrouter.usage_cost(usage or {}) or 0.0
     return True
 
@@ -150,35 +151,13 @@ def _clean(meeting: Meeting, transcript: str, *, cleanup_model: str, cleanup_ins
             "(retry with `whisperer meetings clean N`)")
         return None
     config._write_atomic(meeting.transcript_path(), res.text)
+    meeting.cleanup_model = cleanup_model
     if res.kept:
         meeting.cleanup_status = f"partial: {res.kept} of {res.turns} turns kept as transcribed ({res.problem})"
         out(f"transcript cleanup: {res.kept} of {res.turns} turns kept as transcribed ({res.problem})")
     else:
         meeting.cleanup_status = "ok"
     return res.text
-
-
-def _render(meeting: Meeting) -> str:
-    """transcript.md (uncleaned) from the chunks in meta and the stored speaker map."""
-    segs = {c.index: [openrouter.Segment(d["start"], d["end"], d["speaker"], d["text"]) for d in c.segments]
-            for c in meeting.chunks if c.status == "done"}
-    mapping = {}
-    for c, ss in segs.items():
-        for seg in ss:
-            mapping[(c, seg.speaker)] = meeting.speakers.get(f"c{c}:{seg.speaker}", f"Speaker c{c}-{seg.speaker}")
-    offsets = {c.index: c.offset_s for c in meeting.chunks}
-    gaps = [(c.offset_s, c.duration_s, c.index) for c in meeting.chunks if c.status != "done"]
-    return speakers.render(segs, mapping, offsets, gaps, meeting.you)
-
-
-def _sides(meeting: Meeting) -> dict[tuple[int, int], str]:
-    return {(c.index, int(s)): side for c in meeting.chunks for s, side in c.sides.items()}
-
-
-def _keep_you(before: dict[str, str], you: list[str], after: dict[str, str]) -> list[str]:
-    """The user's choice after the speakers were numbered again: the labels that now cover
-    the same (chunk, speaker) pairs."""
-    return sorted({after[pair] for pair, who in before.items() if who in you and pair in after})
 
 
 def finalize(
@@ -225,9 +204,8 @@ def finalize(
         if c.status != "done":
             ok = False
             out(f"chunk {c.index} ({_clock(c.offset_s)}) is missing from the transcript: {c.error or c.status}")
-    segs = {c.index: [openrouter.Segment(d["start"], d["end"], d["speaker"], d["text"]) for d in c.segments]
-            for c in meeting.chunks if c.status == "done"}
-    sides = _sides(meeting)
+    segs = labels.segments(meeting)
+    sides = labels.sides(meeting)
     try:
         found, cost = voices.match(segs, lambda index: store.chunk_samples(meeting, index), sides=sides,
                                    model=model, data_policy=data_policy, api_key=api_key)
@@ -241,14 +219,14 @@ def finalize(
     if not merged:
         out("speaker merge failed; kept per-chunk labels")
     before, meeting.speakers = meeting.speakers, {f"c{c}:{s}": who for (c, s), who in mapping.items()}
-    if meeting.you is not None:
-        meeting.you = _keep_you(before, meeting.you, meeting.speakers)
-    elif label_you and merged and (who := speakers.find_you(segs, mapping, sides)):
+    labels.carry_over(meeting, before)
+    if meeting.you is None and label_you and merged and (who := speakers.find_you(segs, mapping, sides)):
         meeting.you = [who]
         out(f'labelled {who} "You": the only voice on your microphone '
             f"(if that's wrong: `whisperer meetings you {meeting.id} none`)")
-    transcript = _render(meeting)
+    transcript = labels.render(meeting)
     config._write_atomic(meeting.transcript_path(), transcript)
+    meeting.cleanup_model = meeting.cleanup_status = None
     if any(segs.values()):
         if cleanup_model:
             transcript = _clean(meeting, transcript, cleanup_model=cleanup_model,
@@ -624,7 +602,8 @@ HELP = {
 HELP_LONG = {
     "start": "Records your microphone and the system audio until Ctrl-C, transcribing with speaker labels "
              "in chunks as it goes. When you stop it merges speakers, writes transcript.md (LLM-cleaned) "
-             "and summary.md. Costs one STT request per chunk plus the speaker-merge, cleanup and summary calls.",
+             "and summary.md. Costs one STT request per chunk plus the speaker-merge, cleanup and summary calls. "
+             "FaceTime calls: only your side is recorded, because macOS doesn't pass on their audio.",
     "list": "Lists recorded meetings with their number N, date, length, total cost and title or first summary line. "
             "Use N with the other actions. `--since WHEN` shows only meetings started since WHEN: a relative "
             "duration like 7d, 24h or 30m, or a date YYYY-MM-DD. Numbers stay the same as in the full list. "
@@ -823,7 +802,8 @@ def cmd_meetings(args: argparse.Namespace, *, out=print, pipeline_factory=Pipeli
         return 0
     if action == "you" and not getattr(args, "speaker", None):
         for who, quote in _voices(meeting):
-            out(f"{who}{' (You)' if who in (meeting.you or []) else ''}: {quote}")
+            name = labels.shown(meeting, who)
+            out(f"{who}{f' ({name})' if name != who else ''}: {quote}")
         return 0
     if store.busy(meeting):
         return _in_use(meeting, args.n, out)
@@ -861,23 +841,14 @@ def _confirm_delete(meeting: Meeting, ask) -> bool:
 
 def _on_mic(meeting: Meeting) -> list[tuple[str, str]]:
     """The speakers who used the microphone, each with a quote."""
-    who = {meeting.speakers.get(f"c{c}:{s}") for (c, s), side in _sides(meeting).items() if side == "mic"}
+    who = {meeting.speakers.get(f"c{c}:{s}") for (c, s), side in labels.sides(meeting).items() if side == "mic"}
     return [(name, quote) for name, quote in _voices(meeting) if name in who]
 
 
 def _voices(meeting: Meeting) -> list[tuple[str, str]]:
     """Each speaker's label and the longest thing they said, to recognise them by."""
-    best: dict[str, str] = {}
-    for c in meeting.chunks:
-        for d in c.segments:
-            who = meeting.speakers.get(f"c{c.index}:{d['speaker']}")
-            if who and len(d["text"]) > len(best.get(who, "")):
-                best[who] = d["text"]
-    return [(who, f'"{t if len(t) <= 100 else t[:99] + "…"}"')
-            for who, t in sorted(best.items(), key=lambda b: [int(x) for x in re.findall(r"\d+", b[0])])]
-
-
-_HEADER = re.compile(r"^\*\*[^*\n]+\*\* \(\d[\d:]*\)", re.M)
+    said = [(v.label, v.samples[0][1]) for v in labels.voices(meeting, samples=1)]
+    return [(who, f'"{t if len(t) <= 100 else t[:99] + "…"}"') for who, t in said]
 
 
 def _set_you(meeting: Meeting, words: list[str], out) -> bool:
@@ -888,15 +859,8 @@ def _set_you(meeting: Meeting, words: list[str], out) -> bool:
     if wanted != ["none"] and len(you) != len(set(wanted)):
         out(f"no such speaker; choose from {', '.join(sorted(known))}, or none")
         return False
-    meeting.you = you
-    headers = _HEADER.findall(_render(meeting))
-    text = meeting.transcript_path().read_text(encoding="utf-8")
-    if len(_HEADER.findall(text)) != len(headers):
+    if not labels.assign(meeting, you=you, names=meeting.names):
         out("transcript.md has been edited, so its labels stay; `whisperer meetings clean N` writes it again")
-    else:
-        it = iter(headers)
-        config._write_atomic(meeting.transcript_path(), _HEADER.sub(lambda _: next(it), text))
-    store.save_meta(meeting)
     return True
 
 
@@ -930,7 +894,7 @@ def _change(action: str, meeting: Meeting, n: str, *, out, pipeline_factory, rec
         if not any(c.status == "done" and c.segments for c in meeting.chunks):
             out(f"{meeting.id} has no transcribed speech to clean; run `whisperer meetings finalize {n}`")
             return 1
-        done = _clean(meeting, _render(meeting), cleanup_model=cfg["cleanup_model"],
+        done = _clean(meeting, labels.render(meeting), cleanup_model=cfg["cleanup_model"],
                       cleanup_instructions=cfg["cleanup_instructions"],
                       cleanup_reasoning=cfg["cleanup_reasoning"], cleanup_routing=cfg["cleanup_routing"],
                       keyterms=cfg["keyterms"], data_policy=cfg["data_policy"],

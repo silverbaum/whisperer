@@ -63,8 +63,10 @@ class Meeting:
     speakers: dict[str, str] = field(default_factory=dict)
     cleanup_status: str | None = None  # None / "ok" / "partial: reason" / "failed: reason"
     cost_cleanup: float = 0.0
+    cleanup_model: str | None = None  # what cleaned transcript.md; None: not cleaned, or not recorded
     # The "Speaker N" labels shown as "You". None: not known; []: the user said none of them.
     you: list[str] | None = None
+    names: dict[str, str] = field(default_factory=dict)  # {"Speaker N": name the user gave}
 
     def chunk_path(self, index: int) -> Path:
         return self.path / "chunks" / f"{index:04d}.flac"

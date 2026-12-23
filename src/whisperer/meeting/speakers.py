@@ -153,16 +153,22 @@ def stamp(seconds: float) -> str:
     return f"{h}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
 
 
+def shown(label: str, you: list[str] | None = None, names: dict[str, str] | None = None) -> str:
+    return YOU if label in (you or ()) else (names or {}).get(label, label)
+
+
 def render(
     chunks: dict[int, list[Segment]],
     mapping: dict[tuple[int, int], str],
     offsets: dict[int, float] | None = None,
     gaps: list[tuple[float, float, int]] | None = None,
     you: list[str] | None = None,
+    names: dict[str, str] | None = None,
 ) -> str:
     """Markdown transcript; consecutive segments by one speaker form one paragraph.
     `gaps` are (offset_s, duration_s, chunk index) of chunks that have no transcript;
-    each becomes a note in time order. Speakers in `you` are shown as "You"."""
+    each becomes a note in time order. Speakers in `you` are shown as "You", others by their
+    name in `names` if they have one."""
     lines = ["# Meeting transcript", ""]
     last: str | None = None
     gap_at = {i: (off, dur) for off, dur, i in gaps or []}
@@ -179,6 +185,6 @@ def render(
             if who == last:
                 lines[-1] += " " + seg.text
             else:
-                lines.append(f"**{YOU if who in (you or ()) else who}** ({stamp(offset + seg.start)}) {seg.text}")
+                lines.append(f"**{shown(who, you, names)}** ({stamp(offset + seg.start)}) {seg.text}")
                 last = who
     return "\n".join(lines) + "\n"

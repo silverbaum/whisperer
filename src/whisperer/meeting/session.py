@@ -24,6 +24,19 @@ def command(device: str | None) -> list[str]:
             *(["-d", device] if device else [])]
 
 
+def summarize(meeting_id: str) -> tuple[bool, str]:
+    """Write a meeting's summary again, in a process that outlives the front end. Blocks;
+    returns whether it worked and the last thing it said."""
+    try:
+        r = subprocess.run([sys.executable, "-P", "-m", "whisperer", "meetings", "summarize", meeting_id],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           encoding="utf-8", errors="replace", start_new_session=True)
+    except OSError as e:
+        return False, str(e)
+    lines = r.stdout.strip().splitlines()
+    return r.returncode == 0, lines[-1] if lines else f"exit {r.returncode}"
+
+
 class MeetingSession:
     """`on_event` gets the child's events as dicts, on a reader thread, and at the very end
     {"event": "exited", "code", "finished": whether a meeting was saved, "detail": its last words}."""

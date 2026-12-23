@@ -26,12 +26,13 @@ from ..history import Entry, History
 from ..engine import (Dictation, Engine, Event, Notice, Phase, PhaseChanged, RecordingStarted,
                       RecordingStopped, Settings)
 from .fulltext import FullTextScreen, RecleanResult
+from ..meeting import session
 from ..meeting.session import MeetingSession
 from .keyterms import KeytermsScreen
-from .meetings import MeetingsScreen, MeetingView, open_path
+from .meetings import MeetingDetails, MeetingsScreen, MeetingView, open_path
 from .onboarding import OnboardingScreen
 from .pickers import DEFAULT_ID, MicPicker, ModelPicker
-from .settings import MEETING_KEYS, SettingsScreen
+from .settings import SettingsScreen
 from .widgets import SettingRow, StateView, pretty_hotkey
 
 
@@ -151,6 +152,7 @@ class WhispererApp(App):
             lambda: permissions.missing(only=[p.key for p in self.missing] or None))
         self._request_permission = request_permission or (lambda key: permissions.request(key))
         self._meeting_factory = meeting_factory
+        self._summarize_meeting = session.summarize
         self._open_path = open_path
         self.meeting: MeetingSession | None = None
         self._meeting_note = ""  # the meeting process's last message, to not repeat it
@@ -552,7 +554,7 @@ class WhispererApp(App):
             self._meeting_note = event["text"]
             self.notify(event["text"], title="Meeting", timeout=8, markup=False)
         elif kind == "finished":
-            more = (f" To label your own turns: whisperer meetings you {event['id']}" if event.get("you_open") else "")
+            more = (" To name the speakers: h, enter, s." if event.get("you_open") else "")
             self.notify(f"{event['name']} is saved; h shows the meetings.{more}", title="Meeting",
                         timeout=15 if more else 6, markup=False)
         elif kind == "exited":
@@ -561,9 +563,29 @@ class WhispererApp(App):
                 self.notify(event["detail"] or f"the recorder stopped (exit {event['code']})", title="Meeting",
                             severity="error", timeout=12, markup=False)
         if kind in ("started", "finishing", "finished", "exited"):
-            for screen in self.screen_stack:
-                if isinstance(screen, MeetingsScreen) and screen.is_mounted:
-                    screen.reload()
+            self.reload_meetings()
+
+    def reload_meetings(self) -> None:
+        for screen in self.screen_stack:
+            if isinstance(screen, (MeetingsScreen, MeetingDetails)) and screen.is_mounted:
+                screen.reload()
+
+    def rewrite_summary(self, meeting_id: str, name: str) -> None:
+        """Summarize a meeting again in the background, e.g. after its speakers got names."""
+        def done(ok: bool, said: str) -> None:
+            self.reload_meetings()
+            self.notify(f"{name}: the summary is rewritten" if ok else f"{name}: {said}", title="Meeting",
+                        severity="information" if ok else "error", timeout=6 if ok else 12, markup=False)
+
+        def work() -> None:
+            result = self._summarize_meeting(meeting_id)
+            try:
+                self.call_from_thread(done, *result)
+            except RuntimeError:  # the dashboard was closed meanwhile
+                pass
+        self.notify("Rewriting the summary…", title="Meeting", timeout=4)
+        # A daemon thread, not a worker: quitting must not wait for the model.
+        threading.Thread(target=work, daemon=True, name="whisperer-meeting-summary").start()
 
     def action_meetings(self) -> None:
         self.push_screen(MeetingsScreen(self._copy_text, lambda path, **kw: self._open_path(path, **kw)))
@@ -675,6 +697,13 @@ class WhispererApp(App):
             self._apply("use_keyterms", result.enabled, f"Key terms {'on' if result.enabled else 'off'}")
         if result.file_changed:
             self.reload_keyterms()
+
+    def meeting_settings_edited(self, changes: dict) -> None:
+        """Save the meeting settings immediately; the meeting process reads them from config.toml."""
+        warnings = [w for k, v in changes.items() if (w := self._persist(k, v))]
+        self.notify("Meeting settings saved", timeout=3)
+        for w in warnings:
+            self.notify(w, severity="warning", timeout=8)
 
     def guide_edited(self, result) -> None:
         """Apply a GuideResult immediately (like keyterms_edited)."""
@@ -810,7 +839,7 @@ class WhispererApp(App):
         def chosen(changes: dict | None) -> None:
             if not changes:
                 return
-            old = {k: getattr(self.settings, k) for k in changes if k not in MEETING_KEYS}
+            old = {k: getattr(self.settings, k) for k in changes}
             for k in old:
                 setattr(self.settings, k, changes[k])
             if {"hotkey", "mode"} & changes.keys() and self.engine is not None:

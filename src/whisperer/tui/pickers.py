@@ -69,8 +69,10 @@ class ModelPicker(Picker):
     the first choice is no model of its own, returned as FOLLOW_ID."""
 
     def __init__(self, kind: catalog.Kind, current: str | None,
-                 fetch: Callable = catalog.fetch_models, follow: str | None = None) -> None:
-        what = "transcription" if kind == "stt" else "cleanup"
+                 fetch: Callable = catalog.fetch_models, follow: str | None = None,
+                 what: str | None = None) -> None:
+        self.tested = "tested by us" if what is None else f"tested by us for cleanup, not for the {what}"
+        what = what or ("transcription" if kind == "stt" else "cleanup")
         super().__init__(f"Choose the {what} model", "loading models from OpenRouter…", searchable=True)
         self.kind, self.current, self.fetch = kind, current, fetch
         self.follow = follow
@@ -90,7 +92,7 @@ class ModelPicker(Picker):
         note = {"live": "", "cache": " (cached list)", "stale cache": " (offline: last saved list)",
                 "offline": " (offline: shortlist only)"}[source]
         self.query_one("#hint", Label).update(
-            f"★ = tested by us · ● = in use · prices per hour of audio or per million tokens{note}")
+            f"★ = {self.tested} · ● = in use · prices per hour of audio or per million tokens{note}")
         self._show(self.query_one("#search", Input).value)
 
     @on(Input.Changed, "#search")
