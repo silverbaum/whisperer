@@ -142,6 +142,23 @@ def test_update_reports_uv_failure(tool, capsys):
     assert "network down" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("what", ["recording", "finalize"])
+def test_update_waits_for_a_running_meeting(tool, capsys, what):
+    import datetime
+
+    from whisperer.meeting import store
+
+    m = store.create(datetime.datetime(2026, 12, 21, 10), title=None, model="m", summary_model="s")
+    held = cli._lock("meeting.lock") if what == "recording" else store.acquire(m)
+    try:
+        assert cli.main(["update"]) == 1
+        assert "meeting" in capsys.readouterr().err
+        assert [cmd[0] for cmd in tool.ran] == ["git"]  # nothing installed
+    finally:
+        held.close()
+    assert cli.main(["update"]) == 0
+
+
 @pytest.mark.parametrize("prefix, url, advice", [
     ("/Users/x/code/whisperer/.venv", URL, "git pull && uv sync"),  # source checkout
     ("/Users/x/.local/share/uv/tools/whisperer", None, "local folder"),  # uv tool install ./whisperer

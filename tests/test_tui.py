@@ -599,7 +599,7 @@ async def run_update(monkeypatch, check, install=None, close_early=False):
     monkeypatch.setattr(update, "install", fake_install)
     app, _, _ = make_app()
     monkeypatch.setattr(app, "notify", lambda msg, **kw: notes.append((kw.get("severity"), msg)))
-    async with app.run_test(size=(110, 50)) as pilot:
+    async with app.run_test(size=(110, 64)) as pilot:
         await pilot.press("s")
         await pilot.pause()
         await pilot.click("#check-updates")

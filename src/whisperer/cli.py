@@ -105,13 +105,12 @@ def watch_keys(on_key) -> "callable":
     return lambda: termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
 
-def single_instance_lock():
-    """Hold an exclusive lock for as long as the returned file stays open, or
-    return None if another whisperer already holds it (two hotkey listeners
-    would record and paste everything twice)."""
+def _lock(name: str):
+    """Hold an exclusive lock on CACHE_DIR/name for as long as the returned file
+    stays open, or return None if someone else already holds it."""
     import fcntl
 
-    path = config.CACHE_DIR / "run.lock"
+    path = config.CACHE_DIR / name
     path.parent.mkdir(parents=True, exist_ok=True)
     f = open(path, "a+")
     try:
@@ -123,6 +122,11 @@ def single_instance_lock():
     f.write(str(os.getpid()))
     f.flush()
     return f
+
+
+def single_instance_lock():
+    """The `run.lock` lock: two hotkey listeners would record and paste everything twice."""
+    return _lock("run.lock")
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -383,6 +387,23 @@ def cmd_models(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_meetings(args: argparse.Namespace) -> int:
+    from .meeting.cli import cmd_meetings as run
+
+    return run(args)
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    if args.mcp_action == "install":
+        from .meeting import mcp_install
+
+        return mcp_install.install(args.mcp_targets)
+    from .meeting.mcp import serve
+
+    serve(sys.stdin, sys.stdout)
+    return 0
+
+
 def cmd_history(args: argparse.Namespace) -> int:
     from datetime import date
 
@@ -628,6 +649,54 @@ def build_parser() -> argparse.ArgumentParser:
                     help="median and p95 time per stage, model and provider, and the cleanup fallback rate")
     hs.set_defaults(func=cmd_history)
 
+    mcp = sub.add_parser("mcp", help="run the read-only meetings MCP server on stdio, or `mcp install` it in Claude",
+                         description="Without an action, serve the read-only meetings MCP server on stdio. "
+                                     "`whisperer mcp install [claude] [desktop]` registers it with Claude Code "
+                                     "(user scope; the default) and/or Claude Desktop.")
+    mcp.add_argument("mcp_action", nargs="?", choices=("install",), help="install: register the server with Claude")
+    mcp.add_argument("mcp_targets", nargs="*", choices=("claude", "desktop"), metavar="TARGET",
+                     help="claude (Claude Code, default) and/or desktop (Claude Desktop)")
+    mcp.set_defaults(func=cmd_mcp)
+
+    mts = sub.add_parser("meetings", help="record, list, read, re-run or delete meetings",
+                         description="Without an action, list recorded meetings.")
+    mts.set_defaults(func=cmd_meetings, n=None, title=None)
+    mts_sub = mts.add_subparsers(dest="action", metavar="ACTION", title="actions")
+    mts.set_defaults(action="list")  # after the subparsers: argparse would otherwise reset dest to None
+    mst = mts_sub.add_parser("start", help="record microphone + system audio, then write transcript and summary "
+                                           "(Ctrl-C stops)")
+    mst.add_argument("--title", help="a title for this meeting")
+    mst.add_argument("-d", "--device", default=None, help="microphone for this meeting (default: the one set for whisperer)")
+    mst.add_argument("--events", action="store_true",
+                     help="for front ends: print JSON events, stop on \"stop\" or end of file on stdin")
+    msl = mts_sub.add_parser("list", help="list meetings: number, date, length, cost, title (default)")
+    msl.add_argument("--since", metavar="WHEN",
+                     help="only meetings started since WHEN: 7d, 24h, 30m or YYYY-MM-DD")
+    msh = mts_sub.add_parser("show", help="print transcript turns for a meeting, optionally from a point in the call")
+    msh.add_argument("n", nargs="?", help="meeting number from the list, its id, or `latest`")
+    msh.add_argument("--from", dest="from_", metavar="TIME", help="start offset into the call: M:SS or H:MM:SS")
+    msh.add_argument("--to", dest="to_", metavar="TIME", help="end offset into the call: M:SS or H:MM:SS")
+    msh.add_argument("--speaker", metavar="NAME", help="only turns by this speaker (case-insensitive)")
+    mse = mts_sub.add_parser("search", help="search across meetings' transcripts and summaries")
+    mse.add_argument("query", nargs="+", help="words to search for (all must match)")
+    mse.add_argument("--since", metavar="WHEN", help="only meetings started since WHEN: 7d, 24h, 30m or YYYY-MM-DD")
+    mse.add_argument("--limit", type=int, default=10, metavar="N", help="most matches to show (default 10)")
+    for name, text in (("summary", "print the summary"),
+                       ("transcript", "print the transcript"),
+                       ("clean", "redo the LLM cleanup of the transcript"),
+                       ("summarize", "redo the summary from the existing transcript"),
+                       ("finalize", "retry failed chunks, then redo transcript, cleanup and summary"),
+                       ("delete", "delete the meeting folder, audio included")):
+        act = mts_sub.add_parser(name, help=f"{text}: N is the meeting number from the list")
+        act.add_argument("n", nargs="?", help="meeting number from the list (or its id)")
+        if name == "delete":
+            act.add_argument("-y", "--yes", action="store_true", help="delete without asking")
+    myo = mts_sub.add_parser("you", help="say which speaker is you, or `none`; without SPEAKER, show the choices")
+    myo.add_argument("n", nargs="?", help="meeting number from the list (or its id)")
+    myo.add_argument("speaker", nargs="*", metavar="SPEAKER", help='e.g. 2 or "Speaker 2" (several: 1 3), or none')
+    mhp = mts_sub.add_parser("help", help="explain what each action does: `meetings help finalize`")
+    mhp.add_argument("n", nargs="?", metavar="ACTION", help="the action to explain (default: all)")
+
     ky = sub.add_parser("key", help="set, check or remove the OpenRouter API key (macOS Keychain)")
     ky.add_argument("action", nargs="?", choices=["status", "set", "delete"], default="status")
     ky.set_defaults(func=cmd_key)
@@ -643,7 +712,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-COMMANDS = {"run", "transcribe", "record", "bench", "devices", "config", "models", "key", "history", "setup", "update", "keyterms"}
+COMMANDS = {"run", "transcribe", "record", "bench", "devices", "config", "models", "key", "history", "setup", "update", "keyterms", "meetings", "mcp"}
 
 
 def main(argv: list[str] | None = None) -> int:

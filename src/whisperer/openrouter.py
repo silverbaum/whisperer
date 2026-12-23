@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import json
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -99,6 +101,10 @@ def client() -> httpx.Client:
 
 def _send(url: str, **kwargs) -> httpx.Response:
     return client().post(url, **kwargs)
+
+
+def _get(url: str, **kwargs) -> httpx.Response:
+    return client().get(url, **kwargs)
 
 
 def post_with_retry(url: str, *, retries: int = 2, base_delay: float = 0.6,
@@ -225,3 +231,219 @@ def clean(text: str) -> str:
     text = EVENT_TAG.sub(" ", _SPECIAL_TOKEN.sub(" ", text))
     text = re.sub(r"\s+", " ", text)
     return re.sub(r"\s+([.,!?;:])", r"\1", text).strip()
+
+
+@dataclass
+class Segment:
+    start: float
+    end: float
+    speaker: int
+    text: str
+
+
+@dataclass
+class DiarizedResult:
+    segments: list[Segment]
+    usage: dict = field(default_factory=dict)
+    dropped_keyterms: bool = False  # provider rejected keyterms; retried without
+
+
+def _post_diarized(data: dict, audio: bytes, audio_format: str, key: str, timeout: float,
+                   data_policy: str) -> dict:
+    from .audio import API_FORMAT
+
+    api_format = API_FORMAT.get(audio_format, "wav")  # opus/vorbis ride in Ogg
+    mime = {"flac": "audio/flac", "ogg": "audio/ogg"}.get(api_format, "audio/wav")
+    try:
+        resp = post_with_retry(
+            API_URL,
+            data=data,
+            files={"file": ("audio." + api_format, audio, mime)},
+            headers={"Authorization": f"Bearer {key}", "X-Title": "whisperer"},
+            timeout=timeout,
+        )
+    except httpx.HTTPError as e:
+        raise TranscriptionError(f"request failed: {e}") from e
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if resp.status_code != 200:
+        err = body.get("error") if isinstance(body, dict) else None
+        msg = err.get("message") if isinstance(err, dict) else None
+        raise TranscriptionError(
+            f"HTTP {resp.status_code}: {explain(str(msg or resp.text[:500]), data_policy)}", resp.status_code)
+    if not isinstance(body, dict):
+        raise TranscriptionError(f"unexpected response: {resp.text[:500]}")
+    return body
+
+
+_warned_no_speaker = False
+
+
+def transcribe_diarized(
+    audio: bytes,
+    *,
+    model: str,
+    audio_format: str = "flac",
+    language: str | None = None,
+    keyterms: list[str] | None = None,
+    data_policy: str = DEFAULT_DATA_POLICY,
+    api_key: str | None = None,
+    timeout: float = 180.0,
+) -> DiarizedResult:
+    """Transcribe with speaker diarization (multipart, verbose_json). Like
+    transcribe_full, a 400 with keyterms retries once without them."""
+    from .credentials import get_api_key
+
+    key = api_key or get_api_key()
+    if not key:
+        raise TranscriptionError("no OpenRouter API key: run `whisperer key set`")
+
+    model, provider = split_provider(model)
+    data = {"model": model, "response_format": "verbose_json", "diarize": "true"}
+    if language:
+        data["language"] = language
+    if prefs := provider_body(pin(provider) if provider else None, data_policy):
+        data["provider"] = json.dumps(prefs)
+    dropped = False
+    try:  # one form field per key term: a JSON list counts as a single term, refused over 100 characters
+        body = _post_diarized({**data, **({"keyterms": keyterms} if keyterms else {})},
+                              audio, audio_format, key, timeout, data_policy)
+    except TranscriptionError as e:
+        if not keyterms or e.status != 400:
+            raise
+        body = _post_diarized(data, audio, audio_format, key, timeout, data_policy)
+        dropped = True
+    segments = []
+    raw_segments = [s for s in body.get("segments") or [] if isinstance(s, dict)]
+    global _warned_no_speaker
+    if raw_segments and not any("speaker" in s for s in raw_segments) and not _warned_no_speaker:
+        _warned_no_speaker = True  # once per run
+        print(f"whisperer: {model} returned segments without speaker labels; it did not diarize, "
+              "so everyone will show as one speaker", file=sys.stderr)
+    for s in body.get("segments") or []:
+        if not isinstance(s, dict):
+            raise TranscriptionError(f"malformed segment in response: {str(s)[:200]}")
+        text = clean(str(s.get("text") or ""))
+        if not text:
+            continue
+        try:
+            segments.append(Segment(float(s.get("start") or 0), float(s.get("end") or 0),
+                                    int(s.get("speaker") or 0), text))
+        except (TypeError, ValueError) as e:
+            raise TranscriptionError(f"malformed segment in response ({e}): {str(s)[:200]}") from e
+    return DiarizedResult(segments, body.get("usage") or {}, dropped)
+
+
+def chat(
+    messages: list[dict],
+    *,
+    model: str,
+    data_policy: str = DEFAULT_DATA_POLICY,
+    reasoning: str | None = None,
+    preferences: dict | None = None,
+    timeout: float = 120.0,
+    api_key: str | None = None,
+) -> tuple[str, dict]:
+    """One chat completion; returns (reply text, usage). `model@provider` pins a provider and
+    wins over `preferences` (cleanup.ROUTING). `reasoning` is an effort or "off"."""
+    from .credentials import get_api_key
+
+    key = api_key or get_api_key()
+    if not key:
+        raise TranscriptionError("no OpenRouter API key: run `whisperer key set`")
+
+    model, provider = split_provider(model)
+    payload: dict = {"model": model, "messages": messages}
+    if prefs := provider_body(pin(provider) if provider else preferences, data_policy):
+        payload["provider"] = prefs
+    if reasoning:
+        payload["reasoning"] = {"enabled": False} if reasoning == "off" else {"effort": reasoning, "exclude": True}
+    try:
+        while True:
+            resp = post_with_retry(
+                f"{BASE_URL}/chat/completions",
+                json=payload,
+                headers={"Authorization": f"Bearer {key}", "X-Title": "whisperer"},
+                timeout=timeout,
+            )
+            if resp.status_code != 400 or "reasoning" not in payload or "reasoning" not in resp.text.lower():
+                break
+            del payload["reasoning"]  # the model rejects this setting (some can't turn it off)
+    except httpx.HTTPError as e:
+        raise TranscriptionError(f"request failed: {e}") from e
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if resp.status_code != 200:
+        err = body.get("error") if isinstance(body, dict) else None
+        msg = err.get("message") if isinstance(err, dict) else None
+        raise TranscriptionError(
+            f"HTTP {resp.status_code}: {explain(str(msg or resp.text[:500]), data_policy)}", resp.status_code)
+    try:
+        content = body["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        content = None
+    if not isinstance(content, str):
+        raise TranscriptionError(f"unexpected response: {resp.text[:500]}")
+    return content, (body.get("usage") or {})
+
+
+def _zdr_rows(api_key: str | None) -> list | None:
+    """The ZDR endpoint rows, or None when the list can't be fetched (never fatal)."""
+    from .credentials import get_api_key
+
+    key = api_key or get_api_key()
+    try:
+        resp = _get(f"{BASE_URL}/endpoints/zdr", headers={"Authorization": f"Bearer {key}"}, timeout=15.0)
+        if resp.status_code != 200:
+            return None
+        return resp.json().get("data") or []
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return None
+
+
+def summary_model_warning(model: str, data_policy: str, api_key: str | None = None) -> str | None:
+    """A warning (not a block) when `model` has no ZDR endpoint under `zdr`: the summary
+    call would then fail only after the meeting. None if fine or unknown."""
+    if data_policy != "zdr":
+        return None
+    rows = _zdr_rows(api_key)
+    if rows is None:
+        return None
+    base, _ = split_provider(model)
+    if any(isinstance(r, dict) and r.get("model_id") == base for r in rows):
+        return None
+    return (f"warning: {base} has no zero-data-retention endpoint (data_policy = zdr), so the summary "
+            "will probably fail; pick another meeting_summary_model or relax data_policy "
+            "(the transcript is kept either way, and `whisperer meetings summarize N` retries)")
+
+
+def meeting_model_problem(model: str, data_policy: str, api_key: str | None = None) -> str | None:
+    """Why `model` can't be used for meetings under `data_policy`, or None.
+    Only `zdr` is checked up front (the ZDR endpoint list says which endpoints
+    diarize); other policies fail lazily with the provider's 400. A metadata
+    hiccup never blocks recording."""
+    if data_policy != "zdr":
+        return None
+    rows = _zdr_rows(api_key)
+    if rows is None:
+        return None
+    base, pinned = split_provider(model)
+    mine = [r for r in rows if isinstance(r, dict) and r.get("model_id") == base]
+    if pinned:  # the pin means no other provider will ever serve it
+        want = pinned.lower()
+        on_pin = [r for r in mine if want in (str(r.get("provider_name") or "").lower(),
+                                              str(r.get("tag") or "").lower().split("/")[0])]
+        if any(r.get("supports_diarization") for r in on_pin):
+            return None
+        if mine:
+            return (f"{base}@{pinned} has no zero-data-retention endpoint that supports diarization "
+                    "(data_policy = zdr)")
+    if any(r.get("supports_diarization") for r in mine):
+        return None
+    if not mine:
+        return f"{base} has no zero-data-retention endpoint (data_policy = zdr); pick another meeting_model or relax data_policy"
+    return f"{base} has no zero-data-retention endpoint that supports diarization (data_policy = zdr)"

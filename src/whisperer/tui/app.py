@@ -26,10 +26,12 @@ from ..history import Entry, History
 from ..engine import (Dictation, Engine, Event, Notice, Phase, PhaseChanged, RecordingStarted,
                       RecordingStopped, Settings)
 from .fulltext import FullTextScreen, RecleanResult
+from ..meeting.session import MeetingSession
 from .keyterms import KeytermsScreen
+from .meetings import MeetingsScreen, MeetingView, open_path
 from .onboarding import OnboardingScreen
 from .pickers import DEFAULT_ID, MicPicker, ModelPicker
-from .settings import SettingsScreen
+from .settings import MEETING_KEYS, SettingsScreen
 from .widgets import SettingRow, StateView, pretty_hotkey
 
 
@@ -68,6 +70,14 @@ class _EngineEvent(Message):
         self.event = event
 
 
+class _MeetingEvent(Message):
+    """The same for the meeting process's reader thread."""
+
+    def __init__(self, event: dict) -> None:
+        super().__init__()
+        self.event = event
+
+
 class _DevicesChanged(Message):
     """Non-blocking bridge from CoreAudio's HAL thread onto Textual's message queue."""
 
@@ -86,14 +96,17 @@ class WhispererApp(App):
     #permissions { height: auto; padding: 0 1; background: $warning 15%; color: $warning; }
     """
     SESSION_HISTORY_CAP = 200
+    CONFIRM_S = 4.0  # seconds to press a key again for what can't be undone
     MIC_REFRESH_DEBOUNCE = 0.15  # seconds: coalesce macOS devices + default-input bursts
     BINDINGS = [
         Binding("escape", "stop", "Stop", show=False),  # the status line says so while busy
         Binding("m", "pick_model", "Model"),
         Binding("c", "toggle_cleanup", "Cleanup on/off"),
-        Binding("C", "pick_cleanup_model", "Cleanup model", key_display="shift+c"),
+        Binding("C", "pick_cleanup_model", "Cleanup model", key_display="shift+c", show=False),  # in the panel
         Binding("d", "pick_mic", "Mic"),
         Binding("k", "edit_keyterms", "Key terms", show=False),  # shown in the panel
+        Binding("M", "meeting", "Meeting", key_display="shift+m"),
+        Binding("h", "meetings", "Meetings"),
         Binding("s", "settings", "Settings"),
         Binding("/", "filter_history", "Filter", show=False),  # listed in the History title
         Binding("y", "copy", "Copy", show=False),
@@ -118,6 +131,7 @@ class WhispererApp(App):
                  reclean: Callable[[Entry], RecleanResult | tuple[str, str | None]] | None = None,
                  check_permissions: Callable[[], list] | None = None,
                  request_permission: Callable[[str], None] | None = None,
+                 meeting_factory: Callable[[Callable[[dict], None]], MeetingSession] = MeetingSession,
                  onboarding: bool = False,
                  onboarding_kwargs: dict | None = None) -> None:
         super().__init__()
@@ -136,6 +150,11 @@ class WhispererApp(App):
         self._check_permissions = check_permissions or (
             lambda: permissions.missing(only=[p.key for p in self.missing] or None))
         self._request_permission = request_permission or (lambda key: permissions.request(key))
+        self._meeting_factory = meeting_factory
+        self._open_path = open_path
+        self.meeting: MeetingSession | None = None
+        self._meeting_note = ""  # the meeting process's last message, to not repeat it
+        self._confirm: tuple[str, float] = ("", 0.0)
         self.missing: list = []
         self._permission_timer = None
         self._device_watcher = None
@@ -166,6 +185,7 @@ class WhispererApp(App):
             yield SettingRow(id="row-keyterms")
             yield SettingRow(id="row-hotkey")
         yield StateView(id="state")
+        yield MeetingView(level=lambda: self.meeting.level if self.meeting else 0.0, id="meeting")
         yield Label("History", id="history-title")
         filter_input = Input(placeholder="Filter history… (Esc clears)", id="history-filter")
         filter_input.can_focus = False
@@ -261,6 +281,8 @@ class WhispererApp(App):
         self._start_device_watcher()
 
     def on_unmount(self) -> None:
+        if self.meeting is not None:
+            self.meeting.close()  # it finishes the meeting on its own
         if self._mic_refresh_timer is not None:
             self._mic_refresh_timer.stop()
             self._mic_refresh_timer = None
@@ -470,6 +492,87 @@ class WhispererApp(App):
             severity = {"error": "error", "warn": "warning"}.get(event.level, "information")
             msg = event.message + (" (press shift+r to retry)" if event.retryable else "")
             self.notify(msg, severity=severity, timeout=8 if severity != "information" else 4)
+
+    # ------------------------------------------------------------ meetings
+
+    def _again(self, what: str, message: str) -> bool:
+        """True on the second press within CONFIRM_S; the first shows `message`."""
+        last, at = self._confirm
+        now = time.monotonic()
+        if last == what and now - at < self.CONFIRM_S:
+            self._confirm = ("", 0.0)
+            return True
+        self._confirm = (what, now)
+        self.notify(message, severity="warning", timeout=self.CONFIRM_S)
+        return False
+
+    def action_meeting(self) -> None:
+        """Start a meeting, or stop the one being recorded."""
+        state = self.meeting.state if self.meeting else "idle"
+        if state == "finishing":
+            self.notify("The last meeting is still being written", timeout=3)
+        elif state != "idle":
+            if self._again("stop", "Press shift+m again to stop the meeting"):
+                self.meeting.stop()
+                self.query_one(MeetingView).working("writing the meeting's transcript and summary…")
+        else:
+            if self.meeting is None:
+                self.meeting = self._meeting_factory(self._from_meeting)
+            self._meeting_note = ""
+            self.query_one(MeetingView).working("starting the meeting recorder…")
+            self.meeting.start(self.settings.device)
+
+    def _from_meeting(self, event: dict) -> None:
+        if not self.is_running:
+            return
+        if threading.get_ident() == self._thread_id:
+            self.handle_meeting_event(event)
+            return
+        try:
+            self.post_message(_MeetingEvent(event))
+        except RuntimeError:  # loop closed during shutdown
+            pass
+
+    @on(_MeetingEvent)
+    def _on_meeting_event(self, message: _MeetingEvent) -> None:
+        self.handle_meeting_event(message.event)
+
+    def handle_meeting_event(self, event: dict) -> None:
+        # The bar lives on the main screen, whichever screen is on top.
+        view = self.screen_stack[0].query_one(MeetingView)
+        kind = event["event"]
+        if kind == "started":
+            if self.meeting.state == "recording":  # not if it was stopped meanwhile
+                view.recording()
+        elif kind == "status":
+            view.excerpt, view.warning = event.get("excerpt"), event.get("warning")
+        elif kind == "finishing":
+            view.working("writing the meeting's transcript and summary…", reset_timer=False)
+        elif kind == "message":
+            self._meeting_note = event["text"]
+            self.notify(event["text"], title="Meeting", timeout=8, markup=False)
+        elif kind == "finished":
+            more = (f" To label your own turns: whisperer meetings you {event['id']}" if event.get("you_open") else "")
+            self.notify(f"{event['name']} is saved; h shows the meetings.{more}", title="Meeting",
+                        timeout=15 if more else 6, markup=False)
+        elif kind == "exited":
+            view.idle()
+            if not event["finished"] and event["detail"] != self._meeting_note:
+                self.notify(event["detail"] or f"the recorder stopped (exit {event['code']})", title="Meeting",
+                            severity="error", timeout=12, markup=False)
+        if kind in ("started", "finishing", "finished", "exited"):
+            for screen in self.screen_stack:
+                if isinstance(screen, MeetingsScreen) and screen.is_mounted:
+                    screen.reload()
+
+    def action_meetings(self) -> None:
+        self.push_screen(MeetingsScreen(self._copy_text, lambda path, **kw: self._open_path(path, **kw)))
+
+    async def action_quit(self) -> None:
+        if self.meeting is not None and self.meeting.state in ("starting", "recording") and not self._again(
+                "quit", "A meeting is being recorded. Quit again to stop it; it is then finished in the background"):
+            return
+        self.exit()
 
     # ------------------------------------------------------------ actions
 
@@ -707,9 +810,9 @@ class WhispererApp(App):
         def chosen(changes: dict | None) -> None:
             if not changes:
                 return
-            old = {k: getattr(self.settings, k) for k in changes}
-            for k, v in changes.items():
-                setattr(self.settings, k, v)
+            old = {k: getattr(self.settings, k) for k in changes if k not in MEETING_KEYS}
+            for k in old:
+                setattr(self.settings, k, changes[k])
             if {"hotkey", "mode"} & changes.keys() and self.engine is not None:
                 try:
                     self.engine.restart_listener()

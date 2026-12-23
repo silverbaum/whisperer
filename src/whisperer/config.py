@@ -38,7 +38,11 @@ class Option:
     default: object
     help: str
     choices: tuple[str, ...] | None = None  # allowed values for enum-like strings
+    bounds: tuple[int, int] | None = None  # inclusive (min, max) for ints
 
+
+DEFAULT_MEETING_MODEL = "microsoft/mai-transcribe-2.5"
+DEFAULT_MEETING_SUMMARY_MODEL = "anthropic/claude-sonnet-5.6"
 
 OPTIONS: dict[str, Option] = {
     "model": Option(str, DEFAULT_MODEL, "OpenRouter STT model used for dictation"),
@@ -74,6 +78,13 @@ OPTIONS: dict[str, Option] = {
     "history_size": Option(int, 200, "how many dictations to keep in history.jsonl; 0 = keep none"),
     "max_record_seconds": Option(int, 600, "auto-stop a recording after this many seconds (0 = no limit)"),
     "bench_models": Option(list, BENCH_MODELS, "models `whisperer bench` compares when no -m is given"),
+    "meeting_model": Option(str, DEFAULT_MEETING_MODEL, "diarizing transcription model for `whisperer meetings start`; append @provider to pin one"),
+    "meeting_summary_model": Option(str, DEFAULT_MEETING_SUMMARY_MODEL, "chat model that writes the meeting summary and action items; append @provider to pin one"),
+    "meeting_summary_instructions": Option(str, None, 'extra rules for the meeting summary, e.g. "list decisions first"'),
+    "meeting_cleanup": Option(bool, True, "tidy meeting transcripts with cleanup_model (separate from `cleanup`, which is for dictation)"),
+    "meeting_cleanup_model": Option(str, None, "chat model that tidies meeting transcripts; unset = cleanup_model"),
+    "meeting_label_you": Option(bool, True, 'label your own turns "You" when yours was clearly the only voice on the microphone during a call'),
+    "meeting_chunk_seconds": Option(int, 600, "longest audio chunk a meeting is transcribed in, in seconds (60-900); chunks are cut at a pause after 3 minutes, or after half of this if that is shorter", bounds=(60, 900)),
 }
 
 
@@ -112,6 +123,8 @@ def parse_value(key: str, raw: str):
             raise ValueError(f"{key} must be a whole number") from None
         if n < 0:
             raise ValueError(f"{key} can't be negative")
+        if (b := OPTIONS[key].bounds) and not b[0] <= n <= b[1]:
+            raise ValueError(f"{key} must be between {b[0]} and {b[1]}")
         return n
     if t is list:
         return [p.strip() for p in raw.split(",") if p.strip()]
@@ -128,6 +141,8 @@ def problem(key: str, value) -> str | None:
         return None
     if opt.type is int and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
         return "must be a whole number"
+    if opt.bounds and opt.type is int and not opt.bounds[0] <= value <= opt.bounds[1]:
+        return f"must be between {opt.bounds[0]} and {opt.bounds[1]}"
     if opt.type is not int and not isinstance(value, opt.type):
         return f"must be a {'list' if opt.type is list else opt.type.__name__}"
     if opt.choices and value not in opt.choices:

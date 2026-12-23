@@ -11,9 +11,14 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Input, Label, Select, Switch
 
 from .. import __version__
+from ..catalog import fetch_models
+from ..config import resolve
 from ..engine import Settings
 from .guide import GuideResult, GuideScreen
+from .pickers import FOLLOW_ID, ModelPicker
 
+MEETING_SWITCHES = ("meeting_cleanup", "meeting_label_you")
+MEETING_KEYS = (*MEETING_SWITCHES, "meeting_cleanup_model")
 REASONING = ["auto", "off", "minimal", "low", "medium", "high"]
 ROUTING_CHOICES = [("auto: OpenRouter decides", "auto"), ("quickest reply", "latency"),
                    ("cheapest", "price"), ("balanced: cheapest of the quick", "balanced")]
@@ -30,7 +35,7 @@ class SettingsScreen(ModalScreen):
         border: round $accent; background: $surface; padding: 0 2;
     }
     SettingsScreen .title { text-style: bold; margin: 1 0 0 0; }
-    SettingsScreen Grid { grid-size: 2; grid-columns: 22 1fr; grid-rows: 3; height: auto; }
+    SettingsScreen Grid { grid-size: 2; grid-columns: 25 1fr; grid-rows: 3; height: auto; }
     SettingsScreen Grid Label { padding: 1 0; }
     SettingsScreen Grid Button { width: 100%; content-align: left middle; text-align: left; padding: 0 2; }
     SettingsScreen .help { width: 100%; color: $text-muted; margin-top: 1; }
@@ -42,6 +47,9 @@ class SettingsScreen(ModalScreen):
     def __init__(self, settings: Settings) -> None:
         super().__init__()
         self.s = settings
+        # Not part of the dictation engine's Settings: the meeting process reads config.toml itself.
+        self.meeting = {k: resolve(k)[0] for k in MEETING_KEYS}
+        self._meeting_model: str | None = self.meeting["meeting_cleanup_model"]
 
     def compose(self) -> ComposeResult:
         s = self.s
@@ -82,6 +90,12 @@ class SettingsScreen(ModalScreen):
                 yield Label("Transcripts to keep")
                 yield Input(str(s.history_size), type="integer", placeholder="0 = don't save any",
                             id="history_size")
+                yield Label("Meetings: clean up")
+                yield Switch(self.meeting["meeting_cleanup"], id="meeting_cleanup")
+                yield Label("Meetings: cleanup model")
+                yield Button(self._meeting_model_label(), id="meeting_cleanup_model")
+                yield Label("Meetings: label You")
+                yield Switch(self.meeting["meeting_label_you"], id="meeting_label_you")
                 yield Label("Version")
                 yield Button(f"{__version__} · check for updates", id="check-updates")
             yield Label("Hotkey syntax: <ctrl>, <alt>, <cmd>, <shift>, <space>, <f13>, letters. "
@@ -108,6 +122,8 @@ class SettingsScreen(ModalScreen):
             "sounds": q("#sounds", Switch).value,
             "max_record_seconds": self._int_field("#max_record_seconds", self.s.max_record_seconds),
             "history_size": self._int_field("#history_size", self.s.history_size),
+            **{k: q(f"#{k}", Switch).value for k in MEETING_SWITCHES},
+            "meeting_cleanup_model": self._meeting_model,
         }
 
     def _keyterms_label(self) -> str:
@@ -124,6 +140,19 @@ class SettingsScreen(ModalScreen):
                 self.app.keyterms_edited(result)  # applied now, not on Settings save
             self.query_one("#edit-keyterms", Button).label = self._keyterms_label()
         self.app.push_screen(KeytermsScreen(enabled=self.s.use_keyterms), done)
+
+    def _meeting_model_label(self) -> str:
+        return f"{self._meeting_model or f'same as dictation ({self.s.cleanup_model})'} · change…"
+
+    @on(Button.Pressed, "#meeting_cleanup_model")
+    def _pick_meeting_model(self, event: Button.Pressed) -> None:
+        def chosen(model: str | None) -> None:
+            if model is not None:  # None: cancelled
+                self._meeting_model = None if model == FOLLOW_ID else model
+                event.button.label = self._meeting_model_label()
+        self.app.push_screen(ModelPicker("cleanup", self._meeting_model,
+                                         fetch=getattr(self.app, "_fetch_models", fetch_models),
+                                         follow=f"Same as dictation ({self.s.cleanup_model})"), chosen)
 
     def _guide_label(self) -> str:
         text = "your own text" if self.s.cleanup_guide_text else "built-in text"
@@ -188,7 +217,8 @@ class SettingsScreen(ModalScreen):
             return fallback
 
     def changes(self) -> dict:
-        return {k: v for k, v in self.values().items() if getattr(self.s, k) != v}
+        return {k: v for k, v in self.values().items()
+                if (self.meeting[k] if k in MEETING_KEYS else getattr(self.s, k)) != v}
 
     def action_cancel(self) -> None:
         self.dismiss(None)

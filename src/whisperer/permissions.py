@@ -34,6 +34,9 @@ PERMISSIONS = {
                                    "Privacy_ListenEvent"),
     "accessibility": Permission("accessibility", "Accessibility", "pasting", "Privacy_Accessibility"),
     "microphone": Permission("microphone", "Microphone", "recording", "Privacy_Microphone"),
+    # meeting-only: not in CHECKS, so dictation never asks for it
+    "screen_recording": Permission("screen_recording", "Screen & System Audio Recording", "meeting recording",
+                                   "Privacy_ScreenCapture"),
 }
 
 
@@ -189,6 +192,25 @@ def microphone() -> bool | None:
         return None
 
 
+def screen_recording(prompt: bool = False) -> bool | None:
+    """CGPreflightScreenCaptureAccess: whether this app may capture the screen and system audio.
+    With prompt=True macOS shows its dialog (first time only) and adds the host app to the list
+    in System Settings; without that the user may not find it there."""
+    if not IS_MAC:
+        return None
+    try:
+        cg = _framework("CoreGraphics")
+        if prompt:
+            cg.CGRequestScreenCaptureAccess.restype = ctypes.c_bool
+            cg.CGRequestScreenCaptureAccess.argtypes = []
+            cg.CGRequestScreenCaptureAccess()
+        cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool
+        cg.CGPreflightScreenCaptureAccess.argtypes = []
+        return bool(cg.CGPreflightScreenCaptureAccess())
+    except (OSError, AttributeError):
+        return None
+
+
 CHECKS = {"input_monitoring": input_monitoring, "accessibility": accessibility, "microphone": microphone}
 
 
@@ -204,6 +226,8 @@ def request(key: str) -> None:
         accessibility(prompt=True)
     elif key == "input_monitoring":
         input_monitoring(prompt=True)
+    elif key == "screen_recording":
+        screen_recording(prompt=True)
     open_settings(key)
 
 

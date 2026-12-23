@@ -51,7 +51,7 @@ Check: `whisperer --version`, `whisperer key` (key source and remaining credit),
 ```bash
 uv sync
 uv run whisperer          # dashboard (needs a TTY)
-uv run pytest -q          # ~175 tests, ~14 s, no network, no real Keychain/mic
+uv run pytest -q          # ~600 tests, ~35 s, no network, no real Keychain/mic
 ```
 
 Tests never touch the network, the Keychain, real permissions or the user's files:
@@ -78,7 +78,8 @@ tmp dir first. TUI tests use Textual's `run_test()` / Pilot (`make_app()` in
 | `history.py` | `~/.local/share/whisperer/history.jsonl` (0600) |
 | `bench.py` | WER/latency/cost comparison on recorded clips |
 | `plain.py`, `indicator.py` | plain-mode front end |
-| `tui/` | Textual app: `app.py` dashboard, `onboarding.py`, `settings.py`, `pickers.py`, `keyterms.py`, `guide.py`, `fulltext.py`, `widgets.py` |
+| `meeting/` | `whisperer meetings start`: `capture.py` (ScreenCaptureKit mic + system audio), `chunker.py`, `channels.py` (who is on the mic, who on the call), `pipeline.py` (diarized STT per chunk), `voices.py` (the same speaker across chunks, by voice), `speakers.py` (labels, render; matching by text as the fallback), `summary.py`, `cleanup.py` (transcript cleanup), `store.py` (meeting folders), `query.py` (read-only queries: list, transcript turns, notes, fuzzy search), `mcp.py` (stdio MCP server over `query`), `mcp_install.py` (register with Claude), `session.py` (UI-free: run a meeting in a child process, for the dashboard), `cli.py` (`Runner`, `finalize`, `meetings`) |
+| `tui/` | Textual app: `app.py` dashboard, `onboarding.py`, `settings.py`, `pickers.py`, `keyterms.py`, `guide.py`, `fulltext.py`, `meetings.py` (recording bar, list, details), `widgets.py` |
 
 User files: `~/.config/whisperer/config.toml`, `~/.config/whisperer/keyterms.txt`,
 `~/.local/share/whisperer/history.jsonl`, `~/.cache/whisperer/`.
@@ -298,6 +299,85 @@ and cost, trimmed to `history_size`. Since Dec 2026 also timings in seconds (`qu
 `whisperer history [-n N] [--raw] [--clear] [--path] [--stats]`; `--stats` prints median
 and p95 per stage, per model/provider, and the cleanup fallback rate. The dashboard shows
 "last $x in 1.4s" and the details view (v) the per-stage breakdown.
+
+**Meetings** (`meeting/`; macOS 15+). `whisperer meetings start` captures mic + system audio with
+ScreenCaptureKit; Screen Recording is a meeting-only permission (`permissions.PERMISSIONS["screen_recording"]`,
+not in `permissions.missing()`, so dictation never asks). `meeting.lock` (via `cli._lock`) allows one meeting at a
+time. Gotchas of the SCK recipe: the content filter must be display-scoped (a main-display
+filter, no windows); the sample-handler queue is `None` (buffers then arrive on the main run
+loop, which `capture.pump()` runs); capture is asked for 16 kHz mono, and when SCK delivers
+48 kHz it is resampled. The chunker mixes the two streams and cuts at a quiet stretch (under -50 dBFS or 6 dB over the noise floor) after
+3 minutes (`MIN_CHUNK_S`; half of `meeting_chunk_seconds` if shorter, so there is time to find a pause)
+or at `meeting_chunk_seconds`, so a chunk stays under the 25 MB multipart cap (mono 16 kHz
+FLAC). Layout: `DATA_DIR/meetings/<id>/{meta.json, chunks/NNNN.flac, transcript.raw.md,
+transcript.md, summary.md}`; `meta.json` lists each chunk (status, error, and its diarized
+segments once done) and the stored speaker map (`"c1:0": "Speaker 1"`). A chunk is entered
+in meta as `pending` before its part is written. `meetings finalize N` re-transcribes only
+chunks that are not `done`, from their part on disk (a missing or unreadable part stays
+`failed` with the reason), then merges speakers, rewrites `transcript.md` and the summary;
+`summarize N` redoes only the summary. The chunk still being recorded is saved every 20 s as `open`
+(`Pipeline.checkpoint`), which `finalize` treats like any unfinished chunk, so a crash loses seconds.
+SIGTERM and SIGHUP stop the recording and finish the meeting (after SIGHUP the std streams go to
+/dev/null: printing to a closed terminal raises). `store.acquire(meeting)` locks `<id>/.lock` for whoever
+records or changes a meeting, `store.busy` probes it; `update.install` refuses while `store.any_active()`.
+After rendering, `meeting/cleanup.py` sends the turns (`cleanup_model`, `cleanup_instructions`) in numbered
+batches of ~6000 characters and puts the answers back under the original headers, so the model never
+handles headers or gap notes. Turns it dropped (and their neighbours), changed too much in length, or
+translated (letter-trigram overlap under 0.2) are kept as transcribed; a batch without its last turn is
+rejected whole, since the model may have renumbered. `cleanup_status` is `ok`, `partial: …` or `failed: …`
+(no turn cleaned); `cost_cleanup` counts rejected answers too. The summary model's `# title` line goes to
+`title` in meta if that is empty, never into `summary.md`. The summary reads the cleaned text when cleanup worked. `transcript.raw.md` is never
+cleaned. `meetings clean N` re-renders from meta and redoes only cleanup; `meetings help [ACTION]`
+prints the texts in `meeting.cli.HELP`/`HELP_LONG` (no API key). Read-only CLI queries wrap
+`meeting/query.py`: `meetings list --since WHEN` (7d/24h/30m or YYYY-MM-DD; row numbers stay those of
+the full list), `meetings show N|latest [--from TIME] [--to TIME] [--speaker NAME]` (turns from
+`transcript.md`, uncapped) and `meetings search WORDS [--since] [--limit]`; `store.resolve` accepts
+`latest` everywhere. After a recording `Runner` releases its locks, asks for a name on a TTY
+(default `query.display_name`, typed text saved as `title`) and prints the list number. A failed speaker merge prints a line and keeps
+`Speaker cN-M` labels.
+Speakers across chunks: each chunk's numbers are its own, so `voices.match` holds "roll calls": up to 8 s of every
+(chunk, local speaker) in one recording (at most ~10 min of clips), diarized by `meeting_model`; the same number means the same
+voice. Three, in different orders, vote; clustering never merges two speakers of one chunk who both spoke 5 s, nor
+mic with call. One roll call alone confused similar voices in 6 of 26 synthetic meetings; with this, 99.3% of
+words got the right speaker (worst 95.1%), and 99.7% in an hour of 14 chunks. The LLM merge by text (`speakers.reconcile`) got
+98.3% (worst 83%) on those content-rich scripts but 50-85% on a real casual chat, voices 99.1% (Dec 2026); it is only the fallback
+when every roll call fails, and says so. `meetings finalize N` redoes the matching for older meetings.
+"You": the chunker keeps each channel's loudness (10 values/s, int8 dB) next to the audio
+(`chunks/NNNN.levels.npy`), and `channels.attribute` names each diarized speaker's side: `mic`, `call` or
+`unsure` (`sides` in meta), splitting one the diarizer mixed from both. Someone on the call is always
+audible in the system audio, whatever leaks into the mic. Both ways of matching speakers use the sides and
+never merge a mic speaker with one on the call. `speakers.find_you` labels only the sole mic voice during a call, and
+nobody if two mic voices share a chunk, an unsure voice spoke 5 s or more, or the merge failed: a wrong
+label is worse than none. `you` in meta holds the `Speaker N` labels shown as "You" (None: unknown, []: the
+user said none); `speakers` keeps the numbers, so it can be undone. Synthetic check (Dec 2026: TTS voices,
+~10 min EN/FI scripts, leak, overlap, line noise, real STT and merge; 18 meetings with voices and conditions
+not used for tuning): 9 of 9 calls with one person in the room labelled right (5887 words right, 2 wrong),
+0 of 9 labelled where two people shared the mic or the user hardly spoke. With real
+voices (two short in-room recordings spliced with TTS callers, 12 variants), at most 4 of ~430 words per
+meeting were put on the wrong side of the call. One voice in the room: labelled in 5 of 6, always right. Two:
+nobody labelled in 4 of 6; in the other 2 the diarizer had taken a second person who spoke for only 4 s for the
+first, so ~10% of the words under "You" were theirs. Not measured on real calls. Undetectable: that, and only someone else using the mic.
+Key terms go to the diarizing endpoint as one form field each: a JSON list counts as one term, limited to 100 characters.
+Dictation settings that apply: `device` (`_microphone`: the CoreAudio UID is SCK's
+`microphoneCaptureDeviceID`; `meetings start -d`), `language`, key terms (STT, cleanup and summary; after a
+400 the pipeline stops sending them to STT and says so once), `cleanup_model` (unless `meeting_cleanup_model` is set)/`_instructions`/`_reasoning`/
+`_routing`. `meeting_cleanup` replaces the `cleanup` switch. The cleanup guide is left out on purpose: its
+examples keep spoken Finnish, meetings are turned into standard written language.
+All requests follow `data_policy` (default `zdr`); `meeting_model` must have an
+endpoint that diarizes under it (`openrouter.meeting_model_problem`), checked before recording.
+
+**Meetings in the dashboard.** The TUI never imports capture or `meeting.cli`: `MeetingSession` (`meeting/session.py`)
+starts `python -P -m whisperer meetings start --events` in its own session and reads JSON lines (`started`,
+`level` ~10/s, `status`, `message`, `finishing`, `finished`; documented at `Runner.__init__`), then adds
+`exited`. A separate process because SCK delivers on the main run loop, which Textual occupies. stdin is the
+lifeline: `stop` ends the recording, end of file too (front end quit, crashed or killed; checked with
+`kill -9`), after which the child writes nothing more and finishes the meeting. stderr joins stdout so nothing prints over the
+TUI. `MeetingView` is a `StateView` of its own, so dictation keeps working and showing its state. Stopping
+and quitting while recording take a second press within `CONFIRM_S`. The list and details are modal so that
+dashboard keys (`x` deletes) don't reach the dictation history. In events mode nothing is asked: the name is
+the summary model's, and an open "which speaker is you" becomes a hint to run `meetings you`.
+
+**Meetings MCP.** `whisperer mcp` (`meeting/mcp.py`) is a hand-rolled read-only newline-delimited JSON-RPC server over `meeting/query.py` (tools `list_meetings`, `search_transcripts`, `get_transcript`, `get_meeting_notes`); it must never import `capture` or `meeting.cli`, writes only JSON-RPC to stdout, and maps wrong-typed arguments to `-32602` and `QueryError` to `isError` results. `list_meetings` is bounded (`limit` 20, `has_more`) with no content filter; search ranks by density (hits, summary/title double, over log10 of document tokens), matches prefixes of 4+ characters and, at half weight, inflected forms (`query._inflected`: common beginning after undoing Finnish consonant gradation; 91 of 93 forms found from the base word in a word list, no dictionary, so related words match too), and returns ±100-character transcript snippets (a hit only in the title gets the title as its snippet); `get_meeting_notes` adds `transcript_available`. `state` is `recording`, `processing` (some process holds the meeting's lock), `done` or `incomplete` (crashed). Both carry `updated`: the newer mtime of `transcript.md`/`summary.md` (ISO UTC, null if neither), which changes on finalize/summarize/clean. `whisperer mcp install [claude] [desktop]` (`meeting/mcp_install.py`, stdlib only) registers `[<absolute whisperer path>, "mcp"]` via `claude mcp remove/add --scope user` or by merging `mcpServers.whisperer` into `claude_desktop_config.json` (atomic write; invalid JSON is left untouched).
 
 **Plain mode.** `whisperer run --plain` (also used when stdout isn't a TTY); `c` toggles
 cleanup for the session without saving.

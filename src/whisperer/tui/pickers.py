@@ -61,14 +61,19 @@ class Picker(ModalScreen):
         self.dismiss(event.option.id)
 
 
+FOLLOW_ID = "__follow__"
+
+
 class ModelPicker(Picker):
-    """Curated models first, then every OpenRouter model; type to search."""
+    """Curated models first, then every OpenRouter model; type to search. With `follow` (a text)
+    the first choice is no model of its own, returned as FOLLOW_ID."""
 
     def __init__(self, kind: catalog.Kind, current: str | None,
-                 fetch: Callable = catalog.fetch_models) -> None:
+                 fetch: Callable = catalog.fetch_models, follow: str | None = None) -> None:
         what = "transcription" if kind == "stt" else "cleanup"
         super().__init__(f"Choose the {what} model", "loading models from OpenRouter…", searchable=True)
         self.kind, self.current, self.fetch = kind, current, fetch
+        self.follow = follow
         self.models: list[catalog.ModelInfo] = []
 
     def on_mount(self) -> None:
@@ -108,10 +113,14 @@ class ModelPicker(Picker):
         options = self.query_one("#options", OptionList)
         options.clear_options()
         shown = shown[:200]
+        ids = [m.id for m in shown]
+        if self.follow and not query.strip():
+            ids.insert(0, FOLLOW_ID)
+            mark = "  " if self.current else "● "
+            options.add_option(Option(Text.assemble((mark, "bold green"), self.follow), id=FOLLOW_ID))
         options.add_options(Option(self._label(m), id=m.id) for m in shown)
         if options.option_count:
             # Start on the model in use, so Enter keeps it instead of picking row 0.
-            ids = [m.id for m in shown]
             options.highlighted = ids.index(self.current) if self.current in ids and not query.strip() else 0
 
     def _label(self, m: catalog.ModelInfo) -> Text:

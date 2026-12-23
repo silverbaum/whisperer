@@ -127,6 +127,9 @@ def install(found: Check) -> str:
     uv = find_uv()
     if not uv:
         raise UpdateError("uv not found on PATH; reinstall whisperer with the install command in the README")
+    from .meeting import store
+    if store.any_active():  # that process would load the new version's code halfway through
+        raise UpdateError("a meeting is being recorded or processed; update when it is finished")
     preload()
     spec = f"git+{found.url}@{found.latest}"
     try:
