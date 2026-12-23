@@ -16,9 +16,8 @@ from ..config import OPTIONS, resolve
 from .pickers import FOLLOW_ID, ModelPicker
 from .settings import SETTINGS_CSS
 
-SWITCHES = ("meeting_cleanup", "meeting_label_you")
 MODELS = ("meeting_cleanup_model", "meeting_summary_model")
-KEYS = (*SWITCHES, *MODELS, "meeting_summary_instructions")
+KEYS = ("meeting_cleanup", *MODELS, "meeting_summary_instructions")
 
 
 class MeetingSettingsScreen(ModalScreen):
@@ -49,10 +48,7 @@ class MeetingSettingsScreen(ModalScreen):
                 yield Label("Summary instructions")
                 yield Input(self.old["meeting_summary_instructions"] or "",
                             placeholder="extra rule, e.g. list decisions first", id="meeting_summary_instructions")
-                yield Label("Label me as You")
-                yield Switch(self.old["meeting_label_you"], id="meeting_label_you")
-            yield Label("You is only labelled automatically when yours was clearly the only voice on the "
-                        "microphone during a call. To name speakers: h, open a meeting, then s.\n"
+            yield Label("To name speakers: h, open a meeting, then s.\n"
                         "Changes apply from the next meeting.", classes="help")
             with Horizontal(id="buttons"):
                 yield Button("Cancel", id="cancel")
@@ -76,7 +72,7 @@ class MeetingSettingsScreen(ModalScreen):
                                          what="summary" if key == "meeting_summary_model" else None), chosen)
 
     def changes(self) -> dict:
-        new = {**{k: self.query_one(f"#{k}", Switch).value for k in SWITCHES}, **self._models,
+        new = {"meeting_cleanup": self.query_one("#meeting_cleanup", Switch).value, **self._models,
                "meeting_summary_instructions":
                    self.query_one("#meeting_summary_instructions", Input).value.strip() or None}
         return {k: v for k, v in new.items() if v != self.old[k]}

@@ -83,7 +83,6 @@ OPTIONS: dict[str, Option] = {
     "meeting_summary_instructions": Option(str, None, 'extra rules for the meeting summary, e.g. "list decisions first"'),
     "meeting_cleanup": Option(bool, True, "tidy meeting transcripts with cleanup_model (separate from `cleanup`, which is for dictation)"),
     "meeting_cleanup_model": Option(str, None, "chat model that tidies meeting transcripts; unset = cleanup_model"),
-    "meeting_label_you": Option(bool, True, 'label your own turns "You" when yours was clearly the only voice on the microphone during a call'),
     "meeting_chunk_seconds": Option(int, 600, "longest audio chunk a meeting is transcribed in, in seconds (60-900); chunks are cut at a pause after 3 minutes, or after half of this if that is shorter", bounds=(60, 900)),
 }
 

@@ -123,27 +123,6 @@ def by_voice(chunks: dict[int, list[Segment]], voices: dict[tuple[int, int], str
 
 
 YOU = "You"
-MIN_YOU_S = 5.0
-
-
-def find_you(chunks: dict[int, list[Segment]], mapping: dict[tuple[int, int], str],
-             sides: dict[tuple[int, int], str]) -> str | None:
-    """The label of the person recording, if there is hardly a doubt: the only voice in the
-    room during a call. A wrong name is worse than none, so None whenever a second person
-    may have used the microphone, or it isn't sure that anyone was on a call."""
-    on_mic = [p for p in mapping if sides.get(p) == "mic"]
-    who = {mapping[p] for p in on_mic}
-    if len(who) != 1 or "call" not in sides.values():
-        return None
-    if len({c for c, _ in on_mic}) != len(on_mic):  # two voices in one chunk, whatever the merge said
-        return None
-    spoke = {"mic": 0.0, "call": 0.0, "unsure": 0.0}
-    for c, segs in chunks.items():
-        for s in segs:
-            spoke[sides.get((c, s.speaker), "unsure")] += s.end - s.start
-    if spoke["mic"] < MIN_YOU_S or spoke["unsure"] >= MIN_YOU_S:  # the unsure voice may be in the room too
-        return None
-    return who.pop()
 
 
 def stamp(seconds: float) -> str:

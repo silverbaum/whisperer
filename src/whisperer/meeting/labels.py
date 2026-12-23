@@ -71,21 +71,6 @@ def voices(meeting: Meeting, samples: int = 3) -> list[Voice]:
     return sorted(found.values(), key=lambda v: _order(v.label))
 
 
-def guess_you(meeting: Meeting) -> tuple[str | None, bool]:
-    """(label, sure). Unlike `speakers.find_you`, which labels without asking, this may name the
-    one who spoke most into the microphone: somebody is about to check it."""
-    if who := speakers.find_you(segments(meeting), mapping(meeting), sides(meeting)):
-        return who, True
-    side, who_is = sides(meeting), mapping(meeting)
-    spoke: dict[str, float] = {}
-    for c, segs in segments(meeting).items():
-        for seg in segs:
-            if side.get((c, seg.speaker)) == "mic":
-                who = who_is[(c, seg.speaker)]
-                spoke[who] = spoke.get(who, 0.0) + seg.end - seg.start
-    return (max(spoke, key=spoke.get), False) if spoke else (None, False)
-
-
 def clean_name(name: str) -> str:
     """A name that can stand in a transcript's `**name** (00:00)` line."""
     return " ".join(name.replace("*", " ").split())[:MAX_NAME].strip()

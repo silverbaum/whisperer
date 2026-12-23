@@ -49,7 +49,6 @@ def _settings() -> dict:
         "language": resolve("language")[0],
         "summary_model": resolve("meeting_summary_model")[0],
         "summary_instructions": resolve("meeting_summary_instructions")[0],
-        "label_you": resolve("meeting_label_you")[0],
         "cleanup": resolve("meeting_cleanup")[0],
         "cleanup_model": resolve("meeting_cleanup_model")[0] or resolve("cleanup_model")[0],
         "cleanup_instructions": resolve("cleanup_instructions")[0],
@@ -63,7 +62,7 @@ def _settings() -> dict:
 def _finalize_settings(cfg: dict) -> dict:
     """The part of `_settings()` that `finalize` takes."""
     return {**{k: cfg[k] for k in ("data_policy", "language", "keyterms", "summary_model", "summary_instructions",
-                                   "cleanup_instructions", "cleanup_reasoning", "cleanup_routing", "label_you")},
+                                   "cleanup_instructions", "cleanup_reasoning", "cleanup_routing")},
             "cleanup_model": cfg["cleanup_model"] if cfg["cleanup"] else None}
 
 
@@ -178,7 +177,6 @@ def finalize(
     cleanup_reasoning: str = "auto",
     cleanup_routing: str = "auto",
     clean=tcleanup.clean_transcript,
-    label_you: bool = True,
     out=print,
 ) -> int:
     """Re-transcribe chunks that are not done (from their audio on disk), merge speakers,
@@ -220,10 +218,6 @@ def finalize(
         out("speaker merge failed; kept per-chunk labels")
     before, meeting.speakers = meeting.speakers, {f"c{c}:{s}": who for (c, s), who in mapping.items()}
     labels.carry_over(meeting, before)
-    if meeting.you is None and label_you and merged and (who := speakers.find_you(segs, mapping, sides)):
-        meeting.you = [who]
-        out(f'labelled {who} "You": the only voice on your microphone '
-            f"(if that's wrong: `whisperer meetings you {meeting.id} none`)")
     transcript = labels.render(meeting)
     config._write_atomic(meeting.transcript_path(), transcript)
     meeting.cleanup_model = meeting.cleanup_status = None
@@ -334,11 +328,10 @@ class Runner:
             if self._emit:
                 self._emit({"event": "finished", "id": meeting.id,
                             "name": query.display_name(meeting) or meeting.id,
-                            "you_open": bool(cfg["label_you"] and meeting.you is None and _on_mic(meeting))})
+                            "you_open": bool(meeting.you is None and _on_mic(meeting))})
                 return rc
             name = self._name(meeting)
-            if cfg["label_you"]:
-                self._ask_you(store.load_meta(meeting.path))
+            self._ask_you(store.load_meta(meeting.path))
             n = next((i for i, x in enumerate(store.list_meetings(), 1) if x.id == meeting.id), "?")
             out(f"saved as meeting {n}: {name} (saved to {meeting.path})")
         return rc
@@ -451,7 +444,7 @@ class Runner:
                         summarize=self._summarize, clean=self._clean, out=out)
 
     def _ask_you(self, meeting: Meeting) -> None:
-        """Several people in the room, or nobody on a call: only the user can say which one they are."""
+        """Never labelled by itself: only the user can say which voice is theirs."""
         choices = _on_mic(meeting)
         if meeting.you is not None or not choices or (self._ask is None and not sys.stdin.isatty()):
             return
@@ -628,8 +621,7 @@ HELP_LONG = {
                 "(LLM cleanup) and the summary. Costs one STT request per unfinished chunk plus the cleanup "
                 "and summary calls.",
     "you": "Shows speaker 2 as \"You\" in meeting N's transcript (`meetings you N 2`; several: `1 3`), or nobody "
-           "(`none`). Without a speaker it lists them with a quote each. whisperer does this by itself when only "
-           "one voice was on the microphone during a call; `meeting_label_you = false` turns that off. The summary "
+           "(`none`). Without a speaker it lists them with a quote each. The summary "
            "keeps its old labels until `meetings summarize N`. Local only, no cost.",
     "delete": "Deletes the whole meeting folder: transcript, summary and the audio. It cannot be undone, so it "
               "asks first; `--yes` skips the question. No cost.",

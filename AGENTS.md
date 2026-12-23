@@ -346,20 +346,14 @@ when every roll call fails, and says so. `meetings finalize N` redoes the matchi
 (`chunks/NNNN.levels.npy`), and `channels.attribute` names each diarized speaker's side: `mic`, `call` or
 `unsure` (`sides` in meta), splitting one the diarizer mixed from both. Someone on the call is always
 audible in the system audio, whatever leaks into the mic. Both ways of matching speakers use the sides and
-never merge a mic speaker with one on the call. `speakers.find_you` labels only the sole mic voice during a call, and
-nobody if two mic voices share a chunk, an unsure voice spoke 5 s or more, or the merge failed: a wrong
-label is worse than none. `you` in meta holds the `Speaker N` labels shown as "You" (None: unknown, []: the
+never merge a mic speaker with one on the call. Nobody is labelled "You" or guessed to be the user
+(both removed Dec 2026 at the user's request: a wrong label is worse than none); the user says so in the naming screen, with `meetings you`, or when
+`meetings start` asks. `you` in meta holds the `Speaker N` labels shown as "You" (None: unknown, []: the
 user said none); `speakers` keeps the numbers, so it can be undone.
 `names` in meta (`{"Speaker 2": "Anna"}`) works the same way, given in the dashboard (`tui/speakers.py`); `labels.assign` swaps
-only the headers of `transcript.md`, and `labels.carry_over` moves names and `you` along when `finalize` renumbers. The screen's
-guess (`labels.guess_you`) may be unsure, because the user confirms it: `find_you`, else whoever spoke most on the mic. Synthetic check (Dec 2026: TTS voices,
-~10 min EN/FI scripts, leak, overlap, line noise, real STT and merge; 18 meetings with voices and conditions
-not used for tuning): 9 of 9 calls with one person in the room labelled right (5887 words right, 2 wrong),
-0 of 9 labelled where two people shared the mic or the user hardly spoke. With real
-voices (two short in-room recordings spliced with TTS callers, 12 variants), at most 4 of ~430 words per
-meeting were put on the wrong side of the call. One voice in the room: labelled in 5 of 6, always right. Two:
-nobody labelled in 4 of 6; in the other 2 the diarizer had taken a second person who spoke for only 4 s for the
-first, so ~10% of the words under "You" were theirs. Not measured on real calls. Undetectable: that, and only someone else using the mic.
+only the headers of `transcript.md`, and `labels.carry_over` moves names and `you` along when `finalize` renumbers. With real
+voices (two short in-room recordings spliced with TTS callers, 12 variants, Dec 2026), at most 4 of ~430 words per
+meeting were put on the wrong side of the call. Not measured on real calls.
 Key terms go to the diarizing endpoint as one form field each: a JSON list counts as one term, limited to 100 characters.
 Dictation settings that apply: `device` (`_microphone`: the CoreAudio UID is SCK's
 `microphoneCaptureDeviceID`; `meetings start -d`), `language`, key terms (STT, cleanup and summary; after a

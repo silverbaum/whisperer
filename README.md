@@ -145,12 +145,10 @@ alternative and Scribe the accurate one.
   recovers all but the last seconds.
   `transcript.md` is the cleaned text; `transcript.raw.md` stays as the untouched record, and any turn the
   model drops, translates or changes too much in length stays as transcribed.
-  If yours was clearly the only voice on the microphone during a call, your turns are labelled `You`. With
-  several people in the room, or nobody on a call, whisperer asks which speaker is you (Enter skips) rather
-  than guess. It can't tell when only someone else spoke into your microphone, and a second person who says very
-  little next to you may be taken for you. `meetings you N none` removes the label.
+  Speakers are numbered; whisperer doesn't label you by itself. `meetings start` asks which speaker is you
+  when it finishes (Enter skips), and `meetings you N` sets or removes the `You` label later.
   To name speakers, open the meeting in the dashboard (`h`, `enter`) and press `s`: each voice is shown with things it
-  said, a name field and a Me box, and whisperer can guess which one is you. The names go into the transcript at once;
+  said, a name field and a Me box. The names go into the transcript at once;
   "Save + rewrite summary" also has the summary written again with them (one paid request).
   Meetings use the microphone, `language`, key terms and `cleanup_*` model settings you chose for dictation
   (`meetings start -d NAME` for another microphone), but not the cleanup guide or the `cleanup` switch.
@@ -181,7 +179,7 @@ alternative and Scribe the accurate one.
   | `whisperer meetings delete N` | delete the meeting folder, audio included; asks first (`--yes` doesn't) |
   | `whisperer meetings help [ACTION]` | explain what each action does and costs |
 
-  Meeting settings (`s` → Meetings in the dashboard has the cleanup, summary and `You` ones; or
+  Meeting settings (`s` → Meetings in the dashboard has the cleanup and summary ones; or
   `whisperer config set KEY VALUE`):
 
   | Key | Default | |
@@ -191,7 +189,6 @@ alternative and Scribe the accurate one.
   | `meeting_summary_instructions` | unset | extra rules for the summary, e.g. "list decisions first" |
   | `meeting_cleanup` | `true` | tidy the transcript; separate from `cleanup`, which is for dictation |
   | `meeting_cleanup_model` | unset | model that tidies it; unset = the same as dictation (`cleanup_model`) |
-  | `meeting_label_you` | `true` | label your turns `You` when that is clear, and ask when it isn't |
   | `meeting_chunk_seconds` | `600` | longest audio chunk, 60–900; chunks are cut at a pause after 3 minutes, or after half of this if that is shorter |
 
   **FaceTime calls:** only your side is recorded. macOS doesn't pass FaceTime's call audio to whisperer, and iPhone

@@ -44,7 +44,7 @@ class SpeakersScreen(ModalScreen):
         with Vertical():
             yield Label(Text(f"Who is who? · {query.display_name(m) or m.id}"), classes="title")
             yield Label("Type a name under each voice, or tick Me. The same name twice means the same person; "
-                        "empty keeps the number.", classes="help", id="hint")
+                        "empty keeps the number.", classes="help")
             with VerticalScroll(id="voices", can_focus=False):
                 for i, v in enumerate(self.voices):
                     me = v.label in (m.you or [])
@@ -55,7 +55,6 @@ class SpeakersScreen(ModalScreen):
                                         max_length=labels.MAX_NAME, disabled=me, id=f"name-{i}")
                             yield Checkbox("Me", me, id=f"me-{i}")
             with Horizontal(id="buttons"):
-                yield Button("Guess which is me", id="guess")
                 yield Button("Save", variant="primary", id="save")
                 yield Button("Save + rewrite summary", id="summarize")
                 yield Button("Cancel", id="cancel")
@@ -78,21 +77,6 @@ class SpeakersScreen(ModalScreen):
     @on(Input.Submitted)
     def _next(self) -> None:
         self.focus_next(Input if self.focused is not self.query(Input).last() else "#save")
-
-    @on(Button.Pressed, "#guess")
-    def _guess(self) -> None:
-        who, sure = labels.guess_you(self.meeting)
-        hint = self.query_one("#hint", Label)
-        if who is None:
-            hint.update("Can't guess: no voice was clearly on your microphone. Tick Me yourself.")
-            return
-        for i, v in enumerate(self.voices):
-            box = self.query_one(f"#me-{i}", Checkbox)
-            box.value = v.label == who
-            if box.value:
-                box.scroll_visible()
-        hint.update(f"{who} is probably you: the only voice on your microphone during a call." if sure else
-                    f"{who} might be you: they spoke most into your microphone. Check what they said.")
 
     def _save(self) -> bool:
         me = [v.label for i, v in enumerate(self.voices) if self.query_one(f"#me-{i}", Checkbox).value]

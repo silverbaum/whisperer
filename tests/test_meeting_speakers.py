@@ -204,30 +204,6 @@ def test_mic_and_call_speakers_are_never_merged():
     assert "[c1 sp0 mic] x" in seen[0] and "[c1 sp1 call] x" in seen[0] and "[c2 sp1] x" in seen[0]
 
 
-def _you(mapping, sides, seconds=10.0):
-    chunks = {}
-    for c, s in mapping:
-        chunks.setdefault(c, []).append(_seg(s, end=seconds))
-    return speakers.find_you(chunks, mapping, sides)
-
-
-def test_you_is_the_only_voice_on_the_mic():
-    mapping = {(1, 0): "Speaker 1", (1, 1): "Speaker 2", (2, 0): "Speaker 2", (2, 1): "Speaker 1"}
-    sides = {(1, 0): "call", (1, 1): "mic", (2, 0): "mic", (2, 1): "call"}
-    assert _you(mapping, sides) == "Speaker 2"
-
-
-def test_you_is_not_guessed():
-    two = {(1, 0): "Speaker 1", (1, 1): "Speaker 2", (1, 2): "Speaker 3"}
-    assert _you(two, {(1, 0): "mic", (1, 1): "mic", (1, 2): "call"}) is None  # two people in the room
-    assert _you(two, {(1, 0): "mic", (1, 1): "unsure", (1, 2): "unsure"}) is None  # nobody surely on a call
-    assert _you(two, {(1, 0): "call", (1, 1): "call", (1, 2): "unsure"}) is None  # nobody surely in the room
-    assert _you(two, {(1, 0): "mic", (1, 1): "unsure", (1, 2): "call"}) is None  # maybe two in the room
-    assert _you({(1, 0): "Speaker 1", (1, 1): "Speaker 1", (1, 2): "Speaker 2"},
-                {(1, 0): "mic", (1, 1): "mic", (1, 2): "call"}) is None  # diarizer heard two, the merge one
-    assert _you({(1, 0): "Speaker 1", (1, 1): "Speaker 2"}, {(1, 0): "mic", (1, 1): "call"}, seconds=2.0) is None
-
-
 def test_render_labels_you_without_changing_the_turns():
     chunks = {1: [_seg(0, "a"), _seg(1, "b", 10, 20)]}
     mapping = {(1, 0): "Speaker 1", (1, 1): "Speaker 2"}

@@ -85,7 +85,7 @@ class SettingsScreen(ModalScreen):
                 yield Input(str(s.history_size), type="integer", placeholder="0 = don't save any",
                             id="history_size")
                 yield Label("Meetings")
-                yield Button("cleanup, summary, labelling you · edit…", id="edit-meetings")
+                yield Button("cleanup and summary · edit…", id="edit-meetings")
                 yield Label("Version")
                 yield Button(f"{__version__} · check for updates", id="check-updates")
             yield Label("Hotkey syntax: <ctrl>, <alt>, <cmd>, <shift>, <space>, <f13>, letters. "

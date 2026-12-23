@@ -911,21 +911,12 @@ def _merge(groups):
 ONE_ON_ONE = {"c1:0": "G1", "c1:1": "G2", "c2:0": "G1", "c2:1": "G2"}
 
 
-def test_finalize_labels_you_when_only_one_voice_is_on_the_mic():
-    m, out = _call_meeting(), []
-    mcli.finalize(m, model="m", data_policy="zdr", summary_model="s", out=out.append, **_merge(ONE_ON_ONE))
+def test_finalize_never_labels_you_by_itself():
+    m = _call_meeting()  # one voice on the microphone, one on the call
+    mcli.finalize(m, model="m", data_policy="zdr", summary_model="s", out=lambda *_: None, **_merge(ONE_ON_ONE))
     text = m.transcript_path().read_text()
-    assert "**You** (00:00) I will send it" in text and "**Speaker 2** (00:20) thanks a lot" in text
-    again = store.load_meta(m.path)
-    assert again.you == ["Speaker 1"] and again.summary_status == "ok"
-    assert any("You" in line and "meetings you" in line for line in out)  # said, with the way to undo it
-
-
-def test_finalize_can_be_told_not_to_label():
-    m = _call_meeting()
-    mcli.finalize(m, model="m", data_policy="zdr", summary_model="s", out=lambda *_: None, label_you=False,
-                  **_merge(ONE_ON_ONE))
-    assert "**You**" not in m.transcript_path().read_text() and store.load_meta(m.path).you is None
+    assert "**Speaker 1** (00:00) I will send it" in text and "**You**" not in text
+    assert store.load_meta(m.path).you is None
 
 
 def test_finalize_keeps_your_own_choice():
@@ -935,14 +926,6 @@ def test_finalize_keeps_your_own_choice():
         mcli.finalize(m, model="m", data_policy="zdr", summary_model="s", out=lambda *_: None, **_merge(ONE_ON_ONE))
         assert store.load_meta(m.path).you == expect
         store.delete(m)
-
-
-def test_failed_speaker_merge_labels_nobody():
-    m = _call_meeting()
-    mcli.finalize(m, model="m", data_policy="zdr", summary_model="s", out=lambda *_: None,
-                  **{**_deps(), "reconcile": lambda c, **kw: speakers.reconcile(
-                      c, chat=lambda *a, **k: ("no", {}), **kw)})
-    assert "**You**" not in m.transcript_path().read_text()
 
 
 def _finalized(**kw):

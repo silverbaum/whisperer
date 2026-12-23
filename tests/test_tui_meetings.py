@@ -3,7 +3,7 @@
 import datetime
 
 import pytest
-from textual.widgets import Button, Checkbox, DataTable, Input, Label, Markdown, OptionList, Switch
+from textual.widgets import Button, Checkbox, DataTable, Input, Markdown, OptionList, Switch
 
 from whisperer import config
 from whisperer.engine import RecordingStarted
@@ -231,10 +231,10 @@ async def test_meeting_switches_in_settings():
         await pilot.press("s")
         assert isinstance(app.screen, SettingsScreen)
         await _open_meeting_settings(app, pilot)
-        assert app.screen.query_one("#meeting_label_you", Switch).value is True
-        app.screen.query_one("#meeting_label_you", Switch).value = False
+        assert app.screen.query_one("#meeting_cleanup", Switch).value is True
+        app.screen.query_one("#meeting_cleanup", Switch).value = False
         await pilot.press("ctrl+s")
-        assert saved == [("meeting_label_you", False)]
+        assert saved == [("meeting_cleanup", False)]
 
 
 @pytest.mark.parametrize("codes, ran", [([0], [["open", "/x/a.md"]]),
@@ -341,9 +341,9 @@ async def test_summary_model_and_instructions_in_meeting_settings():
         assert isinstance(app.screen, SettingsScreen)
 
 
-def _talk(sides=("mic", "mic")):
+def _talk():
     m = _meeting()
-    m.chunks = [store.ChunkMeta(1, 0.0, 60.0, "done", sides={"0": sides[0], "1": sides[1]}, segments=[
+    m.chunks = [store.ChunkMeta(1, 0.0, 60.0, "done", sides={"0": "mic", "1": "mic"}, segments=[
         {"start": 0.0, "end": 4.0, "speaker": 0, "text": "um shall we start with the budget"},
         {"start": 5.0, "end": 25.0, "speaker": 1, "text": "yes the rent went up again"}])]
     m.transcript_path().write_text("# Meeting transcript\n\n**Speaker 1** (00:00) Shall we start with the budget?\n"
@@ -375,7 +375,7 @@ async def test_speakers_are_named_from_the_details():
     assert again.names == {"Speaker 1": "Anna", "Speaker 2": "Ben B"} and again.you is None
 
 
-async def test_guessing_me_only_ticks_the_box_until_saved():
+async def test_ticking_me_and_rewriting_the_summary():
     m = _talk()
     app, _, holder = _app()
     done = []
@@ -383,27 +383,14 @@ async def test_guessing_me_only_ticks_the_box_until_saved():
     async with app.run_test(size=SIZE) as pilot:
         await _open_speakers(pilot)
         screen = app.screen
-        screen.query_one("#guess", Button).press()
+        screen.query_one("#me-1", Checkbox).value = True
         await pilot.pause()
-        assert screen.query_one("#me-1", Checkbox).value and not screen.query_one("#me-0", Checkbox).value
         assert screen.query_one("#name-1", Input).disabled
-        assert "might be you" in str(screen.query_one("#hint", Label).render())
         assert store.load_meta(m.path).you is None
         screen.query_one("#summarize", Button).press()
         await pilot.pause(0.3)
         assert done == [m.id] and "summary is rewritten" in _notes(app)
     assert store.load_meta(m.path).you == ["Speaker 2"] and "**You** (00:05)" in m.transcript_path().read_text()
-
-
-async def test_nobody_on_the_microphone_is_not_guessed():
-    _talk(sides=("call", "unsure"))
-    app, _, _ = _app()
-    async with app.run_test(size=SIZE) as pilot:
-        await _open_speakers(pilot)
-        app.screen.query_one("#guess", Button).press()
-        await pilot.pause()
-        assert "Can't guess" in str(app.screen.query_one("#hint", Label).render())
-        assert not any(b.value for b in app.screen.query(Checkbox))
 
 
 async def test_names_are_not_saved_while_the_meeting_is_in_use():
