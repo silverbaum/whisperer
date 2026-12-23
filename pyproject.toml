@@ -1,6 +1,6 @@
 [project]
 name = "whisperer"
-version = "0.9.0"
+version = "0.9.1"
 description = "Local push-to-talk transcription via OpenRouter STT models, typed into the focused text field"
 readme = "README.md"
 license = "GPL-3.0-only"
