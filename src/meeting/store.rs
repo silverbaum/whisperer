@@ -432,18 +432,18 @@ fn npy_decode(data: &[u8]) -> Option<Levels> {
 }
 
 /// None if they were never kept, or the file is damaged.
-pub fn chunk_levels(meeting: &Meeting, index: i64) -> Option<Levels> {
-    npy_decode(&fs::read(meeting.levels_path(index)).ok()?)
+pub fn read_levels(path: &Path) -> Option<Levels> {
+    npy_decode(&fs::read(path).ok()?)
 }
 
-/// The chunk's FLAC file, or None if it is missing or isn't FLAC.
-pub fn chunk_audio(meeting: &Meeting, index: i64) -> Option<Vec<u8>> {
-    let data = fs::read(meeting.chunk_path(index)).ok()?;
+/// A chunk's FLAC file, or None if it is missing or isn't FLAC.
+pub fn read_audio(path: &Path) -> Option<Vec<u8>> {
+    let data = fs::read(path).ok()?;
     data.starts_with(FLAC_MAGIC).then_some(data)
 }
 
 pub fn chunk_samples(meeting: &Meeting, index: i64) -> Option<Vec<f32>> {
-    audio::decode_flac(&chunk_audio(meeting, index)?).ok().map(|(samples, _rate)| samples)
+    audio::decode_flac(&read_audio(&meeting.chunk_path(index))?).ok().map(|(samples, _rate)| samples)
 }
 
 // ---------------------------------------------------------------- listing
@@ -906,19 +906,19 @@ mod tests {
         write_chunk(&m, &chunk(1, 0.0), ChunkStatus::Pending, b"fLaC").unwrap();
         let m = lock(&m);
         assert_eq!((mode(&m.chunk_path(2)), mode(&m.levels_path(2))), (0o600, 0o600));
-        assert_eq!(chunk_audio(&m, 2).as_deref(), Some(&b"fLaCdata"[..]));
-        assert_eq!(chunk_levels(&m, 2), Some(levels()));
-        assert_eq!(chunk_levels(&m, 1), None); // recorded without levels
+        assert_eq!(read_audio(&m.chunk_path(2)).as_deref(), Some(&b"fLaCdata"[..]));
+        assert_eq!(read_levels(&m.levels_path(2)), Some(levels()));
+        assert_eq!(read_levels(&m.levels_path(1)), None); // recorded without levels
         let again = load_meta(&m.path).unwrap();
         assert_eq!(
             again.chunks.iter().map(|c| (c.index, c.status, c.duration_s)).collect::<Vec<_>>(),
             [(1, ChunkStatus::Pending, 1.0), (2, ChunkStatus::Open, 1.0)]
         );
-        assert_eq!(chunk_audio(&m, 3), None);
+        assert_eq!(read_audio(&m.chunk_path(3)), None);
         fs::write(m.chunk_path(2), b"garbage").unwrap();
-        assert_eq!(chunk_audio(&m, 2), None);
+        assert_eq!(read_audio(&m.chunk_path(2)), None);
         fs::write(m.levels_path(2), b"junk").unwrap();
-        assert_eq!(chunk_levels(&m, 2), None);
+        assert_eq!(read_levels(&m.levels_path(2)), None);
     }
 
     #[test]
@@ -931,7 +931,7 @@ mod tests {
         assert!(write_chunk(&m, &chunk(1, 0.0), ChunkStatus::Pending, b"fLaC").is_err());
         let again = load_meta(&path).unwrap();
         assert_eq!(again.chunks.iter().map(|c| (c.index, c.status)).collect::<Vec<_>>(), [(1, ChunkStatus::Pending)]);
-        assert_eq!(chunk_audio(&again, 1), None);
+        assert_eq!(read_audio(&again.chunk_path(1)), None);
     }
 
     #[test]
@@ -956,7 +956,7 @@ mod tests {
         let m = Mutex::new(new(&paths(&dir), when()));
         save_chunk(&m, &chunk(1, 0.0), ChunkStatus::Pending).unwrap();
         let m = lock(&m);
-        assert!(chunk_audio(&m, 1).unwrap().starts_with(b"fLaC"));
+        assert!(read_audio(&m.chunk_path(1)).unwrap().starts_with(b"fLaC"));
         let samples = chunk_samples(&m, 1).unwrap();
         assert_eq!(samples.len(), 16000);
         assert!((samples[100] - 0.1).abs() < 1e-3);

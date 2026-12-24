@@ -7,6 +7,7 @@
 //! (cheap to clone), and tests make one with [`Config::for_test`].
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -59,9 +60,15 @@ pub struct Env(Arc<HashMap<String, String>>);
 
 impl Env {
     pub fn process() -> Self {
-        Env(Arc::new(
-            std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect(),
-        ))
+        let text = |(k, v): (OsString, OsString)| Some((k.into_string().ok()?, v.into_string().ok()?));
+        let mut vars: HashMap<String, String> = std::env::vars_os().filter_map(text).collect();
+        // Without $HOME (some launchers), what the system knows about the user.
+        if vars.get("HOME").is_none_or(String::is_empty)
+            && let Some(home) = std::env::home_dir().and_then(|h| h.into_os_string().into_string().ok())
+        {
+            vars.insert("HOME".into(), home);
+        }
+        Env(Arc::new(vars))
     }
     pub fn of(vars: &[(&str, &str)]) -> Self {
         Env(Arc::new(vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()))

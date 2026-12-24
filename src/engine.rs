@@ -1315,35 +1315,35 @@ fn panic_text(e: &(dyn Any + Send)) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::openrouter::Usage;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
 
     /// A 0.2 s tone, encoded like a recording.
-    fn clip() -> Vec<u8> {
+    pub fn clip() -> Vec<u8> {
         let tone = |i| ((f64::from(i) * 440.0 * std::f64::consts::TAU / 16000.0).sin() * 8000.0) as i16;
         crate::audio::encode_wav(&(0..3200).map(tone).collect::<Vec<_>>(), 16000)
     }
 
-    fn usage(cost: f64) -> Usage {
+    pub fn usage(cost: f64) -> Usage {
         serde_json::json!({ "cost": cost }).as_object().unwrap().clone()
     }
 
-    type Transcribe = Box<dyn Fn(usize, &[u8], &SttRequest) -> Result<Transcript, ApiError> + Send + Sync>;
-    type Cleanup = Box<dyn Fn(&str) -> CleanupResult + Send + Sync>;
+    pub type Transcribe = Box<dyn Fn(usize, &[u8], &SttRequest) -> Result<Transcript, ApiError> + Send + Sync>;
+    pub type Cleanup = Box<dyn Fn(&str) -> CleanupResult + Send + Sync>;
 
-    struct FakeWorld {
-        transcribe: Transcribe,
-        cleanup: Cleanup,
-        insert_error: Option<InsertError>,
-        requests: Mutex<Vec<(SttRequest, Vec<u8>)>>,
-        cleanups: Mutex<Vec<CleanupRequest>>,
-        inserted: Mutex<Vec<(String, String)>>,
-        copied: Mutex<Vec<String>>,
-        sounds: Mutex<Vec<Sound>>,
-        hotkey: Mutex<Option<(String, Callback, Option<Callback>)>>,
+    pub struct FakeWorld {
+        pub transcribe: Transcribe,
+        pub cleanup: Cleanup,
+        pub insert_error: Option<InsertError>,
+        pub requests: Mutex<Vec<(SttRequest, Vec<u8>)>>,
+        pub cleanups: Mutex<Vec<CleanupRequest>>,
+        pub inserted: Mutex<Vec<(String, String)>>,
+        pub copied: Mutex<Vec<String>>,
+        pub sounds: Mutex<Vec<Sound>>,
+        pub hotkey: Mutex<Option<(String, Callback, Option<Callback>)>>,
     }
 
     impl Default for FakeWorld {
@@ -1367,13 +1367,13 @@ mod tests {
         }
     }
 
-    fn heard(text: &str) -> Result<Transcript, ApiError> {
+    pub fn heard(text: &str) -> Result<Transcript, ApiError> {
         Ok(Transcript { text: text.into(), usage: usage(0.001), ..Transcript::default() })
     }
-    fn says(text: &'static str) -> Transcribe {
+    pub fn says(text: &'static str) -> Transcribe {
         Box::new(move |_, _, _| heard(text))
     }
-    fn fails() -> Transcribe {
+    pub fn fails() -> Transcribe {
         Box::new(|_, _, _| Err(ApiError::http(503, "HTTP 503: down")))
     }
 
@@ -1424,16 +1424,16 @@ mod tests {
         }
     }
 
-    type Hook = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+    pub type Hook = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
 
-    struct FakeMic {
-        recording: AtomicBool,
-        seconds: f64,
-        peak: u32,
-        on_start: Hook,
-        on_stop: Hook,
-        stops: AtomicUsize,
-        abandoned: AtomicBool,
+    pub struct FakeMic {
+        pub recording: AtomicBool,
+        pub seconds: f64,
+        pub peak: u32,
+        pub on_start: Hook,
+        pub on_stop: Hook,
+        pub stops: AtomicUsize,
+        pub abandoned: AtomicBool,
     }
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 

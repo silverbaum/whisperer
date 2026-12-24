@@ -97,7 +97,12 @@ impl Shared {
     }
 
     fn process(&self, index: i64) -> io::Result<()> {
-        let Some(audio) = store::chunk_audio(&lock(&self.meeting), index) else {
+        // The files are read without the lock: capture threads need it for `submit`.
+        let (audio, levels) = {
+            let meeting = lock(&self.meeting);
+            (meeting.chunk_path(index), meeting.levels_path(index))
+        };
+        let Some(audio) = store::read_audio(&audio) else {
             return self.finish(index, Outcome::Failed("chunk audio missing or unreadable".into()));
         };
         let request = lock(&self.state).request.clone();
@@ -111,7 +116,7 @@ impl Shared {
             state.request.keyterms.clear();
             state.keyterms_refused = true;
         }
-        let levels = store::chunk_levels(&lock(&self.meeting), index);
+        let levels = store::read_levels(&levels);
         let (segments, sides) = channels::attribute(result.segments, levels.as_ref());
         self.finish(index, Outcome::Done { segments, usage: result.usage, sides })
     }
@@ -518,13 +523,13 @@ mod tests {
         p.submit(chunk(1, 0.0)).unwrap();
         p.join();
         assert_eq!(reload(&meeting).chunks[0].segments, [seg(0.5, 1.0, 1, "hi")]);
-        let before = store::chunk_audio(&lock(&meeting), 1);
+        let before = store::read_audio(&lock(&meeting).chunk_path(1));
         lock(&meeting).chunks[0].status = ChunkStatus::Failed;
         let p = Pipeline::new(meeting.clone(), says(vec![seg(0.5, 1.0, 1, "hi")]), request());
         p.retry(1);
         p.join();
         assert_eq!(lock(&meeting).chunks[0].status, ChunkStatus::Done);
-        assert_eq!(store::chunk_audio(&lock(&meeting), 1), before);
+        assert_eq!(store::read_audio(&lock(&meeting).chunk_path(1)), before);
     }
 
     #[test]
@@ -554,7 +559,7 @@ mod tests {
         let p = Pipeline::new(meeting.clone(), remote.clone(), request());
         p.checkpoint(chunk(1, 0.0));
         assert_eq!(reload(&meeting).chunks[0].status, ChunkStatus::Open);
-        assert!(store::chunk_audio(&lock(&meeting), 1).is_some());
+        assert!(store::read_audio(&lock(&meeting).chunk_path(1)).is_some());
         assert_eq!(p.status().pending, 0);
         p.submit(chunk(1, 0.0)).unwrap();
         p.checkpoint(chunk(1, 0.0)); // a snapshot taken just before the chunk was cut must not undo it

@@ -637,7 +637,17 @@ impl Remote for Api {
             }
             other => (other?, false),
         };
-        let raw: &[Value] = body.get("segments").and_then(Value::as_array).map_or(&[], Vec::as_slice);
+        let raw: &[Value] = match body.get("segments").filter(|s| truthy(s)) {
+            None => &[],
+            Some(Value::Array(segments)) => segments,
+            // An empty transcript would hide that the audio of this chunk was lost.
+            Some(other) => {
+                return Err(ApiError::new(format!(
+                    "malformed segments in response: {}",
+                    first_chars(&py_str(other), 200)
+                )));
+            }
+        };
         let objects = || raw.iter().filter_map(Value::as_object);
         if objects().next().is_some()
             && !objects().any(|s| s.contains_key("speaker"))
@@ -1462,6 +1472,11 @@ mod tests {
             let (api, _) = api(FakeHttp::script(vec![diarize_ok(json!([seg]))]));
             let e = api.transcribe_diarized(b"x", &DiarizeRequest::new("m", "zdr")).unwrap_err();
             assert!(e.message.starts_with("malformed segment in response"), "{}", e.message);
+        }
+        for segments in [json!("not a list"), json!({"0": {"text": "hi"}}), json!(42)] {
+            let (api, _) = api(FakeHttp::script(vec![diarize_ok(segments)]));
+            let e = api.transcribe_diarized(b"x", &DiarizeRequest::new("m", "zdr")).unwrap_err();
+            assert!(e.message.starts_with("malformed segments in response"), "{}", e.message);
         }
         // An empty text is skipped before its numbers are looked at.
         let (api, _) = api(FakeHttp::script(vec![diarize_ok(json!([{"start": "abc", "text": ""}]))]));

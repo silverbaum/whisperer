@@ -772,6 +772,11 @@ pub struct List {
 }
 
 impl List {
+    /// A table: a title and a fixed width (None takes the rest) for each column.
+    pub fn table(columns: &[(&'static str, Option<u16>)]) -> Self {
+        let (header, columns) = columns.iter().copied().unzip();
+        List { header, columns, ..List::default() }
+    }
     /// Replace the rows, each with one line per column. The selection stays on its row number, or
     /// the last row if there are fewer now.
     pub fn set(&mut self, rows: Vec<Vec<Line<'static>>>) {

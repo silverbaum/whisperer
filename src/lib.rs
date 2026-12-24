@@ -12,6 +12,7 @@ pub mod engine;
 pub mod history;
 pub mod hotkey;
 pub mod indicator;
+pub mod keyterms;
 pub mod meeting;
 pub mod openrouter;
 pub mod permissions;

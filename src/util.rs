@@ -33,8 +33,11 @@ pub fn resolve_links(path: &Path) -> PathBuf {
     p
 }
 
-/// Create a directory (and its parents); directories created here get `mode`.
+/// Create a directory with `mode`, and its parents with the usual one, if they don't exist.
 pub fn make_dirs(path: &Path, mode: u32) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     fs::DirBuilder::new().recursive(true).mode(mode).create(path)
 }
 
