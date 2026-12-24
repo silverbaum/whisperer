@@ -121,7 +121,7 @@ fn property_string(obj: u32, selector: u32) -> Option<String> {
 fn input_channels(id: u32) -> u32 {
     let words = property_words(id, PROP_STREAM_CONFIG, SCOPE_INPUT).unwrap_or_default();
     let Some(&buffers) = words.first() else { return 0 };
-    words[2.min(words.len())..].chunks_exact(4).take(buffers as usize).map(|b| b[0]).sum()
+    words[2.min(words.len())..].as_chunks::<4>().0.iter().take(buffers as usize).map(|b| b[0]).sum()
 }
 
 // ---------------------------------------------------------------- public API

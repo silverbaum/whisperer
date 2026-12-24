@@ -403,7 +403,7 @@ impl Config {
         // The environment wins even over a config file that doesn't parse.
         match self.env_override(key)? {
             Some(r) => Ok(r),
-            None => self.from_table(known(key)?, &self.load()?),
+            None => self.read_table(known(key)?, &self.load()?),
         }
     }
 
@@ -411,7 +411,7 @@ impl Config {
     pub fn resolve_in(&self, key: &str, table: &toml::Table) -> Result<Resolved, ConfigError> {
         match self.env_override(key)? {
             Some(r) => Ok(r),
-            None => self.from_table(known(key)?, table),
+            None => self.read_table(known(key)?, table),
         }
     }
 
@@ -421,7 +421,7 @@ impl Config {
         Ok(Some(Resolved { value: Some(parse_value(key, raw)?), source: format!("env {name}") }))
     }
 
-    fn from_table(&self, opt: &Opt, table: &toml::Table) -> Result<Resolved, ConfigError> {
+    fn read_table(&self, opt: &Opt, table: &toml::Table) -> Result<Resolved, ConfigError> {
         let Some(raw) = table.get(opt.key) else {
             return Ok(Resolved { value: opt.default.clone(), source: "default".into() });
         };

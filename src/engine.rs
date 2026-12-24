@@ -910,8 +910,11 @@ impl Inner {
                         return;
                     }
                 }
-                let span =
-                    if limit >= 60 && limit % 60 == 0 { format!("{}m", limit / 60) } else { format!("{limit}s") };
+                let span = if limit >= 60 && limit.is_multiple_of(60) {
+                    format!("{}m", limit / 60)
+                } else {
+                    format!("{limit}s")
+                };
                 inner.emit(Event::notice(
                     Severity::Warn,
                     format!("Reached {span} recording limit; stopping and transcribing."),
@@ -1216,10 +1219,10 @@ impl Inner {
                 )
             });
         }
-        if let (Some(clip), true) = (&clip, s.save_dir.is_some()) {
-            if let Err(e) = write_private(&clip.with_extension("draft.txt"), format!("{}\n", res.text).as_bytes()) {
-                warn(format!("could not save the draft transcript: {e}"));
-            }
+        if let (Some(clip), true) = (&clip, s.save_dir.is_some())
+            && let Err(e) = write_private(&clip.with_extension("draft.txt"), format!("{}\n", res.text).as_bytes())
+        {
+            warn(format!("could not save the draft transcript: {e}"));
         }
         if res.text.is_empty() {
             warn("empty transcript".into());

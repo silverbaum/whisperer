@@ -231,10 +231,11 @@ pub fn fetch_models(
 ) -> (Vec<ModelInfo>, Source) {
     let cache = config.paths.cache_dir.join(format!("models-{}.json", kind.name()));
     let cached = read_cache(&cache);
-    if let Some((fetched, data)) = &cached {
-        if !refresh && now() - fetched < MAX_AGE {
-            return (parse(kind, data), Source::Cache);
-        }
+    if let Some((fetched, data)) = &cached
+        && !refresh
+        && now() - fetched < MAX_AGE
+    {
+        return (parse(kind, data), Source::Cache);
     }
     let Some(raw) = fetch_raw(http, kind, timeout) else {
         return match cached {

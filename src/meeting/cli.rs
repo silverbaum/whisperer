@@ -1644,10 +1644,19 @@ impl<'a> Runner<'a> {
         // A failing step must not skip the rest: keep what was recorded. The end is noted before the
         // wait for the last transcriptions, which isn't part of the meeting.
         let steps: [&mut dyn FnMut() -> io::Result<()>; 4] = [
-            &mut || Ok(capture.stop()),
-            &mut || Ok(lock(&chunker).flush()),
+            &mut || {
+                capture.stop();
+                Ok(())
+            },
+            &mut || {
+                lock(&chunker).flush();
+                Ok(())
+            },
             &mut || save_end(&shared, started),
-            &mut || Ok(pipe.join()),
+            &mut || {
+                pipe.join();
+                Ok(())
+            },
         ];
         for step in steps {
             match guarded(step) {

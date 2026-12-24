@@ -777,7 +777,7 @@ mod tests {
     fn stats_without_timings_or_cleanup() {
         assert!(stats(&[]).starts_with("No timings yet"));
         let untimed = Entry::from_dictation(&dict("x"), at(1, 0));
-        assert!(stats(&[untimed.clone()]).starts_with("No timings yet"));
+        assert!(stats(std::slice::from_ref(&untimed)).starts_with("No timings yet"));
         let one = timed("a", 2.0, 1.0, None, None);
         let out = stats(&[untimed, one]);
         assert!(out.starts_with("1 timed dictation  (median"));

@@ -311,6 +311,8 @@ pub fn listen(spec: &str, on_activate: Callback, on_deactivate: Option<Callback>
     Ok(Box::new(TapListener { run_loop, running, stop }))
 }
 
+// The tap's callback holds a pointer to the box's content.
+#[allow(clippy::boxed_local)]
 fn run_tap(tap: Box<Tap>, stop: &AtomicBool, ready: impl FnOnce(CFRetained<CFRunLoop>)) {
     let bit = |t: u32| 1u64 << t;
     let events = bit(CGEventType::KeyDown.0)
