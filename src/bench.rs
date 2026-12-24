@@ -9,16 +9,13 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 
-use crate::openrouter::{Remote, SttRequest};
+use crate::openrouter::{Remote, SttRequest, strip_event_tags};
 use crate::util::lock;
 
 const RETRIES: u32 = 3;
 const AUDIO_EXTS: [&str; 7] = ["wav", "mp3", "m4a", "flac", "ogg", "webm", "aac"];
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Sound-event annotations like "[pause]" or "[typing sound]".
-/// Look-behind `(?<!\w)` is checked in `strip_event_tags` since `regex` has no look-around.
-static EVENT_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[a-z][a-z _-]{1,40}\]").expect("valid regex"));
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w+(?:'\w+)*").expect("valid regex"));
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -59,22 +56,6 @@ pub struct BenchOptions {
     pub workers: usize,
     /// (format, trim) pairs to upload WAV clips as; empty = as they are.
     pub audio_variants: Vec<(String, bool)>,
-}
-
-fn strip_event_tags(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0;
-    for m in EVENT_TAG.find_iter(text) {
-        let preceded_by_word = text[..m.start()].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_');
-        if preceded_by_word {
-            continue;
-        }
-        out.push_str(&text[last..m.start()]);
-        out.push(' ');
-        last = m.end();
-    }
-    out.push_str(&text[last..]);
-    out
 }
 
 /// Lowercased words, ignoring punctuation and [sound-event] tags.
@@ -257,7 +238,7 @@ fn run_one(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let cost = if res.usage.is_empty() { None } else { res.cost() };
+    let cost = res.cost();
     Ok(Run {
         file: file.to_path_buf(),
         model: model.to_string(),

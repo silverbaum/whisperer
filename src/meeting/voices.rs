@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{Chunks, Pair, Side, Sides};
 use crate::audio;
-use crate::openrouter::{ApiError, DiarizeRequest, Remote, Segment, Usage};
+use crate::openrouter::{ApiError, DiarizeRequest, Remote, Segment, usage_cost};
 
 const RATE: u32 = 16000;
 const RATE_F: f64 = 16000.0;
@@ -27,20 +27,6 @@ const SAME: f64 = 0.35; // clips heard as one voice at least this often are one 
 const APART_S: f64 = 5.0; // someone who spoke less may be a stray piece of another speaker of the chunk
 
 type CallShares = HashMap<Pair, HashMap<i64, f64>>;
-
-/// Same formula as `openrouter::usage_cost` (kept local while `openrouter.rs` is a skeleton).
-fn usage_cost(usage: &Usage) -> f64 {
-    let Some(c) = usage.get("cost").and_then(|v| v.as_f64()) else {
-        return 0.0;
-    };
-    let byok = usage.get("is_byok").and_then(|v| v.as_bool()).unwrap_or(false);
-    let upstream = if byok {
-        usage.get("cost_details").and_then(|d| d.get("upstream_inference_cost")).and_then(|v| v.as_f64()).unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    c + upstream
-}
 
 /// Deterministic Fisher-Yates shuffle (SplitMix64): different order per roll call.
 fn shuffle<T>(items: &mut [T], seed: u64) {
@@ -132,7 +118,7 @@ fn roll_call(
             (p, norm)
         })
         .collect();
-    Ok((shares, usage_cost(&result.usage)))
+    Ok((shares, usage_cost(&result.usage).unwrap_or(0.0)))
 }
 
 /// Merge the most alike groups first (average linkage) until none are alike enough.
@@ -306,7 +292,7 @@ pub fn match_voices(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openrouter::Diarized;
+    use crate::openrouter::{Diarized, Usage};
     use serde_json::json;
     use std::sync::Mutex;
 
@@ -564,20 +550,5 @@ mod tests {
         assert_eq!(groups(&found).len(), 3);
         let max_s = diarizer.durations.lock().unwrap().iter().copied().fold(0.0_f64, f64::max);
         assert!(max_s < 900.0, "roll call too long: {max_s}s");
-    }
-
-    #[test]
-    fn byok_upstream_cost_is_counted_only_when_is_byok() {
-        let mut byok = Usage::new();
-        byok.insert("cost".into(), json!(0));
-        byok.insert("is_byok".into(), json!(true));
-        byok.insert("cost_details".into(), json!({"upstream_inference_cost": 4.79e-5}));
-        assert!((usage_cost(&byok) - 4.79e-5).abs() < 1e-12);
-
-        let mut non_byok = Usage::new();
-        non_byok.insert("cost".into(), json!(2e-6));
-        non_byok.insert("is_byok".into(), json!(false));
-        non_byok.insert("cost_details".into(), json!({"upstream_inference_cost": 4.79e-5}));
-        assert!((usage_cost(&non_byok) - 2e-6).abs() < 1e-12);
     }
 }
