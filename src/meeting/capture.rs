@@ -13,10 +13,12 @@ use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, define_class, msg_send};
-use objc2_core_graphics::CGMainDisplayID;
+use objc2::{AnyThread, ClassType, DefinedClass, define_class, msg_send, sel};
+use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID};
 use objc2_core_media::{CMAudioFormatDescriptionGetStreamBasicDescription, CMSampleBuffer};
-use objc2_foundation::{NSArray, NSError, NSOperatingSystemVersion, NSProcessInfo, NSString};
+use objc2_foundation::{
+    NSArray, NSDictionary, NSError, NSNumber, NSOperatingSystemVersion, NSProcessInfo, NSString, NSValue,
+};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamOutput,
     SCStreamOutputType,
@@ -332,7 +334,21 @@ fn main_display() -> Result<Retained<SCDisplay>, String> {
     let displays = unsafe { content.displays() };
     let main = CGMainDisplayID();
     let display = displays.iter().find(|d| unsafe { d.displayID() } == main).or_else(|| displays.firstObject());
-    display.ok_or_else(|| "no display to capture audio from".into())
+    display.or_else(|| sleeping_display(main)).ok_or_else(|| "no display to capture audio from".into())
+}
+
+/// The main display while it is asleep: macOS doesn't list it then, but its audio can be captured
+/// all the same. There is no public way to name it, hence the private initializer.
+fn sleeping_display(id: u32) -> Option<Retained<SCDisplay>> {
+    let bounds = CGDisplayBounds(id);
+    let keys = ["SCDisplayID", "SCDisplayWidth", "SCDisplayHeight", "_frame"].map(NSString::from_str);
+    let number = |n: u32| Retained::into_super(Retained::into_super(NSNumber::new_u32(n)));
+    let frame = Retained::into_super(NSValue::new(bounds));
+    let values = [number(id), number(bounds.size.width as u32), number(bounds.size.height as u32), frame];
+    let description = NSDictionary::from_retained_objects(&keys.each_ref().map(|k| &**k), &values);
+    let class = SCDisplay::class();
+    class.instance_method(sel!(initWithDict:))?;
+    unsafe { msg_send![SCDisplay::alloc(), initWithDict: &*description] }
 }
 
 #[cfg(test)]
