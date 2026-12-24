@@ -538,7 +538,7 @@ impl<Id: Copy + PartialEq> Form<Id> {
 
         let reveal = focus.is_some() && self.revealed != focus;
         self.revealed = focus;
-        let max = total - area.height;
+        let max = total.saturating_sub(area.height);
         if reveal {
             let cells = rows.iter().zip(&placed).flat_map(|(row, cells)| row.cells.iter().zip(cells));
             let mine: Vec<(Id, Rect)> = cells

@@ -24,7 +24,7 @@ use super::chunker::Chunk;
 use crate::audio;
 use crate::config::Paths;
 use crate::openrouter::Segment;
-use crate::util::{FileLock, lock, make_dirs, try_flock, write_atomic};
+use crate::util::{FileLock, lock, make_dirs, py_repr, try_flock, write_atomic};
 
 const FLAC_MAGIC: &[u8] = b"fLaC";
 /// Held by the process that records or changes the meeting.
@@ -192,6 +192,11 @@ fn status_name(status: ChunkStatus) -> &'static str {
     }
 }
 
+/// JSON has no NaN or infinity, and a null would make the file unreadable.
+fn finite(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
 pub fn save_meta(meeting: &Meeting) -> io::Result<()> {
     // The keys and their order are those of the Python version's dataclass.
     let chunks: Vec<Value> = meeting
@@ -201,12 +206,12 @@ pub fn save_meta(meeting: &Meeting) -> io::Result<()> {
             let segments: Vec<Value> = c
                 .segments
                 .iter()
-                .map(|s| json!({"start": s.start, "end": s.end, "speaker": s.speaker, "text": s.text}))
+                .map(|s| json!({"start": finite(s.start), "end": finite(s.end), "speaker": s.speaker, "text": s.text}))
                 .collect();
             let sides: serde_json::Map<String, Value> =
                 c.sides.iter().map(|(s, side)| (s.to_string(), json!(side.as_str()))).collect();
             json!({
-                "index": c.index, "offset_s": c.offset_s, "duration_s": c.duration_s,
+                "index": c.index, "offset_s": finite(c.offset_s), "duration_s": finite(c.duration_s),
                 "status": status_name(c.status), "error": c.error, "segments": segments, "sides": sides,
             })
         })
@@ -215,10 +220,10 @@ pub fn save_meta(meeting: &Meeting) -> io::Result<()> {
         meeting.speakers.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
     let data = json!({
         "title": meeting.title, "started": meeting.started, "ended": meeting.ended,
-        "duration_s": meeting.duration_s, "model": meeting.model, "summary_model": meeting.summary_model,
-        "chunks": chunks, "cost_stt": meeting.cost_stt, "cost_summary": meeting.cost_summary,
+        "duration_s": finite(meeting.duration_s), "model": meeting.model, "summary_model": meeting.summary_model,
+        "chunks": chunks, "cost_stt": finite(meeting.cost_stt), "cost_summary": finite(meeting.cost_summary),
         "summary_status": meeting.summary_status, "speakers": speakers,
-        "cleanup_status": meeting.cleanup_status, "cost_cleanup": meeting.cost_cleanup,
+        "cleanup_status": meeting.cleanup_status, "cost_cleanup": finite(meeting.cost_cleanup),
         "cleanup_model": meeting.cleanup_model, "you": meeting.you, "names": meeting.names,
     });
     let mut text = serde_json::to_string_pretty(&data).map_err(io::Error::other)?;
@@ -333,7 +338,11 @@ pub fn load_meta(folder: &Path) -> io::Result<Meeting> {
 /// meeting (the encode and the part write run outside it); if meta.json can't be written the
 /// in-memory list is restored.
 pub fn save_chunk(meeting: &Mutex<Meeting>, chunk: &Chunk, status: ChunkStatus) -> io::Result<()> {
-    let data = audio::encode(&audio::to_i16(&chunk.samples), chunk.sample_rate, "flac").map_err(io::Error::other)?;
+    // Without sound there is no file worth sending: an empty one counts as unreadable.
+    let data = match chunk.samples.is_empty() {
+        true => vec![],
+        false => audio::encode(&audio::to_i16(&chunk.samples), chunk.sample_rate, "flac").map_err(io::Error::other)?,
+    };
     write_chunk(meeting, chunk, status, &data)
 }
 
@@ -502,27 +511,6 @@ pub fn resolve(paths: &Paths, spec: &str) -> Result<Meeting, String> {
             Err(format!("meeting id {} is ambiguous: {}", py_repr(spec), ids.join(", ")))
         }
     }
-}
-
-/// `repr(str)` as Python prints it, for messages: single quotes unless the text has only those.
-fn py_repr(s: &str) -> String {
-    let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
-    let mut out = String::from(quote);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
 }
 
 pub fn delete(meeting: &Meeting) -> io::Result<()> {
@@ -955,12 +943,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let m = Mutex::new(new(&paths(&dir), when()));
         save_chunk(&m, &chunk(1, 0.0), ChunkStatus::Pending).unwrap();
+        save_chunk(&m, &Chunk { samples: vec![], ..chunk(3, 0.0) }, ChunkStatus::Pending).unwrap();
         let m = lock(&m);
         assert!(read_audio(&m.chunk_path(1)).unwrap().starts_with(b"fLaC"));
         let samples = chunk_samples(&m, 1).unwrap();
         assert_eq!(samples.len(), 16000);
         assert!((samples[100] - 0.1).abs() < 1e-3);
         assert_eq!(chunk_samples(&m, 2), None);
+        assert_eq!(read_audio(&m.chunk_path(3)), None); // nothing to send
         fs::write(m.chunk_path(1), b"fLaC but not really").unwrap();
         assert_eq!(chunk_samples(&m, 1), None);
     }

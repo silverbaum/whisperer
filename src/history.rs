@@ -9,8 +9,10 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use chrono::{NaiveDate, NaiveDateTime};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -47,19 +49,21 @@ fn round3(v: f64) -> f64 {
     format!("{v:.3}").parse().unwrap_or(v)
 }
 
+static ISO: LazyLock<Regex> = LazyLock::new(|| {
+    let date = r"(\d{4})(?:-(\d\d)-(\d\d)|(\d\d)(\d\d))";
+    let time = r"(\d\d)(?::?(\d\d)(?::?(\d\d)(?:[.,](\d{1,6})\d*)?)?)?";
+    let zone = r"Z|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d(?::?[0-5]\d(?:\.\d+)?)?)?";
+    Regex::new(&format!("^{date}(?:[Tt ]{time}(?:{zone})?)?$").replace(r"\d", "[0-9]")).expect("valid regex")
+});
+
 /// What Python's `datetime.fromisoformat` reads of the formats whisperer writes or a person
-/// might type: a date, optionally a time (with seconds and fractions), `T` or a space between,
-/// and a trailing zone, which is ignored.
+/// might type: a date, optionally a time, and a zone, which is ignored.
 fn parse_time(time: &str) -> Option<NaiveDateTime> {
-    let local = time.strip_suffix('Z').unwrap_or(time);
-    let local = match local.rfind(['+', '-']) {
-        Some(i) if i > 10 => &local[..i],
-        _ => local,
-    };
-    ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"]
-        .iter()
-        .find_map(|f| NaiveDateTime::parse_from_str(local, f).ok())
-        .or_else(|| NaiveDate::parse_from_str(local, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0))
+    let found = ISO.captures(time)?;
+    let part = |i: usize| found.get(i).and_then(|m| m.as_str().parse::<u32>().ok());
+    let date = NaiveDate::from_ymd_opt(part(1)? as i32, part(2).or(part(4))?, part(3).or(part(5))?)?;
+    let micros = found.get(9).map_or(0, |m| format!("{:0<6}", m.as_str()).parse().unwrap_or(0));
+    date.and_hms_micro_opt(part(6).unwrap_or(0), part(7).unwrap_or(0), part(8).unwrap_or(0), micros)
 }
 
 impl Entry {
@@ -660,9 +664,11 @@ mod tests {
         assert_eq!(t("2026-12-24T09:05:07+02:00").as_deref(), Some("2026-12-24 09:05:07"));
         assert_eq!(t("2026-12-24T09:05:07Z").as_deref(), Some("2026-12-24 09:05:07"));
         assert_eq!(t("2026-12-24").as_deref(), Some("2026-12-24 00:00:00"));
-        assert_eq!(t("yesterday"), None);
-        assert_eq!(t(""), None);
-        assert_eq!(t("2026-13-01T00:00:00"), None);
+        assert_eq!(t("20261224t0905").as_deref(), Some("2026-12-24 09:05:00"));
+        assert_eq!(t("2026-12-24T09").as_deref(), Some("2026-12-24 09:00:00"));
+        for bad in ["yesterday", "", "2026-13-01T00:00:00", "2026-12-24Z", "2026-12-24T09:05:07+garbage"] {
+            assert_eq!(t(bad), None, "{bad}");
+        }
     }
 
     #[test]

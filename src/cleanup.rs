@@ -12,9 +12,10 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 
 use crate::openrouter::{
-    Api, Body, HttpError, Method, Request, Usage, first_chars, provider_body, py_repr, py_strip, secs, split_provider,
+    Api, Body, HttpError, Method, Request, Usage, first_chars, provider_body, py_strip, secs, split_provider,
     status_error,
 };
+use crate::util::py_repr;
 
 pub const DEFAULT_CLEANUP_MODEL: &str = "openai/gpt-6-luna";
 /// "auto", "off", or an effort: minimal / low / medium / high.

@@ -12,6 +12,8 @@ use base64::Engine as _;
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use crate::util::py_repr;
+
 pub const BASE_URL: &str = "https://openrouter.ai/api/v1";
 pub const DEFAULT_DATA_POLICY: &str = "zdr";
 pub const DATA_POLICIES: [&str; 3] = ["zdr", "deny", "any"];
@@ -172,7 +174,7 @@ fn prepare<B>(rb: ureq::RequestBuilder<B>, request: &Request, upload: usize) -> 
         .timeout_resolve(t)
         .timeout_connect(t)
         .timeout_send_request(t)
-        .timeout_send_body(Some(request.timeout + Duration::from_secs_f64(upload as f64 / UPLOAD_BYTES_PER_S)))
+        .timeout_send_body(Some(request.timeout.saturating_add(secs(upload as f64 / UPLOAD_BYTES_PER_S))))
         .timeout_recv_response(t)
         .timeout_per_read(t)
         .build()
@@ -382,7 +384,7 @@ impl Api {
             if !RETRY_STATUSES.contains(&resp.status) || attempt == retries {
                 return Ok(resp);
             }
-            let mut delay = RETRY_BASE_DELAY * 2f64.powi(attempt as i32);
+            let mut delay = RETRY_BASE_DELAY * 2f64.powi(attempt.min(10) as i32);
             // A header that isn't a number is ignored (NaN too: Python's max/min would keep `delay`).
             if let Some(wait) = resp.header("retry-after").and_then(|v| v.trim().parse::<f64>().ok())
                 && !wait.is_nan()
@@ -865,32 +867,6 @@ fn py_type(v: &Value) -> &'static str {
     }
 }
 
-/// The text of a Python `repr(str)`, close enough for messages.
-pub(crate) fn py_repr(s: &str) -> String {
-    let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
-    let mut out = String::from(quote);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => {
-                out.push('\\');
-                out.push(c);
-            }
-            c if c.is_control() || (c.is_whitespace() && c != ' ') => match c as u32 {
-                n if n < 0x100 => out.push_str(&format!("\\x{n:02x}")),
-                n if n < 0x10000 => out.push_str(&format!("\\u{n:04x}")),
-                n => out.push_str(&format!("\\U{n:08x}")),
-            },
-            c => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
-}
-
 /// `float(v)`.
 fn py_float(v: &Value) -> Result<f64, String> {
     match v {
@@ -906,7 +882,7 @@ fn py_int(v: &Value) -> Result<i64, String> {
     match v {
         Value::Number(n) => n
             .as_i64()
-            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64))
+            .or_else(|| n.as_f64().filter(|f| f.abs() < i64::MAX as f64).map(|f| f as i64))
             .ok_or_else(|| "int too large".to_string()),
         Value::Bool(b) => Ok(i64::from(*b)),
         Value::String(s) => {

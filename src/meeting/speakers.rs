@@ -140,7 +140,7 @@ fn parse(reply: &str) -> HashMap<Pair, String> {
 pub fn reconcile(chunks: &Chunks, sides: &Sides, model: &str, data_policy: &str, remote: &dyn Remote) -> Reconciled {
     let pairs = pairs(chunks);
     let fallback = |usage: Usage| Reconciled {
-        mapping: pairs.iter().map(|&(c, s)| ((c, s), format!("Speaker c{c}-{}", s + 1))).collect(),
+        mapping: pairs.iter().map(|&(c, s)| ((c, s), format!("Speaker c{c}-{}", s.saturating_add(1)))).collect(),
         ok: false,
         usage,
     };

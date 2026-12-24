@@ -18,7 +18,7 @@ use regex::{NoExpand, Regex};
 
 use crate::cleanup::{DEFAULT_CLEANUP_MODEL, DEFAULT_CLEANUP_REASONING, DEFAULT_CLEANUP_ROUTING};
 use crate::openrouter::{DATA_POLICIES, DEFAULT_DATA_POLICY};
-use crate::util::{lock, write_atomic};
+use crate::util::{lock, py_repr, write_atomic};
 use crate::{BENCH_MODELS, DEFAULT_MODEL, DRAFT_MODEL};
 
 // ---------------------------------------------------------------- context
@@ -328,37 +328,15 @@ impl fmt::Display for Value {
 }
 
 /// Python's `repr` of a value from the file, for the warning about a bad one.
-fn py_repr(v: &toml::Value) -> String {
+fn repr(v: &toml::Value) -> String {
     use toml::Value as T;
     match v {
-        T::String(s) => {
-            let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
-            let mut out = String::from(quote);
-            for c in s.chars() {
-                match c {
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    c if c == quote => {
-                        out.push('\\');
-                        out.push(c);
-                    }
-                    c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
-                    c => out.push(c),
-                }
-            }
-            out.push(quote);
-            out
-        }
+        T::String(s) => py_repr(s),
         T::Boolean(b) => if *b { "True" } else { "False" }.into(),
-        T::Array(a) => format!("[{}]", a.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
+        T::Array(a) => format!("[{}]", a.iter().map(repr).collect::<Vec<_>>().join(", ")),
         T::Table(t) => format!(
             "{{{}}}",
-            t.iter()
-                .map(|(k, v)| format!("{}: {}", py_repr(&k.as_str().into()), py_repr(v)))
-                .collect::<Vec<_>>()
-                .join(", ")
+            t.iter().map(|(k, v)| format!("{}: {}", py_repr(k), repr(v))).collect::<Vec<_>>().join(", ")
         ),
         other => other.to_string(),
     }
@@ -455,7 +433,7 @@ impl Config {
             eprintln!(
                 "whisperer: ignoring {} = {} in {}: {why}",
                 opt.key,
-                py_repr(raw),
+                repr(raw),
                 self.paths.config_file().display()
             );
         }
@@ -505,7 +483,8 @@ impl Config {
             return Err(ConfigError(format!("{key} {why}")));
         }
         let path = self.ensure_config_file().map_err(|e| io_error("create", &self.paths.config_file(), e))?;
-        let mut text = fs::read_to_string(&path).map_err(|e| io_error("read", &path, e))?;
+        let text = fs::read_to_string(&path).map_err(|e| io_error("read", &path, e))?;
+        let mut text = text.replace("\r\n", "\n");
         let key = regex::escape(key);
         let (active, commented) = (line_pattern(&key, ""), line_pattern(&key, "#\\s*"));
         match value {
@@ -908,10 +887,10 @@ mod tests {
 
     #[test]
     fn python_repr_in_warnings() {
-        assert_eq!(py_repr(&toml::Value::String("it's".into())), "\"it's\"");
-        assert_eq!(py_repr(&toml::Value::String("a'b\"c\n".into())), "'a\\'b\"c\\n'");
-        assert_eq!(py_repr(&toml::Value::Boolean(true)), "True");
-        assert_eq!(py_repr(&toml::Value::Array(vec![toml::Value::Integer(1), "x".into()])), "[1, 'x']");
+        assert_eq!(repr(&toml::Value::String("it's".into())), "\"it's\"");
+        assert_eq!(repr(&toml::Value::String("a'b\"c\n".into())), "'a\\'b\"c\\n'");
+        assert_eq!(repr(&toml::Value::Boolean(true)), "True");
+        assert_eq!(repr(&toml::Value::Array(vec![toml::Value::Integer(1), "x".into()])), "[1, 'x']");
     }
 
     #[test]

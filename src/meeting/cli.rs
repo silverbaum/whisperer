@@ -22,10 +22,10 @@ use super::{Chunks, Pair, Side, labels, query, voices};
 use crate::config::{Config, ConfigError, Paths};
 use crate::credentials::Credentials;
 use crate::devices::{self, InputDevice};
-use crate::openrouter::{Api, DiarizeRequest, Remote, py_repr, usage_cost};
+use crate::openrouter::{Api, DiarizeRequest, Remote, usage_cost};
 use crate::permissions::{self, Permission};
 use crate::sounds::{self, Sound};
-use crate::util::{lock, write_atomic};
+use crate::util::{lock, py_repr, write_atomic};
 use crate::world::instance_lock;
 
 const STATUS_EVERY: Duration = Duration::from_secs(2);

@@ -44,7 +44,7 @@ static TURN: LazyLock<Regex> =
 static NOT_SPEECH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(#|\*\[)").expect("valid regex")); // the title and gap notes
 static ANSWER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<clean>(.*?)</clean>").expect("valid regex"));
 static NUMBERED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\[(\d+)\]\s*(.*)$").expect("valid regex"));
-static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w+").expect("valid regex"));
+static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\w\p{N}]+").expect("valid regex"));
 
 // Small enough that models keep the numbering straight, large enough for context.
 const BATCH_CHARS: usize = 6000;
@@ -168,7 +168,7 @@ fn answers(reply: &str, batch: &[Turn]) -> Vec<(usize, String)> {
 /// Share of the letter trigrams of the text with fewer of them that the other has too.
 fn overlap(a: &str, b: &str) -> f64 {
     let trigrams = |text: &str| -> HashSet<String> {
-        let lower = text.to_lowercase();
+        let lower = text.to_lowercase().replace('ß', "ss");
         let text: Vec<char> =
             WORD.find_iter(&lower).map(|m| m.as_str()).collect::<Vec<_>>().join(" ").chars().collect();
         text.windows(3).map(|w| w.iter().collect()).collect()
