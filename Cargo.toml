@@ -1,0 +1,59 @@
+[package]
+name = "whisperer"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Push-to-talk dictation for macOS via OpenRouter speech-to-text models"
+license = "GPL-3.0-only"
+repository = "https://github.com/silverbaum/whisperer"
+publish = false
+exclude = ["/src/whisperer", "/tests/*.py"]
+
+[lib]
+name = "whisperer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "whisperer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = "0.4"
+clap = { version = "4.6", features = ["derive", "wrap_help"] }
+claxon = "0.4"
+crossterm = "0.29"
+flacenc = "0.5"
+libc = "0.2"
+ogg = "0.9"
+pulldown-cmark = { version = "0.13", default-features = false }
+ratatui = "0.30"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+shlex = "1"
+toml = "1"
+unicode-width = "0.2"
+unsafe-libopus = "0.2"
+ureq = { version = "3.6", features = ["json"] }
+vorbis_rs = "0.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-foundation = "0.3"
+objc2-screen-capture-kit = "0.3"
+security-framework = "3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 4
