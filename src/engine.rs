@@ -1313,3 +1313,808 @@ fn panic_text(e: &(dyn Any + Send)) -> String {
         .or_else(|| e.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "internal error".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::openrouter::Usage;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::mpsc;
+
+    /// A 0.2 s tone, encoded like a recording.
+    fn clip() -> Vec<u8> {
+        let tone = |i| ((f64::from(i) * 440.0 * std::f64::consts::TAU / 16000.0).sin() * 8000.0) as i16;
+        crate::audio::encode_wav(&(0..3200).map(tone).collect::<Vec<_>>(), 16000)
+    }
+
+    fn usage(cost: f64) -> Usage {
+        serde_json::json!({ "cost": cost }).as_object().unwrap().clone()
+    }
+
+    type Transcribe = Box<dyn Fn(usize, &[u8], &SttRequest) -> Result<Transcript, ApiError> + Send + Sync>;
+    type Cleanup = Box<dyn Fn(&str) -> CleanupResult + Send + Sync>;
+
+    struct FakeWorld {
+        transcribe: Transcribe,
+        cleanup: Cleanup,
+        insert_error: Option<InsertError>,
+        requests: Mutex<Vec<(SttRequest, Vec<u8>)>>,
+        cleanups: Mutex<Vec<CleanupRequest>>,
+        inserted: Mutex<Vec<(String, String)>>,
+        copied: Mutex<Vec<String>>,
+        sounds: Mutex<Vec<Sound>>,
+        hotkey: Mutex<Option<(String, Callback, Option<Callback>)>>,
+    }
+
+    impl Default for FakeWorld {
+        fn default() -> Self {
+            FakeWorld {
+                transcribe: says("um hello world"),
+                cleanup: Box::new(|_| CleanupResult {
+                    text: "Hello world.".into(),
+                    usage: usage(0.0002),
+                    provider: Some("DeepInfra".into()),
+                    ..CleanupResult::default()
+                }),
+                insert_error: None,
+                requests: Mutex::default(),
+                cleanups: Mutex::default(),
+                inserted: Mutex::default(),
+                copied: Mutex::default(),
+                sounds: Mutex::default(),
+                hotkey: Mutex::default(),
+            }
+        }
+    }
+
+    fn heard(text: &str) -> Result<Transcript, ApiError> {
+        Ok(Transcript { text: text.into(), usage: usage(0.001), ..Transcript::default() })
+    }
+    fn says(text: &'static str) -> Transcribe {
+        Box::new(move |_, _, _| heard(text))
+    }
+    fn fails() -> Transcribe {
+        Box::new(|_, _, _| Err(ApiError::http(503, "HTTP 503: down")))
+    }
+
+    struct NoListener;
+    impl Listener for NoListener {
+        fn stop(&self) {}
+    }
+
+    impl World for FakeWorld {
+        fn transcribe(&self, audio: &[u8], req: &SttRequest) -> Result<Transcript, ApiError> {
+            let n = {
+                let mut requests = lock(&self.requests);
+                requests.push((req.clone(), audio.to_vec()));
+                requests.len()
+            };
+            (self.transcribe)(n, audio, req)
+        }
+        fn cleanup(&self, text: &str, req: &CleanupRequest) -> CleanupResult {
+            lock(&self.cleanups).push(req.clone());
+            (self.cleanup)(text)
+        }
+        fn insert(&self, text: &str, method: &str) -> Result<(), InsertError> {
+            if let Some(e) = &self.insert_error {
+                return Err(e.clone());
+            }
+            lock(&self.inserted).push((text.into(), method.into()));
+            Ok(())
+        }
+        fn copy(&self, text: &str) -> Result<(), String> {
+            lock(&self.copied).push(text.into());
+            Ok(())
+        }
+        fn resolve_device(&self, _spec: Option<&str>) -> Option<InputDevice> {
+            None
+        }
+        fn listen(&self, hotkey: &str, on: Callback, off: Option<Callback>) -> Result<Box<dyn Listener>, String> {
+            if hotkey == "bad" {
+                return Err("invalid hotkey 'bad'".into());
+            }
+            *lock(&self.hotkey) = Some((hotkey.into(), on, off));
+            Ok(Box::new(NoListener))
+        }
+        fn play(&self, sound: Sound) {
+            lock(&self.sounds).push(sound);
+        }
+        fn host_app(&self) -> String {
+            "TestTerm".into()
+        }
+    }
+
+    type Hook = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+    struct FakeMic {
+        recording: AtomicBool,
+        seconds: f64,
+        peak: u32,
+        on_start: Hook,
+        on_stop: Hook,
+        stops: AtomicUsize,
+        abandoned: AtomicBool,
+    }
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+    impl Default for FakeMic {
+        fn default() -> Self {
+            FakeMic {
+                recording: AtomicBool::new(false),
+                seconds: 1.5,
+                peak: 3, // room noise is not a permission problem
+                on_start: Box::new(|| Ok(())),
+                on_stop: Box::new(|| Ok(())),
+                stops: AtomicUsize::new(0),
+                abandoned: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl Mic for FakeMic {
+        fn start(&self, _: Option<&InputDevice>) -> Result<(), String> {
+            (self.on_start)()?;
+            self.recording.store(true, SeqCst);
+            Ok(())
+        }
+        fn stop(&self) -> Result<(Vec<u8>, f64), String> {
+            self.stops.fetch_add(1, SeqCst);
+            let result = (self.on_stop)();
+            self.recording.store(false, SeqCst);
+            result.map(|()| (clip(), self.seconds))
+        }
+        fn recording(&self) -> bool {
+            self.recording.load(SeqCst)
+        }
+        fn level(&self) -> f32 {
+            0.1
+        }
+        fn peak(&self) -> u32 {
+            self.peak
+        }
+        fn abandon(&self) {
+            self.abandoned.store(true, SeqCst);
+        }
+    }
+
+    struct Rig {
+        engine: Engine,
+        world: Arc<FakeWorld>,
+        mic: Arc<FakeMic>,
+        events: Arc<Mutex<Vec<Event>>>,
+        dir: tempfile::TempDir,
+    }
+
+    fn rig(world: FakeWorld, mic: FakeMic, change: impl FnOnce(&mut Settings)) -> Rig {
+        rig_with(world, mic, change, Duration::from_secs(5))
+    }
+
+    fn rig_with(world: FakeWorld, mic: FakeMic, change: impl FnOnce(&mut Settings), stop_deadline: Duration) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::load(&Config::for_test(dir.path())).unwrap();
+        settings.model = "stt/model".into();
+        settings.cleanup_model = "chat/model".into();
+        settings.cleanup = false;
+        change(&mut settings);
+        let (world, mic, events) = (Arc::new(world), Arc::new(mic), Arc::new(Mutex::new(vec![])));
+        let sink = events.clone();
+        let engine = Engine::with_deadlines(
+            Arc::new(Mutex::new(settings)),
+            world.clone(),
+            mic.clone(),
+            dir.path().join("failed"),
+            move |e| lock(&sink).push(e),
+            Duration::from_secs(5),
+            stop_deadline,
+        );
+        engine.start().unwrap();
+        Rig { engine, world, mic, events, dir }
+    }
+
+    fn plain() -> Rig {
+        rig(FakeWorld::default(), FakeMic::default(), |_| {})
+    }
+
+    impl Rig {
+        fn press(&self) {
+            self.engine.inner.call(Inner::toggle);
+        }
+        fn dictate(&self) {
+            self.press();
+            self.press();
+        }
+        fn enqueue(&self) {
+            self.engine.inner.enqueue(clip(), 1.0, true, false, None);
+        }
+        fn wait_idle(&self) {
+            self.engine.inner.call(|_, _| {});
+            let until = Instant::now() + Duration::from_secs(5);
+            while {
+                let st = lock(&self.engine.inner.state);
+                st.busy || !st.jobs.is_empty()
+            } {
+                assert!(Instant::now() < until, "the worker never finished");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        fn process(&self) -> Option<Dictation> {
+            self.engine.process(&clip(), &ProcessOptions { seconds: 1.0, audio_format: "wav".into(), insert: true })
+        }
+        fn events(&self) -> Vec<Event> {
+            lock(&self.events).clone()
+        }
+        fn phases(&self) -> Vec<Phase> {
+            self.events()
+                .iter()
+                .filter_map(|e| if let Event::PhaseChanged { phase, .. } = e { Some(*phase) } else { None })
+                .collect()
+        }
+        fn notices(&self, wanted: Severity) -> Vec<String> {
+            self.events()
+                .into_iter()
+                .filter_map(|e| match e {
+                    Event::Notice { message, level, .. } if level == wanted => Some(message),
+                    _ => None,
+                })
+                .collect()
+        }
+        fn dictations(&self) -> Vec<Dictation> {
+            self.events()
+                .into_iter()
+                .filter_map(|e| if let Event::Dictation(d) = e { Some(*d) } else { None })
+                .collect()
+        }
+        fn inserted(&self) -> Vec<String> {
+            lock(&self.world.inserted).iter().map(|(t, _)| t.clone()).collect()
+        }
+        fn requests(&self) -> Vec<SttRequest> {
+            lock(&self.world.requests).iter().map(|(r, _)| r.clone()).collect()
+        }
+        fn last_failed(&self) -> Option<PathBuf> {
+            lock(&self.engine.inner.state).last_failed.as_ref().map(|(p, _)| p.clone())
+        }
+        fn failed_clips(&self) -> usize {
+            fs::read_dir(self.dir.path().join("failed")).map_or(0, |d| d.count())
+        }
+    }
+
+    /// Blocks until released (at the latest after 5 s) and tells when it is reached.
+    fn gate() -> (impl Fn() + Send + Sync + 'static, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (reached, reached_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let block = move || {
+            let _ = reached.send(());
+            let _ = lock(&release_rx).recv_timeout(Duration::from_secs(5));
+        };
+        (block, reached_rx, release)
+    }
+
+    const SOON: Duration = Duration::from_secs(5);
+
+    // ------------------------------------------------------------ one dictation
+
+    #[test]
+    fn a_dictation_without_cleanup_inserts_the_raw_text() {
+        let r = plain();
+        let d = r.process().unwrap();
+        assert_eq!((d.text.as_str(), d.inserted, &d.cleanup_model), ("um hello world", true, &None));
+        assert_eq!(*lock(&r.world.inserted), [("um hello world".to_string(), "paste".to_string())]);
+        assert_eq!(r.phases(), [Phase::Transcribing, Phase::Idle]);
+        assert_eq!(d.cost(), Some(0.001));
+        assert!(d.cleanup_s.is_none() && d.cleanup_outcome.is_none() && d.queue_s.is_none());
+        assert_eq!(r.requests()[0].timeout, stt_timeout(1.0));
+        assert!(lock(&r.world.cleanups).is_empty());
+    }
+
+    #[test]
+    fn cleanup_replaces_the_text_and_its_cost_is_added() {
+        let r = rig(FakeWorld::default(), FakeMic::default(), |s| {
+            s.cleanup = true;
+            s.cleanup_reasoning = "low".into();
+            s.keyterms = vec!["Unisport".into()];
+            s.trailing_space = true;
+            s.data_policy = "deny".into();
+        });
+        let d = r.process().unwrap();
+        assert_eq!((d.raw.as_str(), d.text.as_str()), ("um hello world", "Hello world."));
+        assert_eq!(r.inserted(), ["Hello world. "]);
+        let c = lock(&r.world.cleanups)[0].clone();
+        assert_eq!((c.model.as_str(), c.reasoning.as_str(), c.data_policy.as_str()), ("chat/model", "low", "deny"));
+        assert_eq!((c.keyterms, c.guide.as_deref()), (vec!["Unisport".to_string()], Some(DEFAULT_GUIDE)));
+        assert_eq!((r.requests()[0].keyterms.len(), r.requests()[0].data_policy.as_str()), (1, "deny"));
+        assert_eq!(r.phases(), [Phase::Transcribing, Phase::Cleaning, Phase::Idle]);
+        assert!((d.cost().unwrap() - 0.0012).abs() < 1e-9 && (r.engine.session_cost() - 0.0012).abs() < 1e-9);
+        assert_eq!((d.cleanup_outcome.as_deref(), d.cleanup_provider.as_deref()), (Some("changed"), Some("DeepInfra")));
+    }
+
+    #[test]
+    fn switched_off_guide_and_key_terms_are_not_sent() {
+        let r = rig(FakeWorld::default(), FakeMic::default(), |s| {
+            s.cleanup = true;
+            s.cleanup_guide = false;
+            s.cleanup_guide_text = Some("my examples".into());
+            s.keyterms = vec!["Kvasir".into()];
+            s.use_keyterms = false;
+        });
+        r.process();
+        assert!(r.requests()[0].keyterms.is_empty());
+        let c = lock(&r.world.cleanups)[0].clone();
+        assert!(c.keyterms.is_empty() && c.guide.is_none());
+        lock(&r.engine.inner.settings).cleanup_guide = true;
+        r.process();
+        assert_eq!(
+            lock(&r.world.cleanups)[1].guide.as_deref(),
+            Some("my examples"),
+            "and changes apply to the next one"
+        );
+    }
+
+    #[test]
+    fn a_cleanup_that_fails_or_panics_never_loses_the_transcript() {
+        let problem = || CleanupResult {
+            text: "um hello world".into(),
+            problem: Some("timed out after 6s".into()),
+            ..Default::default()
+        };
+        for (cleanup, outcome) in [
+            (Box::new(move |_: &str| problem()) as Cleanup, "fallback: timed out after 6s"),
+            (Box::new(|_: &str| panic!("boom")), "fallback: failed unexpectedly (boom)"),
+            (Box::new(|t: &str| CleanupResult { text: t.into(), ..Default::default() }), "unchanged"),
+        ] {
+            let r = rig(FakeWorld { cleanup, ..Default::default() }, FakeMic::default(), |s| s.cleanup = true);
+            let d = r.process().unwrap();
+            assert_eq!(d.cleanup_outcome.as_deref(), Some(outcome));
+            assert_eq!(r.inserted(), ["um hello world"]);
+            assert_eq!(r.notices(Severity::Warn).len(), usize::from(outcome != "unchanged"));
+        }
+    }
+
+    #[test]
+    fn stage_timings_and_what_served_the_request_are_kept() {
+        let transcribe: Transcribe =
+            Box::new(|_, _, _| heard("hi").map(|t| Transcript { provider: Some("Azure".into()), ..t }));
+        let r = rig(FakeWorld { transcribe, ..Default::default() }, FakeMic::default(), |s| s.cleanup = true);
+        let job = Job { queued_at: Instant::now() - Duration::from_millis(500), ..job() };
+        let d = r.engine.inner.process(Gen(None), &job, "wav", Some(job.queued_at)).unwrap();
+        assert!(d.queue_s.unwrap() >= 0.5 && d.total_s.unwrap() >= d.queue_s.unwrap() + d.stt_s.unwrap());
+        assert_eq!(d.stt_provider.as_deref(), Some("Azure"));
+        assert!(d.timing_text().contains(" s (queue 0.5"), "{}", d.timing_text());
+        assert_eq!(
+            timing_text(Some(1.424), Some(0.01), Some(0.91), None, Some(0.126)),
+            "1.42 s (transcribe 0.91 · paste 0.13)"
+        );
+        assert_eq!(timing_text(None, None, Some(1.0), None, None), "");
+    }
+
+    fn job() -> Job {
+        Job {
+            audio: clip(),
+            seconds: 1.0,
+            epoch: 0,
+            queued_at: Instant::now(),
+            insert: true,
+            copy_only: false,
+            source_clip: None,
+        }
+    }
+
+    #[test]
+    fn an_empty_transcript_is_not_inserted() {
+        let r = rig(FakeWorld { transcribe: says(""), ..Default::default() }, FakeMic::default(), |_| {});
+        assert_eq!(r.process(), None);
+        assert!(r.inserted().is_empty() && r.notices(Severity::Warn) == ["empty transcript"]);
+    }
+
+    #[test]
+    fn text_that_could_not_be_inserted_is_still_reported() {
+        let world = |e| FakeWorld { insert_error: Some(e), ..Default::default() };
+        let r = rig(world(InsertError::Failed("no focus".into())), FakeMic::default(), |_| {});
+        assert!(!r.process().unwrap().inserted);
+        assert_eq!(r.notices(Severity::Error), ["could not insert text: no focus"]);
+        // A missing permission is a heads-up (the text is on the clipboard), not a failure.
+        let r = rig(world(InsertError::NeedsPermission("Press ⌘V.".into())), FakeMic::default(), |_| {});
+        assert!(!r.process().unwrap().inserted);
+        assert_eq!(r.notices(Severity::Warn), ["Press ⌘V."]);
+        assert!(!lock(&r.world.sounds).contains(&Sound::Error));
+    }
+
+    #[test]
+    fn refused_key_terms_are_explained() {
+        let transcribe: Transcribe =
+            Box::new(|_, _, _| heard("hello").map(|t| Transcript { keyterms_dropped: true, ..t }));
+        let r = rig(FakeWorld { transcribe, ..Default::default() }, FakeMic::default(), |s| {
+            s.keyterms = vec!["Kvasir".into()]
+        });
+        r.process();
+        assert!(r.notices(Severity::Warn)[0].contains("doesn't accept key terms"));
+        lock(&r.engine.inner.settings).keyterms.clear();
+        r.process();
+        assert!(r.notices(Severity::Warn)[1].contains("doesn't accept the prompt hint"));
+    }
+
+    // ------------------------------------------------------------ upload format
+
+    #[test]
+    fn recordings_go_as_flac_and_other_files_untouched() {
+        let r = plain();
+        r.process();
+        assert_eq!(r.requests()[0].audio_format, "flac");
+        for (audio, format) in [(&b"MP3"[..], "mp3"), (b"RIFFnot a recording", "wav")] {
+            let opts = ProcessOptions { seconds: 0.0, audio_format: format.into(), insert: false };
+            assert!(!r.engine.process(audio, &opts).unwrap().inserted);
+            let (req, sent) = lock(&r.world.requests).last().cloned().unwrap();
+            assert_eq!((req.audio_format.as_str(), sent.as_slice()), (format, audio));
+        }
+        assert!(r.notices(Severity::Warn).is_empty());
+    }
+
+    #[test]
+    fn a_model_that_refuses_the_format_gets_wav_for_the_session() {
+        let transcribe: Transcribe = Box::new(|_, _, req| match req.audio_format.as_str() {
+            "wav" => heard("ok"),
+            _ => Err(ApiError::http(400, "HTTP 400: bad audio")),
+        });
+        let r = rig(FakeWorld { transcribe, ..Default::default() }, FakeMic::default(), |_| {});
+        assert_eq!(r.process().unwrap().text, "ok");
+        assert!(r.notices(Severity::Warn)[0].contains("rejected the flac upload"));
+        r.process();
+        let formats: Vec<_> = r.requests().into_iter().map(|r| r.audio_format).collect();
+        assert_eq!(formats, ["flac", "wav", "wav"]);
+    }
+
+    #[test]
+    fn a_400_about_something_else_does_not_blame_the_format() {
+        let transcribe: Transcribe = Box::new(|_, _, _| Err(ApiError::http(400, "HTTP 400: bad language")));
+        let r = rig(FakeWorld { transcribe, ..Default::default() }, FakeMic::default(), |_| {});
+        r.process();
+        r.process();
+        let formats: Vec<_> = r.requests().into_iter().map(|r| r.audio_format).collect();
+        assert_eq!(formats, ["flac", "wav", "flac", "wav"]);
+        assert!(r.notices(Severity::Warn).is_empty());
+    }
+
+    // ------------------------------------------------------------ failures and retries
+
+    #[test]
+    fn a_failed_transcription_keeps_the_audio_and_can_be_retried() {
+        let transcribe: Transcribe = Box::new(|n, a, r| if n <= 3 { fails()(n, a, r) } else { heard("fix") });
+        let r = rig(FakeWorld { transcribe, ..Default::default() }, FakeMic::default(), |_| {});
+        assert_eq!(r.process(), None);
+        let path = r.last_failed().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), clip());
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let failure = r.events().into_iter().find(|e| matches!(e, Event::Notice { level: Severity::Error, .. }));
+        let Some(Event::Notice { message, retryable: true, .. }) = failure else { panic!("{failure:?}") };
+        assert_eq!(
+            message,
+            format!("transcription failed: HTTP 503: down; the recording is saved at {}", path.display())
+        );
+        assert_eq!(r.phases().last(), Some(&Phase::Idle));
+
+        for _ in 0..2 {
+            assert!(r.engine.retry_last_failed());
+            r.wait_idle();
+            assert_eq!((r.last_failed(), r.failed_clips()), (Some(path.clone()), 1), "the same file again");
+        }
+        assert!(r.engine.retry_last_failed());
+        r.wait_idle();
+        // Copied, never pasted into the dashboard the retry was started from.
+        assert_eq!((r.inserted().len(), lock(&r.world.copied).clone()), (0, vec!["fix".to_string()]));
+        assert!(r.last_failed().is_none() && !r.engine.retry_last_failed());
+    }
+
+    #[test]
+    fn the_failed_clip_survives_other_dictations_and_a_cancelled_retry() {
+        let (block, reached, release) = gate();
+        let transcribe: Transcribe = Box::new(move |n, a, r| match n {
+            1 => fails()(n, a, r),
+            3 => {
+                block();
+                heard("late")
+            }
+            _ => heard("ok"),
+        });
+        let r = rig(FakeWorld { transcribe, ..Default::default() }, FakeMic::default(), |_| {});
+        r.process();
+        let failed = r.last_failed();
+        assert!(failed.is_some() && r.process().is_some());
+        assert_eq!(r.last_failed(), failed);
+        assert!(r.engine.retry_last_failed());
+        reached.recv_timeout(SOON).unwrap();
+        assert!(r.engine.cancel());
+        release.send(()).unwrap();
+        assert_eq!(r.last_failed(), failed);
+        assert!(r.engine.retry_last_failed());
+        r.wait_idle();
+        assert_eq!(*lock(&r.world.copied), ["ok"]);
+        assert_eq!(r.last_failed(), None);
+    }
+
+    #[test]
+    fn save_dir_keeps_every_clip_and_a_draft_and_is_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let clips = dir.path().join("clips");
+        let r = rig(FakeWorld::default(), FakeMic::default(), |s| s.save_dir = Some(clips.clone()));
+        r.process();
+        let mut names: Vec<_> = fs::read_dir(&clips).unwrap().map(|e| e.unwrap().path()).collect();
+        names.sort();
+        assert_eq!(names.len(), 2);
+        assert_eq!(fs::read_to_string(&names[0]).unwrap(), "um hello world\n");
+        assert!(names[0].to_str().unwrap().ends_with(".draft.txt") && names[1].extension().unwrap() == "wav");
+
+        let r = rig(FakeWorld { transcribe: fails(), ..Default::default() }, FakeMic::default(), |s| {
+            s.save_dir = Some(clips.clone())
+        });
+        r.process();
+        assert_eq!((fs::read_dir(&clips).unwrap().count(), r.failed_clips()), (3, 0), "kept in save_dir already");
+
+        fs::write(dir.path().join("file"), "x").unwrap();
+        let r = rig(FakeWorld::default(), FakeMic::default(), |s| s.save_dir = Some(dir.path().join("file/clips")));
+        r.process();
+        assert_eq!(r.inserted(), ["um hello world"]);
+        assert!(r.notices(Severity::Warn)[0].starts_with("could not save the recording in "));
+    }
+
+    #[test]
+    fn saved_clips_are_private_and_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let clips = dir.path().join("c");
+        let paths: HashSet<_> = [b"a", b"b", b"c"].iter().map(|d| save_clip(&clips, *d).unwrap()).collect();
+        assert_eq!(paths.len(), 3);
+        assert_eq!(fs::metadata(&clips).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    // ------------------------------------------------------------ recording
+
+    #[test]
+    fn a_press_records_and_the_next_one_transcribes() {
+        let r = plain();
+        r.press();
+        assert!(r.engine.recording() && r.events()[0] == Event::RecordingStarted);
+        r.press();
+        r.wait_idle();
+        assert!(!r.engine.recording());
+        assert!(r.events().contains(&Event::RecordingStopped { seconds: 1.5, accepted: true }));
+        assert_eq!(r.dictations()[0].seconds, 1.5);
+        assert_eq!(*lock(&r.world.sounds), [Sound::Start, Sound::Stop]);
+    }
+
+    #[test]
+    fn too_short_and_purely_silent_recordings_are_not_sent() {
+        let r = rig(FakeWorld::default(), FakeMic { seconds: 0.1, ..Default::default() }, |_| {});
+        r.dictate();
+        r.wait_idle();
+        assert!(r.events().contains(&Event::RecordingStopped { seconds: 0.1, accepted: false }));
+        assert!(r.requests().is_empty());
+
+        let r = rig(FakeWorld::default(), FakeMic { peak: 0, ..Default::default() }, |_| {});
+        r.dictate();
+        r.wait_idle();
+        assert!(r.requests().is_empty());
+        let warning = &r.notices(Severity::Warn)[0];
+        assert!(warning.contains("pure silence") && warning.contains("TestTerm"));
+        assert_eq!(r.phases(), [Phase::Idle]);
+    }
+
+    #[test]
+    fn recordings_are_processed_in_order_and_the_queue_is_shown() {
+        let (block, reached, release) = gate();
+        let transcribe: Transcribe = Box::new(move |n, _, _| {
+            if n == 1 {
+                block();
+            }
+            heard(if n == 1 { "first" } else { "second" })
+        });
+        let r = rig(FakeWorld { transcribe, ..Default::default() }, FakeMic::default(), |_| {});
+        r.dictate();
+        reached.recv_timeout(SOON).unwrap();
+        r.dictate();
+        let queued = Event::PhaseChanged { phase: Phase::Transcribing, model: Some("stt/model".into()), queued: 1 };
+        assert!(r.events().contains(&queued));
+        release.send(()).unwrap();
+        r.wait_idle();
+        assert_eq!(r.inserted(), ["first", "second"]);
+    }
+
+    #[test]
+    fn a_missing_device_is_mentioned_and_the_default_used() {
+        let r = rig(FakeWorld::default(), FakeMic::default(), |s| s.device = Some("USB Mic".into()));
+        r.press();
+        assert!(r.engine.recording());
+        assert_eq!(r.notices(Severity::Warn), ["input 'USB Mic' not found, using system default"]);
+    }
+
+    #[test]
+    fn microphone_errors_are_reported_and_leave_the_engine_usable() {
+        let broken = FakeMic { on_start: Box::new(|| Err("permission denied".into())), ..Default::default() };
+        let r = rig(FakeWorld::default(), broken, |_| {});
+        r.press();
+        assert!(!r.engine.recording() && !r.events().contains(&Event::RecordingStarted));
+        assert_eq!(r.notices(Severity::Error), ["could not start recording: permission denied"]);
+
+        let first = AtomicBool::new(true);
+        let on_stop: Hook =
+            Box::new(move || if first.swap(false, SeqCst) { Err("device vanished".into()) } else { Ok(()) });
+        let r = rig(FakeWorld::default(), FakeMic { on_stop, ..Default::default() }, |_| {});
+        r.dictate();
+        assert_eq!(r.notices(Severity::Error), ["could not stop the recording: device vanished"]);
+        assert!(!r.engine.recording());
+        r.dictate();
+        r.wait_idle();
+        assert_eq!(r.inserted().len(), 1);
+    }
+
+    #[test]
+    fn a_panic_neither_kills_the_worker_nor_the_audio_thread() {
+        let transcribe: Transcribe = Box::new(|n, _, _| if n == 1 { panic!("boom") } else { heard("ok") });
+        let r = rig(FakeWorld { transcribe, ..Default::default() }, FakeMic::default(), |_| {});
+        r.engine.inner.call(|_, _| panic!("bang"));
+        r.dictate();
+        r.dictate();
+        r.wait_idle();
+        assert_eq!(r.notices(Severity::Error), ["microphone error: bang", "unexpected error: boom"]);
+        assert_eq!(r.inserted(), ["ok"]);
+    }
+
+    #[test]
+    fn the_recording_limit_stops_and_transcribes() {
+        let r = plain();
+        r.press();
+        let seq = lock(&r.engine.inner.state).record_seq;
+        r.engine.inner.auto_stop(seq - 1, 600); // the timer of an earlier recording
+        r.engine.inner.call(|_, _| {});
+        assert!(r.engine.recording());
+        r.engine.inner.auto_stop(seq, 600);
+        r.wait_idle();
+        assert_eq!(r.notices(Severity::Warn), ["Reached 10m recording limit; stopping and transcribing."]);
+        assert_eq!(r.inserted().len(), 1);
+    }
+
+    #[test]
+    fn hold_mode_records_while_the_hotkey_is_down() {
+        let r = rig(FakeWorld::default(), FakeMic::default(), |s| {
+            s.mode = "hold".into();
+            s.hotkey = "<f13>".into();
+        });
+        let (spec, on, off) = lock(&r.world.hotkey).take().unwrap();
+        assert_eq!(spec, "<f13>");
+        on(); // only posts to the audio thread
+        r.wait_idle();
+        assert!(r.engine.recording());
+        off.unwrap()();
+        r.wait_idle();
+        assert_eq!(r.dictations().len(), 1);
+        lock(&r.engine.inner.settings).hotkey = "bad".into();
+        assert_eq!(r.engine.restart_listener(), Err("invalid hotkey 'bad'".into()));
+        assert!(r.engine.listener_alive(), "the old one stays");
+    }
+
+    #[test]
+    fn a_mic_test_records_nothing() {
+        let r = plain();
+        let (tx, rx) = mpsc::channel();
+        let started = tx.clone();
+        r.engine.start_mic_test(None, move |e| started.send((None, e)).unwrap());
+        assert_eq!(rx.recv_timeout(SOON).unwrap(), (None, None));
+        assert!(r.mic.recording() && !r.engine.recording());
+        r.engine.stop_mic_test(move |peak, e| tx.send((peak, e)).unwrap());
+        assert_eq!(rx.recv_timeout(SOON).unwrap(), (Some(3), None));
+        assert!(r.events().is_empty() && r.requests().is_empty());
+    }
+
+    // ------------------------------------------------------------ cancelling
+
+    #[test]
+    fn cancel_while_recording_discards_it() {
+        let r = plain();
+        r.press();
+        assert!(r.engine.cancel());
+        assert!(!r.engine.recording(), "at once, before the stream is actually stopped");
+        r.wait_idle();
+        assert!(!r.mic.recording() && r.requests().is_empty());
+        assert_eq!(r.notices(Severity::Info), ["stopped; nothing inserted"]);
+        assert!(!r.engine.cancel(), "nothing left to stop");
+    }
+
+    #[test]
+    fn cancel_during_a_request_drops_its_result_and_frees_the_worker() {
+        let (block, reached, release) = gate();
+        let (done, finished) = mpsc::channel();
+        let transcribe: Transcribe = Box::new(move |n, _, _| {
+            if n == 1 {
+                block();
+                let _ = done.send(());
+                return heard("stale text");
+            }
+            heard("fresh text")
+        });
+        let r = rig(FakeWorld { transcribe, ..Default::default() }, FakeMic::default(), |_| {});
+        r.enqueue();
+        reached.recv_timeout(SOON).unwrap();
+        assert!(r.engine.cancel());
+        r.enqueue(); // runs at once on a new worker
+        r.wait_idle();
+        assert_eq!(r.inserted(), ["fresh text"]);
+        release.send(()).unwrap();
+        finished.recv_timeout(SOON).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(r.inserted(), ["fresh text"]);
+        assert_eq!(r.dictations().len(), 1);
+    }
+
+    #[test]
+    fn cancel_while_the_microphone_starts_or_stops() {
+        let (block, reached, release) = gate();
+        let on_start: Hook = Box::new(move || {
+            block();
+            Ok(())
+        });
+        let r = rig(FakeWorld::default(), FakeMic { on_start, ..Default::default() }, |_| {});
+        r.engine.inner.post(Box::new(Inner::start_recording), None);
+        reached.recv_timeout(SOON).unwrap();
+        assert!(r.engine.cancel());
+        release.send(()).unwrap();
+        r.wait_idle();
+        assert!(!r.mic.recording() && !r.engine.recording() && r.mic.stops.load(SeqCst) == 1);
+        assert!(!r.events().contains(&Event::RecordingStarted));
+        assert_eq!(r.phases().last(), Some(&Phase::Idle));
+
+        let (block, reached, release) = gate();
+        let on_stop: Hook = Box::new(move || {
+            block();
+            Ok(())
+        });
+        let r = rig(FakeWorld::default(), FakeMic { on_stop, ..Default::default() }, |_| {});
+        r.press();
+        let (_, hotkey, _) = lock(&r.world.hotkey).take().unwrap();
+        let t = Instant::now();
+        hotkey(); // hangs on the audio thread, not here
+        reached.recv_timeout(SOON).unwrap();
+        r.engine.cancel();
+        assert!(t.elapsed() < Duration::from_secs(1), "neither waits for the microphone");
+        release.send(()).unwrap();
+        r.wait_idle();
+        assert!(!r.engine.audio_stuck() && r.inserted().is_empty());
+    }
+
+    #[test]
+    fn shutdown_drops_queued_work() {
+        let (block, reached, release) = gate();
+        let transcribe: Transcribe = Box::new(move |_, _, _| {
+            block();
+            heard("late")
+        });
+        let r = rig(FakeWorld { transcribe, ..Default::default() }, FakeMic::default(), |_| {});
+        r.enqueue();
+        reached.recv_timeout(SOON).unwrap();
+        r.enqueue();
+        r.engine.shutdown();
+        release.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(r.inserted().is_empty() && r.requests().len() == 1 && !r.engine.active());
+    }
+
+    #[test]
+    fn a_microphone_that_never_answers_is_reported_and_blocks_nobody() {
+        let (block, _reached, release) = gate();
+        let on_stop: Hook = Box::new(move || {
+            block();
+            Ok(())
+        });
+        let mic = FakeMic { on_stop, ..Default::default() };
+        let r = rig_with(FakeWorld::default(), mic, |_| {}, Duration::from_millis(30));
+        r.dictate(); // returns once the deadline passes
+        assert!(r.engine.audio_stuck() && !r.engine.recording() && r.mic.abandoned.load(SeqCst));
+        assert!(r.notices(Severity::Error)[0].contains("stuck while stopping"));
+        assert_eq!(r.phases().last(), Some(&Phase::Idle));
+        let (_, hotkey, _) = lock(&r.world.hotkey).take().unwrap();
+        hotkey();
+        assert_eq!(r.notices(Severity::Error).last().unwrap(), STUCK_AGAIN);
+        let (tx, rx) = mpsc::channel();
+        r.engine.start_mic_test(None, move |e| tx.send(e).unwrap());
+        assert_eq!(rx.recv_timeout(SOON).unwrap().as_deref(), Some(STUCK_AGAIN));
+        r.engine.shutdown();
+        release.send(()).unwrap();
+    }
+}
