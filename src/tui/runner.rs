@@ -18,6 +18,7 @@ use crossterm::{event, execute};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
+use signal_hook::iterator::Signals;
 
 use super::Message;
 use super::app::App;
@@ -70,6 +71,32 @@ impl Waker {
         }
         let _ = self.read.read(&mut [0; 256]); // non-blocking
     }
+}
+
+/// The terminal was closed: it stays readable but has nothing to read. Crossterm must not read it
+/// then, since its loop doesn't end at end of file.
+fn hung_up(terminal: RawFd) -> bool {
+    unsafe {
+        let mut fds: libc::fd_set = std::mem::zeroed();
+        libc::FD_SET(terminal, &mut fds);
+        let mut now = libc::timeval { tv_sec: 0, tv_usec: 0 };
+        let none = std::ptr::null_mut();
+        let mut waiting: libc::c_int = 0;
+        libc::select(terminal + 1, &mut fds, none, none, &mut now) == 1
+            && (libc::ioctl(terminal, libc::FIONREAD, &mut waiting) != 0 || waiting == 0)
+    }
+}
+
+/// After a signal, end the process if it doesn't end by itself, whatever holds it up.
+fn end_anyway() -> io::Result<()> {
+    let mut signals = Signals::new([SIGTERM, SIGHUP, SIGINT])?;
+    std::thread::Builder::new().name("whisperer-signals".into()).spawn(move || {
+        if signals.forever().next().is_some() {
+            std::thread::sleep(Duration::from_secs(10));
+            std::process::exit(1);
+        }
+    })?;
+    Ok(())
 }
 
 /// Sends what macOS frameworks print to stderr away from the screen while it lives.
@@ -139,6 +166,7 @@ fn run(config: &Config, settings: Settings, onboarding: bool, world: Arc<Live>, 
         signal_hook::low_level::pipe::register(signal, waker.write.try_clone()?)?;
     }
     signal_hook::low_level::pipe::register(SIGWINCH, waker.write.try_clone()?)?;
+    end_anyway()?;
 
     let bell = waker.write.try_clone()?;
     let wake = move || drop((&bell).write(&[0]));
@@ -182,10 +210,12 @@ fn main_loop(app: &mut App, config: &Config, waker: &mut Waker, ended: &AtomicBo
         drawn = Some(Instant::now());
 
         // Keys crossterm has already read from the terminal wouldn't wake `select`.
-        if !event::poll(Duration::ZERO)? {
+        if hung_up(keyboard) {
+            break;
+        } else if !event::poll(Duration::ZERO)? {
             waker.wait(keyboard, app.next_wake());
         }
-        while !app.quit && event::poll(Duration::ZERO)? {
+        while !app.quit && !hung_up(keyboard) && event::poll(Duration::ZERO)? {
             match event::read()? {
                 TermEvent::Key(key) => app.input(&Input::Key(key)),
                 TermEvent::Mouse(mouse) => app.input(&Input::Mouse(mouse)),
@@ -219,5 +249,24 @@ impl App {
         }
         self.send(Message::Edited);
         self.pump();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_closed_terminal_is_noticed_and_keys_are_not_mistaken_for_it() {
+        let (mut app, mut keyboard) = (0, 0);
+        let none = std::ptr::null_mut();
+        assert_eq!(unsafe { libc::openpty(&mut app, &mut keyboard, none, none.cast(), none.cast()) }, 0);
+        let (app, keyboard) = unsafe { (File::from_raw_fd(app), File::from_raw_fd(keyboard)) };
+        assert!(!hung_up(keyboard.as_raw_fd()));
+        (&app).write_all(b"keys\n").unwrap();
+        assert!(!hung_up(keyboard.as_raw_fd()));
+        assert_eq!((&keyboard).read(&mut [0; 16]).unwrap(), 5);
+        drop(app);
+        assert!(hung_up(keyboard.as_raw_fd()));
     }
 }
