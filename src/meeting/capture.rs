@@ -1,1 +1,385 @@
 //! ScreenCaptureKit capture of system audio and the microphone (macOS 15+).
+//!
+//! One `SCStream` delivers both channels, on a serial dispatch queue of ours. The content filter
+//! has to cover a whole display: one without a display gets video and the mic, while system audio
+//! silently doesn't arrive.
+
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use block2::RcBlock;
+use dispatch2::{DispatchQueue, DispatchRetained};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2_core_graphics::CGMainDisplayID;
+use objc2_core_media::{CMAudioFormatDescriptionGetStreamBasicDescription, CMSampleBuffer};
+use objc2_foundation::{NSArray, NSError, NSOperatingSystemVersion, NSProcessInfo, NSString};
+use objc2_screen_capture_kit::{
+    SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamOutput,
+    SCStreamOutputType,
+};
+
+use super::chunker::Channel;
+use crate::util::lock;
+
+pub const SAMPLE_RATE: u32 = 16_000;
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Mono 16 kHz samples in [-1, 1] of one channel, and the PTS in seconds.
+pub type OnBuffer = Box<dyn FnMut(Channel, &[f32], f64) + Send>;
+
+/// How a running capture is doing.
+#[derive(Clone, Debug, Default)]
+pub struct Health {
+    /// The stream died (display unplugged, permission revoked…).
+    pub error: Option<String>,
+    /// When the latest audio buffer arrived.
+    pub last_buffer: Option<Instant>,
+}
+
+pub trait Capture {
+    fn start(&mut self) -> Result<(), String>;
+    fn stop(&mut self);
+    fn health(&self) -> Health;
+}
+
+pub fn available() -> bool {
+    let version = NSOperatingSystemVersion { majorVersion: 15, minorVersion: 0, patchVersion: 0 };
+    NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(version)
+}
+
+// ---------------------------------------------------------------- samples
+
+#[derive(Clone, Copy, Debug)]
+struct Format {
+    is_float: bool,
+    channels: usize,
+    interleaved: bool,
+    rate: f64,
+}
+
+/// One buffer's bytes (float32 or int16) as mono in [-1, 1].
+fn to_mono(raw: &[u8], f: Format) -> Vec<f32> {
+    let data: Vec<f32> = if f.is_float {
+        raw.as_chunks().0.iter().map(|b| f32::from_ne_bytes(*b)).collect()
+    } else {
+        raw.as_chunks().0.iter().map(|b| f32::from(i16::from_ne_bytes(*b)) / 32768.0).collect()
+    };
+    let n = f.channels.max(1);
+    if n == 1 {
+        return data;
+    }
+    let mean = |samples: &mut dyn Iterator<Item = f32>| samples.sum::<f32>() / n as f32;
+    if f.interleaved {
+        data.chunks_exact(n).map(|frame| mean(&mut frame.iter().copied())).collect()
+    } else {
+        let len = data.len() / n; // one block per channel
+        (0..len).map(|i| mean(&mut (0..n).map(|c| data[c * len + i]))).collect()
+    }
+}
+
+/// Brings one channel's buffers to 16 kHz, keeping state across buffers.
+///
+/// ScreenCaptureKit ignores the sample rate asked for on some streams and delivers 48 kHz. For a
+/// whole ratio the leftover input samples are carried into the next buffer; for others (44.1 kHz)
+/// also the fractional position of the next output sample, so the timeline doesn't drift.
+#[derive(Default)]
+struct Resampler {
+    rate: Option<f64>,
+    carry: Vec<f32>,
+    /// Position of the next output sample, in input samples from the start of `carry`.
+    phase: f64,
+}
+
+impl Resampler {
+    fn process(&mut self, samples: Vec<f32>, rate: f64) -> Vec<f32> {
+        if self.rate.is_some_and(|r| (rate - r).abs() >= 1.0) {
+            // What was carried over was measured at the old rate.
+            self.carry.clear();
+            self.phase = 0.0;
+        }
+        self.rate = Some(rate);
+        let target = f64::from(SAMPLE_RATE);
+        if (rate - target).abs() < 1.0 {
+            return samples;
+        }
+        let mut input = std::mem::take(&mut self.carry);
+        input.extend(samples);
+        if input.is_empty() {
+            return input;
+        }
+        let ratio = rate / target;
+        if (ratio - ratio.round()).abs() < 1e-6 && ratio > 1.0 {
+            // e.g. 48k: average whole groups
+            let (groups, rest) = input.split_at(input.len() - input.len() % ratio.round() as usize);
+            self.carry = rest.to_vec();
+            let k = ratio.round() as usize;
+            return groups.chunks_exact(k).map(|g| g.iter().sum::<f32>() / k as f32).collect();
+        }
+        // e.g. 44.1k: linear interpolation, as far as the buffer reaches
+        let last = (input.len() - 1) as f64;
+        let n = if last >= self.phase { ((last - self.phase) / ratio) as usize + 1 } else { 0 };
+        let at = |x: f64| {
+            let i = x as usize;
+            let next = *input.get(i + 1).unwrap_or(&input[i]);
+            (f64::from(input[i]) + (x - i as f64) * f64::from(next - input[i])) as f32
+        };
+        let out = (0..n).map(|j| at(self.phase + j as f64 * ratio)).collect();
+        let next = self.phase + n as f64 * ratio;
+        let consumed = (next as usize).min(input.len());
+        self.carry = input.split_off(consumed);
+        self.phase = next - consumed as f64;
+        out
+    }
+}
+
+fn describe(buffer: &CMSampleBuffer) -> Format {
+    let asbd = unsafe { buffer.format_description() }
+        .and_then(|d| unsafe { CMAudioFormatDescriptionGetStreamBasicDescription(&d).as_ref() }.copied());
+    match asbd {
+        None => Format { is_float: true, channels: 1, interleaved: true, rate: f64::from(SAMPLE_RATE) },
+        Some(d) => Format {
+            is_float: d.mFormatFlags & 0x1 != 0,
+            channels: d.mChannelsPerFrame as usize,
+            interleaved: d.mFormatFlags & 0x20 == 0,
+            rate: d.mSampleRate,
+        },
+    }
+}
+
+/// Copy the sample data out; the buffer is only valid during the callback.
+fn bytes_of(buffer: &CMSampleBuffer) -> Option<Vec<u8>> {
+    let block = unsafe { buffer.data_buffer() }?;
+    let mut data = vec![0u8; unsafe { block.data_length() }];
+    let into = NonNull::new(data.as_mut_ptr().cast::<c_void>())?;
+    (!data.is_empty() && unsafe { block.copy_data_bytes(0, data.len(), into) } == 0).then_some(data)
+}
+
+// ---------------------------------------------------------------- the stream
+
+struct Shared {
+    health: Mutex<Health>,
+    sink: Mutex<Sink>,
+}
+
+struct Sink {
+    on_buffer: OnBuffer,
+    // One each: the two channels may differ in rate.
+    mic: Resampler,
+    system: Resampler,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "WhispererCaptureOutput"]
+    #[ivars = Arc<Shared>]
+    struct Output;
+
+    unsafe impl NSObjectProtocol for Output {}
+
+    unsafe impl SCStreamOutput for Output {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        fn output(&self, _stream: &SCStream, buffer: &CMSampleBuffer, kind: SCStreamOutputType) {
+            let channel = match kind {
+                SCStreamOutputType::Audio => Channel::System,
+                SCStreamOutputType::Microphone => Channel::Mic,
+                _ => return,
+            };
+            // Never let a panic unwind into ScreenCaptureKit.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ivars().receive(channel, buffer)));
+        }
+    }
+
+    unsafe impl SCStreamDelegate for Output {
+        #[unsafe(method(stream:didStopWithError:))]
+        fn stopped(&self, _stream: &SCStream, error: &NSError) {
+            lock(&self.ivars().health).error = Some(describe_error(error));
+        }
+    }
+);
+
+impl Shared {
+    fn receive(&self, channel: Channel, buffer: &CMSampleBuffer) {
+        lock(&self.health).last_buffer = Some(Instant::now());
+        let Some(raw) = bytes_of(buffer) else { return };
+        let format = describe(buffer);
+        let time = unsafe { buffer.presentation_time_stamp() };
+        let pts = if time.timescale == 0 { 0.0 } else { time.value as f64 / f64::from(time.timescale) };
+        let sink = &mut *lock(&self.sink);
+        let resampler = if channel == Channel::Mic { &mut sink.mic } else { &mut sink.system };
+        let samples = resampler.process(to_mono(&raw, format), format.rate);
+        if !samples.is_empty() {
+            (sink.on_buffer)(channel, &samples, pts);
+        }
+    }
+}
+
+fn describe_error(error: &NSError) -> String {
+    error.localizedDescription().to_string()
+}
+
+/// An object handed over by a completion handler on another thread.
+struct Handover<T>(T);
+unsafe impl<T> Send for Handover<T> {}
+
+pub struct SckCapture {
+    shared: Arc<Shared>,
+    mic_uid: Option<String>,
+    queue: DispatchRetained<DispatchQueue>,
+    running: Option<(Retained<SCStream>, Retained<Output>)>,
+}
+
+impl SckCapture {
+    /// `mic_uid`: the CoreAudio UID of the input device, None for the system default. `on_buffer`
+    /// is never called for two buffers at once.
+    pub fn new(on_buffer: OnBuffer, mic_uid: Option<String>) -> Self {
+        let sink = Mutex::new(Sink { on_buffer, mic: Resampler::default(), system: Resampler::default() });
+        SckCapture {
+            shared: Arc::new(Shared { health: Mutex::default(), sink }),
+            mic_uid,
+            queue: DispatchQueue::new("whisperer.capture", None),
+            running: None,
+        }
+    }
+
+    fn open(&self) -> Result<(Retained<SCStream>, Retained<Output>), String> {
+        let display = main_display()?;
+        let output: Retained<Output> =
+            unsafe { msg_send![super(Output::alloc().set_ivars(self.shared.clone())), init] };
+        let stream = unsafe {
+            let filter = SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+                SCContentFilter::alloc(),
+                &display,
+                &NSArray::new(),
+                &NSArray::new(),
+            );
+            let config = SCStreamConfiguration::new();
+            config.setCapturesAudio(true);
+            config.setCaptureMicrophone(true);
+            if let Some(uid) = &self.mic_uid {
+                config.setMicrophoneCaptureDeviceID(Some(&NSString::from_str(uid)));
+            }
+            config.setSampleRate(SAMPLE_RATE as isize);
+            config.setChannelCount(1);
+            config.setExcludesCurrentProcessAudio(false);
+            config.setWidth(320); // video is unused; keep it tiny
+            config.setHeight(240);
+            let delegate = ProtocolObject::from_ref(&*output);
+            SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &config, Some(delegate))
+        };
+        for kind in [SCStreamOutputType::Audio, SCStreamOutputType::Microphone] {
+            let to = ProtocolObject::from_ref(&*output);
+            unsafe { stream.addStreamOutput_type_sampleHandlerQueue_error(to, kind, Some(&self.queue)) }
+                .map_err(|e| describe_error(&e))?;
+        }
+        let (done, started) = mpsc::channel();
+        let handler = RcBlock::new(move |error: *mut NSError| {
+            let _ = done.send(unsafe { error.as_ref() }.map(describe_error));
+        });
+        unsafe { stream.startCaptureWithCompletionHandler(Some(&handler)) };
+        match started.recv_timeout(START_TIMEOUT) {
+            Ok(None) => Ok((stream, output)),
+            Ok(Some(error)) => Err(error),
+            Err(_) => {
+                // It may still start later; don't leave it running with nobody in charge.
+                unsafe { stream.stopCaptureWithCompletionHandler(None) };
+                Err("timed out starting capture".into())
+            }
+        }
+    }
+}
+
+impl Capture for SckCapture {
+    fn start(&mut self) -> Result<(), String> {
+        self.running = Some(autoreleasepool(|_| self.open())?);
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        let Some((stream, _output)) = self.running.take() else { return };
+        let (done, stopped) = mpsc::channel();
+        let handler = RcBlock::new(move |_: *mut NSError| {
+            let _ = done.send(());
+        });
+        unsafe { stream.stopCaptureWithCompletionHandler(Some(&handler)) };
+        let _ = stopped.recv_timeout(Duration::from_secs(2));
+        self.queue.exec_sync(|| {}); // buffers already queued are delivered before we return
+    }
+
+    fn health(&self) -> Health {
+        lock(&self.shared.health).clone()
+    }
+}
+
+fn main_display() -> Result<Retained<SCDisplay>, String> {
+    let (done, found) = mpsc::channel();
+    let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
+        let result = match unsafe { (Retained::retain(content), error.as_ref()) } {
+            (Some(content), _) => Ok(Handover(content)),
+            (None, error) => Err(error.map_or("macOS did not say what can be captured".into(), describe_error)),
+        };
+        let _ = done.send(result);
+    });
+    unsafe {
+        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
+            true, true, &handler,
+        )
+    };
+    let Handover(content) = found.recv_timeout(START_TIMEOUT).map_err(|_| "timed out looking for a display")??;
+    let displays = unsafe { content.displays() };
+    let main = CGMainDisplayID();
+    let display = displays.iter().find(|d| unsafe { d.displayID() } == main).or_else(|| displays.firstObject());
+    display.ok_or_else(|| "no display to capture audio from".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes<const N: usize, T>(samples: &[T], to: impl Fn(&T) -> [u8; N]) -> Vec<u8> {
+        samples.iter().flat_map(to).collect()
+    }
+    fn close(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
+    }
+
+    #[test]
+    fn every_sample_layout_becomes_mono() {
+        let format = |is_float, channels, interleaved| Format { is_float, channels, interleaved, rate: 16000.0 };
+        let ints = bytes(&[16384i16, -32768], |s| s.to_ne_bytes());
+        assert_eq!(to_mono(&ints, format(false, 1, true)), [0.5, -1.0]);
+        let floats = bytes(&[0.0f32, 1.0, 0.5, -0.5, 0.25], |s| s.to_ne_bytes());
+        assert_eq!(to_mono(&floats[..16], format(true, 2, true)), [0.5, 0.0]);
+        assert_eq!(to_mono(&floats[..16], format(true, 2, false)), [0.25, 0.25]);
+        assert_eq!(to_mono(&floats, format(true, 2, true)).len(), 2, "an incomplete frame is dropped");
+        assert_eq!(to_mono(&floats[..7], format(true, 1, true)), [0.0], "so is an incomplete sample");
+    }
+
+    #[test]
+    fn resampling_is_the_same_however_the_audio_is_cut_into_buffers() {
+        let input: Vec<f32> = (0..4410).map(|i| (i as f32 * 0.05).sin()).collect();
+        for (rate, expected) in [(48_000.0, 1470), (44_100.0, 1600), (16_000.0, 4410), (8_000.0, 8819)] {
+            let whole = Resampler::default().process(input.clone(), rate);
+            assert!(whole.len().abs_diff(expected) <= 1, "{rate}: {}", whole.len());
+            let mut r = Resampler::default();
+            let mut pieces = vec![];
+            for (i, piece) in input.chunks(317).enumerate() {
+                pieces.extend(r.process(piece.to_vec(), rate));
+                if i == 3 {
+                    pieces.extend(r.process(vec![], rate));
+                }
+            }
+            assert!(close(&pieces, &whole), "{rate}: {} vs {}", pieces.len(), whole.len());
+        }
+    }
+
+    #[test]
+    fn a_new_rate_starts_over() {
+        let mut r = Resampler::default();
+        assert!(r.process(vec![9.0, 9.0], 48_000.0).is_empty());
+        assert_eq!(r.process(vec![1.0, 1.0], 32_000.0), [1.0]);
+    }
+}
