@@ -495,7 +495,7 @@ mod tests {
         let a = h.add(&dict("keep"), at(1, 0)).unwrap().unwrap();
         let b = h.add(&dict("drop"), at(1, 1)).unwrap().unwrap();
         assert!(h.delete(&b).unwrap());
-        assert_eq!(h.load(), [a.clone()]);
+        assert_eq!(h.load(), std::slice::from_ref(&a));
         assert!(!h.delete(&b).unwrap());
         assert!(h.delete(&a).unwrap());
         assert!(!h.path().exists());
