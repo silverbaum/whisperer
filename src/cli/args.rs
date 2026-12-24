@@ -121,7 +121,7 @@ pub enum Command {
               help = "list (default) | edit: open keyterms.txt in $EDITOR | path")]
         action: String,
     },
-    #[command(about = "install the newest release from GitHub (uv tool installs)")]
+    #[command(about = "install the newest release from GitHub")]
     Update {
         #[arg(long, help = "only say whether a newer release exists")]
         check: bool,
