@@ -227,6 +227,7 @@ impl Rig {
     pub fn press(&mut self, keys: &[&str]) {
         for name in keys {
             let key = parse_key(name).unwrap_or_else(|| panic!("no key called {name}"));
+            self.draw(); // as before every key in a terminal
             self.app.input(&Input::Key(key));
             self.app.pump();
         }
@@ -305,6 +306,7 @@ impl Rig {
         let until = Instant::now() + PATIENCE;
         loop {
             self.app.pump();
+            self.app.next_wake(); // plans the next frame, as in a terminal
             self.app.tick();
             if done(self) {
                 return;

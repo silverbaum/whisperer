@@ -19,6 +19,8 @@ mod speakers;
 pub mod system;
 #[cfg(test)]
 mod testing;
+#[cfg(test)]
+mod tests;
 pub mod ui;
 mod views;
 pub mod widgets;

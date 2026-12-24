@@ -203,7 +203,8 @@ impl History {
     }
 
     pub fn cost_on(&self, day: NaiveDate) -> f64 {
-        self.load().iter().filter(|e| e.when().date() == day).map(|e| e.cost().unwrap_or(0.0)).sum()
+        // Not `sum()`: that is -0.0 for an empty day, and prints as such.
+        self.load().iter().filter(|e| e.when().date() == day).filter_map(Entry::cost).fold(0.0, |a, b| a + b)
     }
 
     /// Append a dictation (Ok(None) when size is 0) and trim the file.

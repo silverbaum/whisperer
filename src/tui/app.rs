@@ -357,7 +357,7 @@ impl App {
 fn dashboard_bindings() -> Vec<Binding> {
     vec![
         binding("m", "Model"),
-        binding("c", "Cleanup on/off"),
+        binding("c", "Cleanup"),
         binding("d", "Mic"),
         Binding { key: "M", shown: "shift+m", what: "Meeting" },
         binding("h", "Meetings"),
@@ -494,7 +494,9 @@ impl Dashboard {
         ];
         if self.history.size() > 0 {
             let today = today();
-            let cost = self.entries.iter().filter(|e| e.when().date() == today).filter_map(Entry::cost).sum();
+            let costs = self.entries.iter().filter(|e| e.when().date() == today).filter_map(Entry::cost);
+            // Not `sum()`: that is -0.0 when there are none, and prints as such.
+            let cost = costs.fold(0.0, |a, b| a + b);
             parts.push(format!("today {}", money(Some(cost), 4)));
         }
         parts.join(" · ")
@@ -525,8 +527,8 @@ impl Dashboard {
         if self.table_for == made_for {
             return;
         }
-        // Two columns of padding between the cells, one for the scrollbar.
-        let room = usize::from(width.saturating_sub(WHEN_W + COST_W + 5)).max(20);
+        // Two columns for the marker, two between the cells, one for the scrollbar.
+        let room = usize::from(width.saturating_sub(WHEN_W + COST_W + 7)).max(20);
         let selected = self.table.selected;
         let rows = self.shown.iter().map(|&i| row(&self.entries[i], room)).collect();
         self.table.set(rows);
@@ -1101,5 +1103,10 @@ fn row(e: &Entry, room: usize) -> Vec<Line<'static>> {
 impl App {
     pub(super) fn settings(&self) -> Settings {
         self.cx.settings()
+    }
+    /// As if a screen had been dismissed with this.
+    pub(super) fn outcome(&mut self, outcome: Outcome) {
+        self.cx.dismiss(outcome);
+        self.settle();
     }
 }

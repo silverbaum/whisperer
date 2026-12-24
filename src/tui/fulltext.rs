@@ -130,7 +130,9 @@ impl Screen for FullText {
 
     fn message(&mut self, message: &Message, cx: &mut Cx) {
         let Message::EntryUpdated(entry, result) = message else { return };
-        if !std::mem::take(&mut self.busy) {
+        // Of another entry, opened before this one: no.
+        let same = (entry.when(), &entry.raw) == (self.entry.when(), &self.entry.raw);
+        if !same || !std::mem::take(&mut self.busy) {
             return;
         }
         self.entry = (**entry).clone();
