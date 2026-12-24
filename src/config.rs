@@ -8,8 +8,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use regex::{NoExpand, Regex};
+
+use crate::cleanup::{DEFAULT_CLEANUP_MODEL, DEFAULT_CLEANUP_REASONING, DEFAULT_CLEANUP_ROUTING};
+use crate::openrouter::{DATA_POLICIES, DEFAULT_DATA_POLICY};
+use crate::util::{lock, write_atomic};
+use crate::{BENCH_MODELS, DEFAULT_MODEL, DRAFT_MODEL};
 
 // ---------------------------------------------------------------- context
 
@@ -124,13 +133,88 @@ pub struct Resolved {
 pub const DEFAULT_MEETING_MODEL: &str = "microsoft/mai-transcribe-2.5";
 pub const DEFAULT_MEETING_SUMMARY_MODEL: &str = "anthropic/claude-sonnet-5.6";
 
-/// Every config key, in display order.
-pub fn options() -> &'static [Opt] {
-    todo!()
+impl Opt {
+    fn new(key: &'static str, kind: Kind, default: Option<Value>, help: &'static str) -> Self {
+        Opt { key, kind, default, help, choices: &[], bounds: None }
+    }
+    fn choices(mut self, choices: &'static [&'static str]) -> Self {
+        self.choices = choices;
+        self
+    }
+    fn bounds(mut self, min: i64, max: i64) -> Self {
+        self.bounds = Some((min, max));
+        self
+    }
 }
 
-pub fn option(_key: &str) -> Option<&'static Opt> {
-    todo!()
+fn string(key: &'static str, default: Option<&str>, help: &'static str) -> Opt {
+    Opt::new(key, Kind::Str, default.map(|d| Value::Str(d.into())), help)
+}
+fn boolean(key: &'static str, default: bool, help: &'static str) -> Opt {
+    Opt::new(key, Kind::Bool, Some(Value::Bool(default)), help)
+}
+fn int(key: &'static str, default: i64, help: &'static str) -> Opt {
+    Opt::new(key, Kind::Int, Some(Value::Int(default)), help)
+}
+fn list(key: &'static str, default: &[&str], help: &'static str) -> Opt {
+    Opt::new(key, Kind::List, Some(Value::List(default.iter().map(|s| s.to_string()).collect())), help)
+}
+
+static OPTIONS: LazyLock<Vec<Opt>> = LazyLock::new(|| {
+    vec![
+        string("model", Some(DEFAULT_MODEL), "OpenRouter STT model used for dictation"),
+        string("language", None, "ISO-639-1 code like \"fi\" or \"en\"; unset = auto-detect"),
+        string("device", None, "microphone name (substring ok) or \"default\" for the system input"),
+        string("hotkey", Some("<ctrl>+<alt>+<space>"), "global hotkey in pynput syntax"),
+        string("mode", Some("toggle"), "\"toggle\" (press to start/stop) or \"hold\" (record while held)")
+            .choices(&["toggle", "hold"]),
+        string("insert", Some("paste"), "\"paste\" via clipboard (restored after) or \"type\" keystrokes")
+            .choices(&["paste", "type"]),
+        string("audio_format", Some("flac"), "format the recording is uploaded in: \"flac\" (lossless, ~half the size), \"wav\" (as recorded), \"opus\" or \"vorbis\" (lossy, ~1/8 the size)")
+            .choices(&["wav", "flac", "opus", "vorbis"]),
+        boolean("trim_silence", false, "cut silence before and after the speech and shorten long pauses before upload"),
+        boolean("trailing_space", false, "append a space after inserted text"),
+        boolean("sounds", true, "play start/stop/error sounds"),
+        string("save_dir", None, "keep every dictated clip here, with <clip>.draft.txt"),
+        list("keyterms", &[], "vocabulary hints, merged with keyterms.txt"),
+        boolean("use_keyterms", true, "send key terms to the transcription model (if it accepts them) and to cleanup"),
+        string("prompt", None, "free-text context hint for models that support it"),
+        string("draft_model", Some(DRAFT_MODEL), "model that pre-fills `whisperer record` references"),
+        boolean("cleanup", false, "tidy transcripts with an LLM before inserting (adds ~1-2s)"),
+        string("cleanup_model", Some(DEFAULT_CLEANUP_MODEL), "chat model used for cleanup; append @provider to pin one, e.g. openai/gpt-oss-20b@groq"),
+        string("cleanup_reasoning", Some(DEFAULT_CLEANUP_REASONING), "\"auto\" (low for Luna, minimal for Muse Ember, off for others), \"off\", or a thinking effort: \"minimal\", \"low\", \"medium\", \"high\"")
+            .choices(&["auto", "off", "minimal", "low", "medium", "high"]),
+        string("cleanup_routing", Some(DEFAULT_CLEANUP_ROUTING), "which provider serves the cleanup model: \"auto\" (OpenRouter decides), \"latency\" (quickest reply), \"price\" (cheapest) or \"balanced\" (cheapest of the quick ones); model@provider overrides it")
+            .choices(&["auto", "latency", "price", "balanced"]),
+        string("cleanup_instructions", None, "extra cleanup rules, e.g. \"use British spelling\""),
+        boolean("cleanup_guide", true, "add the guide (self-correction rule and examples) to the cleanup prompt"),
+        string("cleanup_guide_text", None, "your own guide in place of the built-in one; unset = built-in"),
+        string("data_policy", Some(DEFAULT_DATA_POLICY), "provider routing for transcription and cleanup. \"zdr\" requests zero data retention routing. To exclude Safety Retention, select ZDR only in OpenRouter privacy settings. \"deny\" disallows data collection and permits temporary retention. \"any\" uses OpenRouter account settings and guardrails. A model with no matching provider fails.")
+            .choices(&DATA_POLICIES),
+        int("history_size", 200, "how many dictations to keep in history.jsonl; 0 = keep none"),
+        int("max_record_seconds", 600, "auto-stop a recording after this many seconds (0 = no limit)"),
+        list("bench_models", &BENCH_MODELS, "models `whisperer bench` compares when no -m is given"),
+        string("meeting_model", Some(DEFAULT_MEETING_MODEL), "diarizing transcription model for `whisperer meetings start`; append @provider to pin one"),
+        string("meeting_summary_model", Some(DEFAULT_MEETING_SUMMARY_MODEL), "chat model that writes the meeting summary and action items; append @provider to pin one"),
+        string("meeting_summary_instructions", None, "extra rules for the meeting summary, e.g. \"list decisions first\""),
+        boolean("meeting_cleanup", true, "tidy meeting transcripts with cleanup_model (separate from `cleanup`, which is for dictation)"),
+        string("meeting_cleanup_model", None, "chat model that tidies meeting transcripts; unset = cleanup_model"),
+        int("meeting_chunk_seconds", 600, "longest audio chunk a meeting is transcribed in, in seconds (60-900); chunks are cut at a pause after 3 minutes, or after half of this if that is shorter")
+            .bounds(60, 900),
+    ]
+});
+
+/// Every config key, in display order.
+pub fn options() -> &'static [Opt] {
+    &OPTIONS
+}
+
+pub fn option(key: &str) -> Option<&'static Opt> {
+    OPTIONS.iter().find(|o| o.key == key)
+}
+
+fn known(key: &str) -> Result<&'static Opt, ConfigError> {
+    option(key).ok_or_else(|| ConfigError(format!("unknown option: {key}")))
 }
 
 pub fn env_name(key: &str) -> String {
@@ -138,15 +222,156 @@ pub fn env_name(key: &str) -> String {
 }
 
 /// Parse a value given on the command line or in the environment.
-pub fn parse_value(_key: &str, _raw: &str) -> Result<Value, ConfigError> {
-    todo!()
+pub fn parse_value(key: &str, raw: &str) -> Result<Value, ConfigError> {
+    let opt = known(key)?;
+    let err = |why: &str| ConfigError(format!("{key} {why}"));
+    match opt.kind {
+        Kind::Bool => match raw.trim().to_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(Value::Bool(true)),
+            "0" | "false" | "no" | "off" => Ok(Value::Bool(false)),
+            _ => Err(err("must be true or false")),
+        },
+        Kind::Int => {
+            let n: i64 = raw.trim().parse().map_err(|_| err("must be a whole number"))?;
+            if n < 0 {
+                return Err(err("can't be negative"));
+            }
+            match opt.bounds {
+                Some((min, max)) if !(min..=max).contains(&n) => Err(err(&format!("must be between {min} and {max}"))),
+                _ => Ok(Value::Int(n)),
+            }
+        }
+        Kind::List => {
+            Ok(Value::List(raw.split(',').map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect()))
+        }
+        Kind::Str if !opt.choices.is_empty() && !opt.choices.contains(&raw) => {
+            Err(err(&format!("must be one of: {}", opt.choices.join(", "))))
+        }
+        Kind::Str => Ok(Value::Str(raw.into())),
+    }
+}
+
+/// Why a value from config.toml isn't usable for `opt`, or None if it is.
+fn problem(opt: &Opt, value: &toml::Value) -> Option<String> {
+    use toml::Value as T;
+    match (opt.kind, value) {
+        (Kind::Int, T::Integer(n)) if *n < 0 => return Some("must be a whole number".into()),
+        (Kind::Int, T::Integer(n)) => {
+            if let Some((min, max)) = opt.bounds.filter(|(min, max)| !(min..=max).contains(&n)) {
+                return Some(format!("must be between {min} and {max}"));
+            }
+        }
+        (Kind::Int, _) => return Some("must be a whole number".into()),
+        (Kind::Str, T::String(_)) | (Kind::Bool, T::Boolean(_)) => {}
+        // Python doesn't look inside the list; here a non-string term could not be used.
+        (Kind::List, T::Array(items)) if items.iter().all(toml::Value::is_str) => {}
+        (Kind::List, T::Array(_)) => return Some("must be a list of strings".into()),
+        (Kind::Str, _) => return Some("must be a str".into()),
+        (Kind::Bool, _) => return Some("must be a bool".into()),
+        (Kind::List, _) => return Some("must be a list".into()),
+    }
+    match value {
+        T::String(s) if !opt.choices.is_empty() && !opt.choices.contains(&s.as_str()) => {
+            Some(format!("must be one of: {}", opt.choices.join(", ")))
+        }
+        _ => None,
+    }
+}
+
+impl From<&Value> for toml::Value {
+    fn from(v: &Value) -> Self {
+        match v {
+            Value::Str(s) => toml::Value::String(s.clone()),
+            Value::Bool(b) => toml::Value::Boolean(*b),
+            Value::Int(n) => toml::Value::Integer(*n),
+            Value::List(l) => toml::Value::Array(l.iter().cloned().map(toml::Value::String).collect()),
+        }
+    }
+}
+
+fn from_toml(v: &toml::Value) -> Option<Value> {
+    Some(match v {
+        toml::Value::String(s) => Value::Str(s.clone()),
+        toml::Value::Boolean(b) => Value::Bool(*b),
+        toml::Value::Integer(n) => Value::Int(*n),
+        toml::Value::Array(a) => Value::List(a.iter().map(|x| x.as_str().map(String::from)).collect::<Option<_>>()?),
+        _ => return None,
+    })
+}
+
+/// A JSON string literal, which is also a valid TOML basic string (but for DEL, which TOML
+/// wants escaped).
+fn quoted(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_default().replace('\u{7f}', "\\u007f")
 }
 
 impl fmt::Display for Value {
     /// As it would be written in config.toml.
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Str(s) => f.write_str(&quoted(s)),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Int(n) => write!(f, "{n}"),
+            Value::List(l) => {
+                let items: Vec<String> = l.iter().map(|s| quoted(s)).collect();
+                write!(f, "[{}]", items.join(", "))
+            }
+        }
     }
+}
+
+/// Python's `repr` of a value from the file, for the warning about a bad one.
+fn py_repr(v: &toml::Value) -> String {
+    use toml::Value as T;
+    match v {
+        T::String(s) => {
+            let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+            let mut out = String::from(quote);
+            for c in s.chars() {
+                match c {
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if c == quote => {
+                        out.push('\\');
+                        out.push(c);
+                    }
+                    c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+                    c => out.push(c),
+                }
+            }
+            out.push(quote);
+            out
+        }
+        T::Boolean(b) => if *b { "True" } else { "False" }.into(),
+        T::Array(a) => format!("[{}]", a.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
+        T::Table(t) => format!(
+            "{{{}}}",
+            t.iter()
+                .map(|(k, v)| format!("{}: {}", py_repr(&k.as_str().into()), py_repr(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        other => other.to_string(),
+    }
+}
+
+/// The file's text as a table; the error names the line like Python's tomllib does.
+fn parse_toml(path: &Path, text: &str) -> Result<toml::Table, ConfigError> {
+    text.parse::<toml::Table>().map_err(|e| {
+        let at = e.span().map(|s| {
+            let before = &text[..s.start.min(text.len())];
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            format!(" (at line {line}, column {column})")
+        });
+        ConfigError(format!("{} is not valid TOML: {}{}", path.display(), e.message(), at.unwrap_or_default()))
+    })
+}
+
+fn io_error(what: &str, path: &Path, e: io::Error) -> ConfigError {
+    ConfigError(format!("could not {what} {}: {e}", path.display()))
 }
 
 impl Config {
@@ -179,17 +404,55 @@ impl Config {
 
     /// The parsed config file (empty if there is none).
     pub fn load(&self) -> Result<toml::Table, ConfigError> {
-        todo!()
+        self.migrate_legacy()?;
+        let path = self.paths.config_file();
+        match fs::read_to_string(&path) {
+            Ok(text) => parse_toml(&path, &text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(toml::Table::new()),
+            Err(e) => Err(io_error("read", &path, e)),
+        }
     }
 
     /// Effective value for `key` from env > config file > default, plus its source.
     pub fn resolve(&self, key: &str) -> Result<Resolved, ConfigError> {
-        self.resolve_in(key, &self.load()?)
+        // The environment wins even over a config file that doesn't parse.
+        match self.env_override(key)? {
+            Some(r) => Ok(r),
+            None => self.from_table(known(key)?, &self.load()?),
+        }
     }
 
     /// The same with an already loaded config file.
-    pub fn resolve_in(&self, _key: &str, _table: &toml::Table) -> Result<Resolved, ConfigError> {
-        todo!()
+    pub fn resolve_in(&self, key: &str, table: &toml::Table) -> Result<Resolved, ConfigError> {
+        match self.env_override(key)? {
+            Some(r) => Ok(r),
+            None => self.from_table(known(key)?, table),
+        }
+    }
+
+    fn env_override(&self, key: &str) -> Result<Option<Resolved>, ConfigError> {
+        let name = env_name(key);
+        let Some(raw) = self.env.get(&name) else { return Ok(None) };
+        Ok(Some(Resolved { value: Some(parse_value(key, raw)?), source: format!("env {name}") }))
+    }
+
+    fn from_table(&self, opt: &Opt, table: &toml::Table) -> Result<Resolved, ConfigError> {
+        let Some(raw) = table.get(opt.key) else {
+            return Ok(Resolved { value: opt.default.clone(), source: "default".into() });
+        };
+        let Some(why) = problem(opt, raw) else {
+            return Ok(Resolved { value: from_toml(raw), source: "config".into() });
+        };
+        // A bad value falls back to the default instead of crashing later.
+        if lock(&self.warned).insert(opt.key.to_string()) {
+            eprintln!(
+                "whisperer: ignoring {} = {} in {}: {why}",
+                opt.key,
+                py_repr(raw),
+                self.paths.config_file().display()
+            );
+        }
+        Ok(Resolved { value: opt.default.clone(), source: format!("default ({} in config ignored: {why})", opt.key) })
     }
 
     // Typed shortcuts. Asking for a key with the wrong type is a bug and panics.
@@ -220,24 +483,79 @@ impl Config {
     }
 
     /// Create the commented template on first use.
-    pub fn ensure_config_file(&self) -> std::io::Result<PathBuf> {
-        todo!()
+    pub fn ensure_config_file(&self) -> io::Result<PathBuf> {
+        let path = self.paths.config_file();
+        if !path.exists() {
+            write_atomic(&path, template().as_bytes())?;
+        }
+        Ok(path)
     }
 
     /// Set (or with None, comment out) a key, keeping the rest of the file and its comments intact.
-    pub fn set_value(&self, _key: &str, _value: Option<&Value>) -> Result<(), ConfigError> {
-        todo!()
+    pub fn set_value(&self, key: &str, value: Option<&Value>) -> Result<(), ConfigError> {
+        let opt = known(key)?;
+        if let Some(why) = value.and_then(|v| problem(opt, &v.into())) {
+            return Err(ConfigError(format!("{key} {why}")));
+        }
+        let path = self.ensure_config_file().map_err(|e| io_error("create", &self.paths.config_file(), e))?;
+        let mut text = fs::read_to_string(&path).map_err(|e| io_error("read", &path, e))?;
+        let key = regex::escape(key);
+        let (active, commented) = (line_pattern(&key, ""), line_pattern(&key, "#\\s*"));
+        match value {
+            None => text = active.replace_all(&text, |m: &regex::Captures| format!("# {}", &m[0])).into_owned(),
+            Some(v) => {
+                let line = format!("{} = {v}", opt.key);
+                if active.is_match(&text) {
+                    text = active.replace(&text, NoExpand(&line)).into_owned();
+                } else if commented.is_match(&text) {
+                    text = commented.replace(&text, NoExpand(&line)).into_owned();
+                } else {
+                    text = format!("{}\n{line}\n", text.trim_end_matches('\n'));
+                }
+            }
+        }
+        parse_toml(&path, &text)?; // never write a broken file
+        write_atomic(&path, text.as_bytes()).map_err(|e| io_error("write", &path, e))
+    }
+
+    /// Fold the old settings.json (device only) into config.toml.
+    fn migrate_legacy(&self) -> Result<(), ConfigError> {
+        let path = self.paths.legacy_settings();
+        if !path.exists() {
+            return Ok(());
+        }
+        let text = fs::read_to_string(&path).map_err(|e| io_error("read", &path, e))?;
+        let old = serde_json::from_str::<serde_json::Value>(&text).ok();
+        for (key, v) in old.as_ref().and_then(|v| v.as_object()).into_iter().flatten() {
+            let Some(opt) = option(key) else { continue };
+            // A value the file can't hold any more is dropped rather than blocking every start.
+            if let Some(value) = legacy_value(opt, v) {
+                self.set_value(key, Some(&value))?;
+            }
+        }
+        // Removed last, so a failed write is tried again next time (Python deletes it first).
+        fs::remove_file(&path).map_err(|e| io_error("remove", &path, e))
     }
 
     /// Merge keyterms from the CLI (comma-separated), the config file's `keyterms` list and a file
-    /// with one term per line (default keyterms.txt).
+    /// with one term per line (default keyterms.txt). `#` at the start of a line or after a space
+    /// starts a comment, so C# and F# survive.
     pub fn load_keyterms(
         &self,
-        _cli: &[String],
-        _file: Option<&Path>,
-        _config_terms: &[String],
-    ) -> std::io::Result<Vec<String>> {
-        todo!()
+        cli: &[String],
+        file: Option<&Path>,
+        config_terms: &[String],
+    ) -> io::Result<Vec<String>> {
+        let mut terms: Vec<String> = cli.iter().flat_map(|t| t.split(',')).map(|p| p.trim().to_string()).collect();
+        terms.extend(config_terms.iter().cloned());
+        let path = file.map_or_else(|| self.paths.keyterms_file(), Path::to_path_buf);
+        match fs::read_to_string(&path) {
+            Ok(text) => terms.extend(split_lines(&text).filter_map(keyterm_on_line).map(String::from)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut seen = HashSet::new();
+        Ok(terms.into_iter().filter(|t| !t.is_empty() && seen.insert(t.clone())).collect())
     }
 
     /// The key terms from keyterms.txt and the config list, whether or not `use_keyterms` is on.
@@ -247,8 +565,398 @@ impl Config {
     }
 }
 
+/// `^KEY = ...` (with `lead` in front of the key) up to the end of the line.
+fn line_pattern(key: &str, lead: &str) -> Regex {
+    // The key was escaped by the caller and is a plain identifier, so this can't fail.
+    Regex::new(&format!(r"(?m)^{lead}{key}\s*=.*$")).unwrap_or_else(|e| unreachable!("{e}"))
+}
+
+fn legacy_value(opt: &Opt, v: &serde_json::Value) -> Option<Value> {
+    let value = match (opt.kind, v) {
+        (Kind::Str, serde_json::Value::String(s)) => Value::Str(s.clone()),
+        (Kind::Bool, serde_json::Value::Bool(b)) => Value::Bool(*b),
+        (Kind::Int, serde_json::Value::Number(n)) => Value::Int(n.as_i64()?),
+        (Kind::List, serde_json::Value::Array(a)) => {
+            Value::List(a.iter().map(|x| x.as_str().map(String::from)).collect::<Option<_>>()?)
+        }
+        _ => return None,
+    };
+    problem(opt, &(&value).into()).is_none().then_some(value)
+}
+
+/// Python's `str.splitlines`: besides \n and \r it breaks at a few control and Unicode separators.
+fn split_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c| matches!(c, '\n' | '\r' | '\x0b' | '\x0c' | '\x1c'..='\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}'))
+}
+
 /// The key term on a line of keyterms.txt; `#` at the start of a line or after a space starts a
 /// comment, so C# and F# survive. None for blank lines and comments.
-pub fn keyterm_on_line(_line: &str) -> Option<&str> {
-    todo!()
+pub fn keyterm_on_line(line: &str) -> Option<&str> {
+    let mut prev_space = true;
+    let end = line
+        .char_indices()
+        .find(|&(_, c)| {
+            let comment = c == '#' && prev_space;
+            prev_space = c.is_whitespace();
+            comment
+        })
+        .map_or(line.len(), |(i, _)| i);
+    Some(line[..end].trim()).filter(|t| !t.is_empty())
+}
+
+/// The commented file written on first use: every option with its help, env name and default.
+fn template() -> String {
+    let mut out = String::from(
+        "# whisperer configuration.\n\
+         # Precedence: command-line flag > WHISPERER_* env var > this file > built-in default.\n\
+         # Uncomment a line to change it. `whisperer config` shows the effective values.\n\n",
+    );
+    for opt in options() {
+        let default = opt.default.clone().unwrap_or(Value::Str(String::new()));
+        out.push_str(&format!("# {}  (env {})\n# {} = {default}\n\n", opt.help, env_name(opt.key), opt.key));
+    }
+    out.pop(); // the last option is followed by one newline, not a blank line
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn cfg() -> (tempfile::TempDir, Config) {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config::for_test(dir.path());
+        (dir, c)
+    }
+
+    fn write_config(c: &Config, text: &str) {
+        fs::create_dir_all(&c.paths.config_dir).unwrap();
+        fs::write(c.paths.config_file(), text).unwrap();
+    }
+
+    fn s(v: &str) -> Value {
+        Value::Str(v.into())
+    }
+
+    #[test]
+    fn multiline_text_round_trips_and_unsets() {
+        let (_d, c) = cfg();
+        let guide = "line one\n\twith \"quotes\", a \\ backslash, ä, ö and \u{7f}\u{1}";
+        c.set_value("cleanup_guide_text", Some(&s(guide))).unwrap();
+        c.set_value("cleanup_guide", Some(&Value::Bool(false))).unwrap();
+        let table = c.load().unwrap();
+        assert_eq!(table["cleanup_guide_text"].as_str(), Some(guide));
+        assert_eq!(table["cleanup_guide"].as_bool(), Some(false));
+        c.set_value("cleanup_guide_text", None).unwrap();
+        assert!(!c.load().unwrap().contains_key("cleanup_guide_text"));
+        assert_eq!(c.resolve("cleanup_guide_text").unwrap().value, None);
+    }
+
+    #[test]
+    fn bad_config_values_fall_back_to_defaults_and_warn_once() {
+        let (_d, c) = cfg();
+        write_config(
+            &c,
+            "cleanup_routing = \"fastest\"\nhistory_size = \"200\"\nmode = \"hold\"\nkeyterms = [1]\nsounds = 1\n",
+        );
+        let r = c.resolve("cleanup_routing").unwrap();
+        assert_eq!(r.value, Some(s("auto")));
+        assert_eq!(
+            r.source,
+            "default (cleanup_routing in config ignored: must be one of: auto, latency, price, balanced)"
+        );
+        assert_eq!(c.resolve("history_size").unwrap().value, Some(Value::Int(200)));
+        assert_eq!(c.resolve("mode").unwrap(), Resolved { value: Some(s("hold")), source: "config".into() });
+        assert!(c.resolve("keyterms").unwrap().source.contains("must be a list of strings"));
+        assert!(c.resolve("sounds").unwrap().source.contains("must be a bool"));
+        c.resolve("cleanup_routing").unwrap();
+        assert_eq!(lock(&c.warned).len(), 4); // cleanup_routing, history_size, keyterms, sounds: once each
+    }
+
+    #[test]
+    fn config_value_checks_match_python() {
+        let (_d, c) = cfg();
+        write_config(&c, "history_size = -1\nmeeting_chunk_seconds = 30\nmax_record_seconds = 1.5\nlanguage = 5\n");
+        let why = |k: &str| c.resolve(k).unwrap().source;
+        assert!(why("history_size").ends_with("must be a whole number)"));
+        assert!(why("meeting_chunk_seconds").ends_with("must be between 60 and 900)"));
+        assert!(why("max_record_seconds").ends_with("must be a whole number)"));
+        assert!(why("language").ends_with("must be a str)"));
+    }
+
+    #[test]
+    fn invalid_values_are_rejected() {
+        let (_d, c) = cfg();
+        let err = |r: Result<(), ConfigError>| r.unwrap_err().0;
+        assert_eq!(
+            err(c.set_value("cleanup_routing", Some(&s("fastest")))),
+            "cleanup_routing must be one of: auto, latency, price, balanced"
+        );
+        assert_eq!(err(c.set_value("history_size", Some(&Value::Int(-5)))), "history_size must be a whole number");
+        assert_eq!(err(c.set_value("sounds", Some(&s("yes")))), "sounds must be a bool");
+        assert!(err(c.set_value("nope", None)).contains("unknown option"));
+        assert_eq!(parse_value("insert", "teleport").unwrap_err().0, "insert must be one of: paste, type");
+        assert!(!c.paths.config_file().exists(), "a refused value must not even create the file");
+    }
+
+    #[test]
+    fn parse_value_by_kind() {
+        assert_eq!(parse_value("trim_silence", " Yes ").unwrap(), Value::Bool(true));
+        assert_eq!(parse_value("trim_silence", "OFF").unwrap(), Value::Bool(false));
+        assert_eq!(parse_value("trim_silence", "maybe").unwrap_err().0, "trim_silence must be true or false");
+        assert_eq!(parse_value("history_size", " 50 ").unwrap(), Value::Int(50));
+        assert_eq!(parse_value("history_size", "lots").unwrap_err().0, "history_size must be a whole number");
+        assert_eq!(parse_value("history_size", "-1").unwrap_err().0, "history_size can't be negative");
+        assert_eq!(parse_value("max_record_seconds", "-5").unwrap_err().0, "max_record_seconds can't be negative");
+        assert_eq!(
+            parse_value("meeting_chunk_seconds", "901").unwrap_err().0,
+            "meeting_chunk_seconds must be between 60 and 900"
+        );
+        assert_eq!(
+            parse_value("keyterms", " a, ,b ,C# ").unwrap(),
+            Value::List(vec!["a".into(), "b".into(), "C#".into()])
+        );
+        assert_eq!(parse_value("language", "fi").unwrap(), s("fi"));
+    }
+
+    #[test]
+    fn precedence_env_then_file_then_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config::for_test_env(dir.path(), &[("WHISPERER_MODE", "hold"), ("WHISPERER_HISTORY_SIZE", "7")]);
+        write_config(&c, "mode = \"toggle\"\nhistory_size = 5\nlanguage = \"fi\"\n");
+        assert_eq!(
+            c.resolve("mode").unwrap(),
+            Resolved { value: Some(s("hold")), source: "env WHISPERER_MODE".into() }
+        );
+        assert_eq!(c.int("history_size").unwrap(), 7);
+        assert_eq!(c.resolve("language").unwrap(), Resolved { value: Some(s("fi")), source: "config".into() });
+        assert_eq!(c.resolve("insert").unwrap(), Resolved { value: Some(s("paste")), source: "default".into() });
+        assert_eq!(c.str("language").unwrap().as_deref(), Some("fi"));
+        assert!(c.bool("sounds").unwrap());
+    }
+
+    #[test]
+    fn bad_environment_value_is_an_error_but_empty_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config::for_test_env(dir.path(), &[("WHISPERER_MODE", "sideways"), ("WHISPERER_INSERT", "")]);
+        assert_eq!(c.resolve("mode").unwrap_err().0, "mode must be one of: toggle, hold");
+        assert_eq!(c.resolve("insert").unwrap().source, "default");
+    }
+
+    #[test]
+    fn environment_wins_over_a_config_file_that_does_not_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Config::for_test_env(dir.path(), &[("WHISPERER_MODE", "hold")]);
+        write_config(&c, "not = [valid toml\n");
+        assert_eq!(c.str("mode").unwrap().as_deref(), Some("hold"));
+        assert!(c.resolve("insert").is_err());
+    }
+
+    #[test]
+    fn broken_toml_names_file_and_position() {
+        let (_d, c) = cfg();
+        write_config(&c, "language = \"fi\"\nnot = [valid toml\n");
+        let msg = c.load().unwrap_err().0;
+        assert!(msg.contains("config.toml is not valid TOML: "), "{msg}");
+        assert!(msg.contains("(at line 2, column "), "{msg}");
+        assert!(c.set_value("language", Some(&s("en"))).is_err());
+        assert_eq!(fs::read_to_string(c.paths.config_file()).unwrap(), "language = \"fi\"\nnot = [valid toml\n");
+    }
+
+    #[test]
+    fn keyterm_lines_and_comments() {
+        assert_eq!(keyterm_on_line("C#"), Some("C#"));
+        assert_eq!(keyterm_on_line("F#  # functional"), Some("F#"));
+        assert_eq!(keyterm_on_line("Kvasir #name"), Some("Kvasir"));
+        assert_eq!(keyterm_on_line("  # whole line"), None);
+        assert_eq!(keyterm_on_line("#x"), None);
+        assert_eq!(keyterm_on_line("   "), None);
+        assert_eq!(keyterm_on_line("Ääkkönen\t#ö"), Some("Ääkkönen"));
+    }
+
+    #[test]
+    fn load_keyterms_merges_and_dedupes_in_order() {
+        let (_d, c) = cfg();
+        let file = c.paths.config_dir.join("k.txt");
+        fs::create_dir_all(&c.paths.config_dir).unwrap();
+        fs::write(&file, "# languages\nC#\r\nF#  # functional\nKvasir #name\n\nrow\u{2028}Ääkkönen\nKvasir\n").unwrap();
+        let cli = vec!["Anna, Kvasir,,".to_string()];
+        let got = c.load_keyterms(&cli, Some(&file), &["Bo".into(), "Anna".into()]).unwrap();
+        assert_eq!(got, ["Anna", "Kvasir", "Bo", "C#", "F#", "row", "Ääkkönen"]);
+        // No file at all is fine; the default one is keyterms.txt in the config dir.
+        assert_eq!(c.load_keyterms(&[], None, &[]).unwrap(), Vec::<String>::new());
+        fs::write(c.paths.keyterms_file(), "Default\n").unwrap();
+        write_config(&c, "keyterms = [\"Listed\"]\n");
+        assert_eq!(c.keyterms().unwrap(), ["Listed", "Default"]);
+    }
+
+    #[test]
+    fn max_record_seconds_round_trips() {
+        let (_d, c) = cfg();
+        assert_eq!(c.resolve("max_record_seconds").unwrap().value, Some(Value::Int(600)));
+        c.set_value("max_record_seconds", Some(&Value::Int(120))).unwrap();
+        assert_eq!(
+            c.resolve("max_record_seconds").unwrap(),
+            Resolved { value: Some(Value::Int(120)), source: "config".into() }
+        );
+        c.set_value("max_record_seconds", Some(&Value::Int(0))).unwrap();
+        assert_eq!(c.int("max_record_seconds").unwrap(), 0);
+    }
+
+    #[test]
+    fn writes_are_private_and_leave_no_temp_files() {
+        let (_d, c) = cfg();
+        c.set_value("language", Some(&s("fi"))).unwrap();
+        let path = c.paths.config_file();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let names: Vec<_> = fs::read_dir(&c.paths.config_dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["config.toml"]);
+    }
+
+    #[test]
+    fn symlinked_config_stays_a_symlink() {
+        let (d, c) = cfg();
+        let dotfiles = d.path().join("dotfiles");
+        fs::create_dir_all(&dotfiles).unwrap();
+        let real = dotfiles.join("config.toml");
+        fs::write(&real, "language = \"en\"\n").unwrap();
+        fs::create_dir_all(&c.paths.config_dir).unwrap();
+        std::os::unix::fs::symlink(&real, c.paths.config_file()).unwrap();
+        c.set_value("language", Some(&s("fi"))).unwrap();
+        assert!(fs::symlink_metadata(c.paths.config_file()).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "language = \"fi\"\n");
+        assert_eq!(fs::read_dir(&dotfiles).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn editing_keeps_comments_unknown_keys_and_places_the_line() {
+        let (_d, c) = cfg();
+        c.ensure_config_file().unwrap();
+        let template = fs::read_to_string(c.paths.config_file()).unwrap();
+        c.set_value("hotkey", Some(&s("<f13>"))).unwrap();
+        let edited = fs::read_to_string(c.paths.config_file()).unwrap();
+        // Only the commented `# hotkey = ...` line turned into the active one.
+        assert_eq!(edited, template.replace("# hotkey = \"<ctrl>+<alt>+<space>\"", "hotkey = \"<f13>\""));
+
+        write_config(&c, "# mine\nfuture_option = 1\nmodel = \"a/b\"\n  \n[extra]\nx = 2\n");
+        c.set_value("model", Some(&s("c/d"))).unwrap();
+        c.set_value("language", Some(&s("fi"))).unwrap();
+        c.set_value("model", None).unwrap();
+        assert_eq!(
+            fs::read_to_string(c.paths.config_file()).unwrap(),
+            "# mine\nfuture_option = 1\n# model = \"c/d\"\n  \n[extra]\nx = 2\nlanguage = \"fi\"\n"
+        );
+    }
+
+    #[test]
+    fn template_lists_every_option_and_uncommented_it_yields_the_defaults() {
+        let (_d, c) = cfg();
+        let text = template();
+        assert!(text.starts_with("# whisperer configuration.\n# Precedence: command-line flag"));
+        assert!(text.ends_with("\n") && !text.ends_with("\n\n"));
+        assert!(text.contains(
+            "# global hotkey in pynput syntax  (env WHISPERER_HOTKEY)\n# hotkey = \"<ctrl>+<alt>+<space>\"\n"
+        ));
+        assert!(text.contains("# language = \"\"\n")); // an unset option is shown empty
+        assert!(text.contains("# keyterms = []\n"));
+        assert!(text.contains("# bench_models = [\"microsoft/mai-transcribe-2.5\", \"elevenlabs/scribe-v2\","));
+        assert!(c.load().unwrap().is_empty()); // all commented
+        let active: String = text
+            .lines()
+            .filter(|l| options().iter().any(|o| l.starts_with(&format!("# {} = ", o.key))))
+            .map(|l| format!("{}\n", &l[2..]))
+            .collect();
+        write_config(&c, &active);
+        let table = c.load().unwrap();
+        for opt in options() {
+            let r = c.resolve_in(opt.key, &table).unwrap();
+            assert_eq!(r.source, "config", "{}", opt.key);
+            assert_eq!(r.value, opt.default.clone().or(Some(s(""))), "{}", opt.key);
+        }
+    }
+
+    #[test]
+    fn every_default_is_valid_and_every_key_has_a_help_and_env_name() {
+        for opt in options() {
+            if let Some(d) = &opt.default {
+                assert_eq!(problem(opt, &d.into()), None, "{}", opt.key);
+            }
+            assert!(!opt.help.is_empty());
+            assert_eq!(option(opt.key).map(|o| o.key), Some(opt.key));
+        }
+        assert_eq!(env_name("max_record_seconds"), "WHISPERER_MAX_RECORD_SECONDS");
+        assert_eq!(options().len(), 32);
+    }
+
+    #[test]
+    fn values_display_as_toml() {
+        assert_eq!(s("Hyvää \"päivää\"\n").to_string(), "\"Hyvää \\\"päivää\\\"\\n\"");
+        assert_eq!(s("\u{7f}").to_string(), "\"\\u007f\"");
+        assert_eq!(Value::Bool(true).to_string(), "true");
+        assert_eq!(Value::Int(600).to_string(), "600");
+        assert_eq!(Value::List(vec!["a".into(), "ö".into()]).to_string(), "[\"a\", \"ö\"]");
+        assert_eq!(Value::List(vec![]).to_string(), "[]");
+    }
+
+    #[test]
+    fn python_repr_in_warnings() {
+        assert_eq!(py_repr(&toml::Value::String("it's".into())), "\"it's\"");
+        assert_eq!(py_repr(&toml::Value::String("a'b\"c\n".into())), "'a\\'b\"c\\n'");
+        assert_eq!(py_repr(&toml::Value::Boolean(true)), "True");
+        assert_eq!(py_repr(&toml::Value::Array(vec![toml::Value::Integer(1), "x".into()])), "[1, 'x']");
+    }
+
+    #[test]
+    fn legacy_settings_json_is_folded_into_the_config() {
+        let (_d, c) = cfg();
+        fs::create_dir_all(&c.paths.config_dir).unwrap();
+        fs::write(
+            c.paths.legacy_settings(),
+            r#"{"device": "MacBook Pro Mic", "mode": "sideways", "bogus": 1, "sounds": false}"#,
+        )
+        .unwrap();
+        let table = c.load().unwrap();
+        assert_eq!(table["device"].as_str(), Some("MacBook Pro Mic"));
+        assert_eq!(table["sounds"].as_bool(), Some(false));
+        assert!(!table.contains_key("mode") && !table.contains_key("bogus"));
+        assert!(!c.paths.legacy_settings().exists());
+        assert_eq!(c.str("device").unwrap().as_deref(), Some("MacBook Pro Mic"));
+    }
+
+    #[test]
+    fn unreadable_legacy_settings_are_removed_and_change_nothing() {
+        let (_d, c) = cfg();
+        fs::create_dir_all(&c.paths.config_dir).unwrap();
+        for junk in ["{not json", "[1, 2]", "null"] {
+            fs::write(c.paths.legacy_settings(), junk).unwrap();
+            assert!(c.load().unwrap().is_empty());
+            assert!(!c.paths.legacy_settings().exists());
+        }
+        assert!(!c.paths.config_file().exists());
+    }
+
+    #[test]
+    fn reads_what_python_wrote() {
+        let (_d, c) = cfg();
+        // Python's json.dumps(ensure_ascii=False) lines, and the stock comments.
+        write_config(
+            &c,
+            "# whisperer configuration.\n# language = \"\"\nlanguage = \"fi\"\nkeyterms = [\"Kvasir\", \"Ääkkönen\"]\nhistory_size = 0\ncleanup = true\n",
+        );
+        assert_eq!(c.list("keyterms").unwrap(), ["Kvasir", "Ääkkönen"]);
+        assert_eq!(c.int("history_size").unwrap(), 0);
+        assert!(c.bool("cleanup").unwrap());
+        c.set_value("language", None).unwrap();
+        assert!(fs::read_to_string(c.paths.config_file()).unwrap().contains("\n# language = \"fi\"\n"));
+        assert_eq!(c.resolve("language").unwrap().value, None);
+    }
+
+    #[test]
+    fn paths_follow_xdg_variables_then_home() {
+        let c = Config::with_env(Env::of(&[("HOME", "/home/u"), ("XDG_DATA_HOME", "/data")]));
+        assert_eq!(c.paths.config_file(), Path::new("/home/u/.config/whisperer/config.toml"));
+        assert_eq!(c.paths.history_file(), Path::new("/data/whisperer/history.jsonl"));
+        assert_eq!(c.paths.cache_dir, Path::new("/home/u/.cache/whisperer"));
+    }
 }
