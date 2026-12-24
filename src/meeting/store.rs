@@ -951,7 +951,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs audio"]
     fn saved_chunk_decodes_back() {
         let dir = tempfile::tempdir().unwrap();
         let m = Mutex::new(new(&paths(&dir), when()));

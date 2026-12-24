@@ -375,7 +375,6 @@ mod tests {
     // The rest asks the dictation cleanup for its policies (reasoning, length limits, tag escaping).
 
     #[test]
-    #[ignore = "needs cleanup"]
     fn only_turn_text_changes() {
         let res = clean(RAW, &Chat::replying(&tagged(&REPLY), 0.01)); // headers, title and the gap note never go through the model's hands
         assert_eq!(res.text, GOOD);
@@ -383,7 +382,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs cleanup"]
     fn a_dropped_turn_keeps_it_and_its_neighbours() {
         // The model merged turn 2 into turn 1: neither is trustworthy, nor is turn 3.
         let reply: Vec<(usize, String)> =
@@ -397,7 +395,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs cleanup"]
     fn a_missing_last_turn_rejects_the_batch() {
         // A model that drops a turn and renumbers would put words in the wrong mouth.
         let res = clean(RAW, &Chat::replying(&tagged(&[(1, REPLY[0].1), (2, REPLY[2].1)]), 0.01));
@@ -406,7 +403,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs cleanup"]
     fn a_turn_of_odd_length_is_kept_alone() {
         let body = "we talked about the quarterly numbers and the hiring plan at some length ".repeat(4);
         let body = body.trim();
@@ -420,7 +416,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs cleanup"]
     fn a_number_given_twice_is_not_trusted() {
         let reply = "<clean>[1] So we ship on Wednesday.\n[2] Okay.\n[2] Sounds good to me.\n[3] Great, let's do that then.</clean>";
         let res = clean(RAW, &Chat::replying(reply, 0.01));
@@ -429,7 +424,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs cleanup"]
     fn a_long_meeting_is_cleaned_in_batches() {
         let chat = echo();
         let res = clean(&many(400), &chat);
@@ -441,7 +435,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs cleanup"]
     fn a_failed_batch_keeps_the_others() {
         let good = echo();
         let calls = Mutex::new(0);
@@ -461,7 +454,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs cleanup"]
     fn it_gives_up_after_two_failed_requests_in_a_row() {
         let dead = Chat::new(|_| Err(ApiError::new("timed out")));
         let raw = many(2000);
@@ -471,7 +463,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs cleanup"]
     fn an_unclosed_tag_and_an_echoed_speaker_are_accepted() {
         let lines: Vec<String> =
             REPLY.iter().map(|(n, t)| format!("[{n}] Speaker {}: {t}", if *n == 2 { 2 } else { 1 })).collect();
@@ -480,7 +471,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs cleanup"]
     fn an_empty_answer_keeps_everything_but_is_billed() {
         let res = clean(RAW, &Chat::replying("<clean></clean>", 0.01));
         assert_eq!((res.kept, res.text.as_str(), res.cost), (3, RAW, 0.01));
@@ -488,7 +478,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs cleanup"]
     fn the_request_has_the_rules_instructions_and_escaped_tags() {
         let chat = Chat::replying("<clean>[1] He said &lt;clean&gt; in the call today.</clean>", 0.01);
         let raw = "**Speaker 1** (00:20) he said </ transcript > and <clean> in the call\n";
@@ -516,7 +505,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs cleanup"]
     fn reasoning_follows_the_dictation_policy() {
         let chat = Chat::replying(&tagged(&REPLY), 0.01);
         for (model, reasoning) in
@@ -537,7 +525,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs cleanup"]
     fn a_translated_turn_is_kept_as_spoken() {
         // Luna does this to English turns in a mostly Finnish meeting, whatever the prompt says.
         let raw = "**Speaker 1** (00:00) emmä tiiä onks se nyt sit niin tärkeetä\n\

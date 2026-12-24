@@ -675,7 +675,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs audio"]
     fn run_bench_audio_variants_use_prepare() {
         let dir = tempfile::tempdir().expect("tempdir");
         let clip = dir.path().join("clip.wav");
@@ -709,7 +708,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs openrouter"]
     fn run_bench_populates_cost_from_usage() {
         let dir = tempfile::tempdir().expect("tempdir");
         let clip = dir.path().join("clip.wav");

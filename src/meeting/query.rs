@@ -1463,7 +1463,6 @@ Second line.
     }
 
     #[test]
-    #[ignore = "needs store"]
     fn end_to_end_meetings_transcript_notes_and_search() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = Config::for_test(tmp.path());

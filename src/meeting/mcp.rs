@@ -655,7 +655,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs store"]
     fn end_to_end_serve_over_store() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = Config::for_test(tmp.path());

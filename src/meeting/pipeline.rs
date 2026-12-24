@@ -468,7 +468,6 @@ mod tests {
     // Everything below goes through the encoder and `channels::attribute`.
 
     #[test]
-    #[ignore = "needs audio and channels"]
     fn a_chunk_is_transcribed_recorded_and_costed() {
         let dir = tempfile::tempdir().unwrap();
         let meeting = shared(&dir);
@@ -491,7 +490,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs audio and channels"]
     fn chunks_are_recorded_in_order_and_an_empty_answer_is_done() {
         let dir = tempfile::tempdir().unwrap();
         let meeting = shared(&dir);
@@ -513,7 +511,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs audio and channels"]
     fn segments_are_stored_and_a_retry_keeps_the_audio() {
         let dir = tempfile::tempdir().unwrap();
         let meeting = shared(&dir);
@@ -531,7 +528,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs audio"]
     fn a_chunk_that_cannot_be_saved_is_counted_and_the_worker_lives() {
         let dir = tempfile::tempdir().unwrap();
         let meeting = shared(&dir);
@@ -551,7 +547,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs audio"]
     fn a_checkpoint_saves_the_audio_without_transcribing_it_and_submit_replaces_it() {
         let dir = tempfile::tempdir().unwrap();
         let meeting = shared(&dir);
@@ -569,7 +564,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs audio"]
     fn a_failed_checkpoint_only_reports() {
         let dir = tempfile::tempdir().unwrap();
         let meeting = shared(&dir);
@@ -584,7 +578,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs audio and channels"]
     fn which_side_each_speaker_is_on_is_stored() {
         let dir = tempfile::tempdir().unwrap();
         let meeting = shared(&dir);
@@ -597,7 +590,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs audio and channels"]
     fn refused_key_terms_are_not_sent_again() {
         let dir = tempfile::tempdir().unwrap();
         let meeting = shared(&dir);
@@ -614,7 +606,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs audio and channels"]
     fn the_excerpt_is_the_end_of_the_latest_chunk_on_one_line() {
         let dir = tempfile::tempdir().unwrap();
         let p = Pipeline::new(
