@@ -67,7 +67,7 @@ it a temporary directory. Keep it that way; to try the real program without touc
 files, set `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME`. Dashboard tests drive the whole app
 with keys and clicks and read the screen as text (`tui/testing.rs`, `tui/tests.rs`).
 
-macOS sleeps, closed terminals, real ⌘V, the event tap and ScreenCaptureKit are not covered by
+Sleep, a closing terminal, real ⌘V, the event tap and ScreenCaptureKit are not covered by
 tests; try them by hand after changing `hotkey.rs`, `typer.rs`, `recorder.rs`, `meeting/capture.rs` or
 `tui/runner.rs`.
 
@@ -162,8 +162,8 @@ when that clip succeeds).
 STT requests scale their timeout to clip duration (`openrouter::stt_timeout`: `min(25 + 0.5*s, 120)` s).
 `hotkey.rs` reads each `CGEvent`'s own modifier flags on a listen-only event
 tap and enforces exact modifier matching so dropped key-ups (sleep, Secure Input) don't stick
-and fast presses/macros aren't missed. A letter matches whatever the modifiers make it type, and macOS disabling the tap
-(a slow callback) turns it on again.
+and fast presses/macros aren't missed. A letter matches whatever the modifiers make it type, and the tap
+is turned on again if macOS disables it (after a slow callback).
 Saving clips, drafts or cleanup can only warn, never block the
 paste. Esc / `Engine::cancel` discards results (including cancelling a `start()` still in flight; the HTTP request may still finish and be
 billed); jobs carry an epoch so a cancel can't miss one the worker just took. Every microphone call runs on one audio thread (`whisperer-audio`, a command
