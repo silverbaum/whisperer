@@ -1,10 +1,11 @@
 # whisperer: notes for coding agents
 
-Push-to-talk dictation for macOS. A global hotkey records the microphone, the audio
-goes to an OpenRouter speech-to-text model (`POST /api/v1/audio/transcriptions`), an
-optional LLM pass cleans the transcript, and the text is pasted into the focused text
-field. The main UI is a full-screen Textual dashboard; `--plain` gives a log instead.
-User-facing docs are in [README.md](README.md).
+Push-to-talk dictation for macOS, one native program in Rust. A global hotkey records the
+microphone, the audio goes to an OpenRouter speech-to-text model (`POST
+/api/v1/audio/transcriptions`), an optional LLM pass cleans the transcript, and the text is
+pasted into the focused text field. The main UI is a full-screen dashboard (ratatui);
+`--plain` gives a log instead. User-facing docs are in [README.md](README.md). Versions up to
+0.9.2 were a Python program with the same behaviour and files (tag `v0.9.2`).
 
 ## Installing it for a user
 
@@ -14,21 +15,21 @@ macOS only. Run, or have the user run:
 curl -LsSf https://raw.githubusercontent.com/silverbaum/whisperer/main/scripts/install.sh | sh
 ```
 
-That installs uv if missing, then `uv tool install git+https://github.com/silverbaum/whisperer@vX.Y.Z`
-(the newest release tag; the default branch if there is none) and `uv tool update-shell`. uv fetches its own Python. `WHISPERER_REPO` overrides
-the source (a `git+https://…` URL or a local path).
+That downloads the newest GitHub release for this Mac, checks its SHA-256, puts the program in
+`~/.local/bin/whisperer` (`WHISPERER_BIN_DIR` to change), removes an older whisperer installed with
+uv, points Claude's MCP registration at the new program if it named the old one, and adds the
+folder to PATH if needed. `WHISPERER_VERSION=vX.Y.Z` picks a release. `WHISPERER_REPO` builds from
+source with cargo instead (`git+URL[@tag]` or a local folder).
 
-The repository is currently **private**: anonymous `curl`/`git+https` get 404. The user
-needs access to it plus working GitHub SSH keys (check `ssh -T git@github.com`) or a
-logged-in `gh`. Then:
+The repository is currently **private**: anonymous downloads get 404, and the script then uses
+the GitHub CLI. The user needs access to it and a logged-in `gh` (check `gh auth status`). Then:
 
 ```bash
-gh api repos/silverbaum/whisperer/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" \
-  | WHISPERER_REPO=git+ssh://git@github.com/silverbaum/whisperer.git sh
+gh api repos/silverbaum/whisperer/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh
 ```
 
-If uv is already installed: `uv tool install git+ssh://git@github.com/silverbaum/whisperer.git@vX.Y.Z`
-(newest tag: `git ls-remote --tags git@github.com:silverbaum/whisperer.git`) then `uv tool update-shell`.
+With only SSH access (and Rust installed): `cargo install --locked --git ssh://git@github.com/silverbaum/whisperer.git --tag vX.Y.Z`
+(newest tag: `git ls-remote --tags git@github.com:silverbaum/whisperer.git`).
 
 Then the user opens a **new terminal** and runs `whisperer`. The first launch walks
 them through the rest. Things the user must do themselves:
@@ -41,75 +42,96 @@ them through the rest. Things the user must do themselves:
   Monitoring (hotkey) and Accessibility (paste). Only the user can grant these in
   System Settings; the dashboard shows what's missing and `p` opens the right pane.
   Input Monitoring may need the terminal restarted.
+- **Keychain access.** macOS may ask whether whisperer may use the saved key, also after an
+  update; they choose Always Allow.
 
 Check: `whisperer --version`, `whisperer key` (key source and remaining credit),
 `whisperer config`. Update with `whisperer update` (or Settings → Version); uninstall with
-`whisperer key delete && uv tool uninstall whisperer`.
+`whisperer key delete && rm ~/.local/bin/whisperer`.
 
 ## Developing
 
 ```bash
-uv sync
-uv run whisperer          # dashboard (needs a TTY)
-uv run pytest -q          # ~600 tests, ~35 s, no network, no real Keychain/mic
+cargo run                     # dashboard (needs a TTY)
+cargo test                    # ~600 tests, ~10 s, no network, no real Keychain/mic
+cargo clippy --all-targets && cargo fmt
+sh scripts/test-install.sh    # install.sh and the bridge, with fake curl, gh, uv, git and cargo
 ```
 
-Tests never touch the network, the Keychain, real permissions or the user's files:
-`tests/conftest.py` redirects config, history, cache and keyterm paths to a tmp dir
-and stubs the Keychain and permission checks. Keep it that way, and when writing a
-one-off script that imports the app, point `config.*` and `history.HISTORY_FILE` at a
-tmp dir first. TUI tests use Textual's `run_test()` / Pilot (`make_app()` in
-`tests/test_tui.py`).
+Needs only the Command Line Tools and Rust (`rust-version` in `Cargo.toml`). Tests never touch the
+network, the Keychain, real permissions or the user's files. What reaches outside is behind a
+trait that tests replace: `openrouter::Http` (one HTTP request; `openrouter::fake::FakeHttp` records
+them) and `Remote` (the API calls), `engine::{World, Mic, Listener}`, `credentials`' store,
+`meeting::capture::Capture`, `tui::system::System`. Files go where `config::Paths` says, and tests give
+it a temporary directory. Keep it that way; to try the real program without touching your own
+files, set `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME`. Dashboard tests drive the whole app
+with keys and clicks and read the screen as text (`tui/testing.rs`, `tui/tests.rs`).
 
-## Layout (`src/whisperer/`)
+macOS sleeps, closed terminals, real ⌘V, the event tap and ScreenCaptureKit are not covered by
+tests; try them by hand after changing `hotkey.rs`, `typer.rs`, `recorder.rs`, `meeting/capture.rs` or
+`tui/runner.rs`.
+
+## Layout (`src/`)
 
 | Module | Role |
 |---|---|
-| `cli.py` | argparse subcommands; `run` picks dashboard or plain mode |
-| `engine.py` | hotkey → record → transcribe → cleanup → insert; `Settings`; emits events to a UI |
-| `openrouter.py` | STT client, retries, `usage_cost` (includes BYOK upstream cost) |
-| `cleanup.py` | LLM cleanup: system prompt, `DEFAULT_GUIDE`, `<clean>` extraction, `model@provider` pinning |
-| `catalog.py` | model shortlists with bench notes + live OpenRouter list (24 h cache); `DEFAULTS` |
-| `config.py` | paths, `OPTIONS` (every config key with default and help), TOML read/write, keyterms |
-| `credentials.py` | API key: env var, then Keychain (`keyring`) |
-| `permissions.py` | macOS TCC checks via ctypes |
-| `recorder.py`, `devices.py` | macOS AudioQueue (AudioToolbox) capture to 16 kHz WAV; live CoreAudio HAL mic selection |
-| `hotkey.py`, `typer.py` | pynput hotkey; paste via clipboard + ⌘V or typing |
-| `history.py` | `~/.local/share/whisperer/history.jsonl` (0600) |
-| `bench.py` | WER/latency/cost comparison on recorded clips |
-| `plain.py`, `indicator.py` | plain-mode front end |
-| `meeting/` | `whisperer meetings start`: `capture.py` (ScreenCaptureKit mic + system audio), `chunker.py`, `channels.py` (who is on the mic, who on the call), `pipeline.py` (diarized STT per chunk), `voices.py` (the same speaker across chunks, by voice), `speakers.py` (labels, render; matching by text as the fallback), `summary.py`, `cleanup.py` (transcript cleanup), `store.py` (meeting folders), `labels.py` (names and "You", samples per speaker; UI- and capture-free), `query.py` (read-only queries: list, transcript turns, notes, fuzzy search), `mcp.py` (stdio MCP server over `query`), `mcp_install.py` (register with Claude), `session.py` (UI-free: run a meeting in a child process, for the dashboard), `cli.py` (`Runner`, `finalize`, `meetings`) |
-| `tui/` | Textual app: `app.py` dashboard, `onboarding.py`, `settings.py`, `meeting_settings.py`, `speakers.py` (name a meeting's speakers), `pickers.py`, `keyterms.py`, `guide.py`, `fulltext.py`, `meetings.py` (recording bar, list, details), `widgets.py` |
+| `cli/` | clap arguments (`args.rs`) and subcommands; `run.rs` picks dashboard or plain mode; `record.rs`; `tty.rs` (prompts) |
+| `engine.rs` | hotkey → record → transcribe → cleanup → insert; `Settings`; emits `Event`s to a UI |
+| `world.rs` | the engine's real network, keyboard and clipboard |
+| `openrouter.rs` | HTTP (ureq), STT and chat requests, retries, `usage_cost` (includes BYOK upstream cost) |
+| `cleanup.rs` | LLM cleanup: system prompt, `DEFAULT_GUIDE`, `<clean>` extraction, `model@provider` pinning |
+| `catalog.rs` | model shortlists with bench notes + live OpenRouter list (24 h cache) |
+| `config.rs` | paths, `options()` (every config key with default and help), TOML read/write, keyterms |
+| `credentials.rs` | API key: env var, then Keychain (read once per process) |
+| `permissions.rs` | macOS privacy permissions: check, ask, open the settings pane |
+| `recorder.rs`, `devices.rs` | macOS AudioQueue (AudioToolbox) capture to 16 kHz WAV; live CoreAudio HAL mic selection |
+| `audio.rs`, `sounds.rs` | upload formats and silence trimming; start/stop/error sounds |
+| `hotkey.rs`, `typer.rs` | hotkey from an event tap; paste via clipboard + ⌘V or typing |
+| `history.rs` | `~/.local/share/whisperer/history.jsonl` (0600) |
+| `bench.rs` | WER/latency/cost comparison on recorded clips |
+| `plain.rs`, `indicator.rs` | plain-mode front end |
+| `update.rs` | self-update from GitHub releases |
+| `meeting/` | `whisperer meetings start`: `capture.rs` (ScreenCaptureKit mic + system audio), `chunker.rs`, `channels.rs` (who is on the mic, who on the call), `pipeline.rs` (diarized STT per chunk), `voices.rs` (the same speaker across chunks, by voice), `speakers.rs` (labels, render; matching by text as the fallback), `summary.rs`, `cleanup.rs` (transcript cleanup), `store.rs` (meeting folders), `labels.rs` (names and "You", samples per speaker; UI- and capture-free), `query.rs` (read-only queries: list, transcript turns, notes, fuzzy search), `mcp.rs` (stdio MCP server over `query`), `mcp_install.rs` (register with Claude), `session.rs` (UI-free: run a meeting in a child process, for the dashboard), `cli.rs` (recording, `finalize`, `meetings`) |
+| `tui/` | dashboard: `runner.rs` (the terminal and the main loop), `app.rs` (dashboard screen, dispatch), `ui.rs` (canvas, keys, form and text widgets), `widgets.rs`, `views.rs` (status box), `system.rs` (what screens may do to the outside), `onboarding.rs`, `settings.rs`, `meeting_settings.rs`, `speakers.rs` (name a meeting's speakers), `pickers.rs`, `keyterms.rs`, `guide.rs`, `fulltext.rs`, `meetings.rs` (recording bar, list, details) |
+
+`bridge/` and `pyproject.toml` are only for installs of 0.9 and older, which update with `uv tool install
+git+URL@newest-tag`: that gets them a small Python package whose first start runs the bundled
+`install.sh` and then becomes the native program. Keep both until nobody has a Python version.
 
 User files: `~/.config/whisperer/config.toml`, `~/.config/whisperer/keyterms.txt`,
 `~/.local/share/whisperer/history.jsonl`, `~/.cache/whisperer/`.
 
 ## Conventions
 
-- New config options go in `config.OPTIONS` (default + help text); precedence is
+- New config options go in `config::options()` (default + help text); precedence is
   flag > `WHISPERER_*` env > config file > default. Add them to the README table.
 - Defaults: transcription `microsoft/mai-transcribe-2.5`, cleanup
   `openai/gpt-6-luna` with the guide on. Change them in
-  `whisperer.DEFAULT_MODEL` / `cleanup.DEFAULT_CLEANUP_MODEL` and update the
-  shortlist notes in `catalog.py` and the README.
+  `lib.rs` (`DEFAULT_MODEL`) / `cleanup::DEFAULT_CLEANUP_MODEL` and update the
+  shortlist notes in `catalog.rs` and the README.
 - Secrets: never write the API key to config, logs, history or tests. `.env` is gitignored.
 - Cost numbers come from OpenRouter's `usage` field; don't estimate them locally.
 - STT benchmarks: run with one worker. Parallel requests reserve credit and get 402s.
 - Keep the engine free of UI code so another front end (e.g. a menu bar app) can reuse it.
-- Version lives in `pyproject.toml`; `whisperer --version` reads package metadata.
-  Releases are `vX.Y.Z` tags made by `scripts/release.sh patch|minor|major|X.Y.Z` (from a
-  clean main: tests, then the commit subjects since the last tag open in the git editor as
+- The dashboard draws on the main thread only; other threads send it a `tui::Message`. Nothing slow
+  (network, Keychain, CoreAudio) runs there.
+- Version lives in `Cargo.toml` (`pyproject.toml` follows it for the bridge). `whisperer --version` must print
+  exactly `whisperer X.Y.Z`: the installer, the updater and the release script compare it.
+  Releases are `vX.Y.Z` tags with a GitHub release, made by `scripts/release.sh patch|minor|major|X.Y.Z` from a
+  clean main with `gh` logged in: tests, then the commit subjects since the last tag open in the git editor as
   release notes, with chore/build/ci/docs/test/style and README/AGENTS.md commits commented
-  out; empty notes cancel with nothing changed. Then `uv version`, commit "Release X.Y.Z",
-  annotated tag with the notes, and it asks before `git push --atomic origin main vX.Y.Z`).
-  Pushing main without a tag ships nothing.
-- Self-update (`update.py`): `git ls-remote --tags` on the URL uv recorded in
-  `direct_url.json` (SSH for the private repo; `GIT_TERMINAL_PROMPT=0` and ssh BatchMode so it
-  never waits for a password), newest `vX.Y.Z` by number, then
-  `uv tool install --force git+URL@vX.Y.Z`. Before installing it imports every whisperer module,
-  because the running copy's files get replaced and lazy imports would load new code. The
+  out; empty notes cancel with nothing changed. Then it sets the version, builds for Apple silicon (and Intel if
+  the `x86_64-apple-darwin` target is installed), commits "Release X.Y.Z", makes an
+  annotated tag with the notes, and asks before `git push --atomic origin main vX.Y.Z` and
+  `gh release create` with `whisperer-<target>.tar.gz` and its `.sha256`.
+  Pushing main without a tag ships nothing. `WHISPERER_SIGN_IDENTITY` signs the program; without it the
+  signature is ad hoc and differs in every build, so the Keychain asks again after an update.
+- Self-update (`update.rs`): the newest `vX.Y.Z` release from GitHub's API (drafts and prereleases
+  skipped), anonymously or, if that is refused (private repository, rate limit), through `gh`. Download,
+  SHA-256, `--version` of the new program, then an atomic rename over the installed file. The
   running process keeps the old version until restarted; there is deliberately no restart
-  offer. Source checkouts and local-folder installs get `git pull && uv sync` advice instead.
+  offer. A copy in a cargo build folder gets `git pull && cargo build --release` advice instead.
+- `build.rs` links ScreenCaptureKit weakly, so dictation works on macOS older than 12.3.
 
 ## Behaviour details
 
@@ -118,42 +140,43 @@ Things the README leaves out because the UI explains them or few users need them
 **Config.** `~/.config/whisperer/config.toml`, created on first save with every option
 commented. `whisperer config` shows effective values and where each came from;
 `config set KEY VALUE`, `config unset KEY`, `config edit`. All keys and defaults are in
-`config.OPTIONS`; notable ones: `language` (ISO-639-1, default auto), `hotkey` (pynput
+`config::options()`; notable ones: `language` (ISO-639-1, default auto), `hotkey` (pynput
 syntax, e.g. `<f13>`), `mode` (`toggle`/`hold`), `insert` (`paste` restores the
-clipboard via NSPasteboard on a 0.3 s timer off the worker thread, skipped if something
-was copied meanwhile; or `type`). Only common formats are saved (`typer.kept_types`:
+clipboard on a 0.3 s timer off the worker thread, skipped if something
+was copied meanwhile; or `type`). Only common formats are saved (`typer.rs`:
 plain text, RTF, HTML, URLs, file URLs, and one image format only for items without
 text), because apps often create clipboard data on request and fetching an exotic
 format (a PDF or bitmap of an Excel range) would delay the paste. Other options: `history_size` (0 keeps none and deletes the file), `max_record_seconds` (default 600; 0 disables the auto-stop cap),
 `save_dir` (keep every clip, saved before transcription, with a draft transcript),
 `prompt`, `keyterms`, `cleanup_*`, `draft_model`/`bench_models`. Enum options carry
-`choices`; a bad value in config.toml is ignored with a warning (`config.problem`) and
-`config set` refuses it. Config and `keyterms.txt` writes resolve symlinks first and use sibling temp files + `os.replace` (`config._write_atomic`) so symlinked dotfiles stay intact.
+`choices`; a bad value in config.toml is ignored with a warning (`config::problem`) and
+`config set` refuses it. Config and `keyterms.txt` writes resolve symlinks first and use sibling temp files + rename (`util::write_atomic`) so symlinked dotfiles stay intact.
 
 **Reliability.** Each dictation runs on a frozen copy of `Settings`. Clips are written
 0600 in 0700 directories with millisecond names that never overwrite. When transcription
 fails, the audio is kept in `~/.local/share/whisperer/failed/` (or `save_dir`), the
-error names the file, and in the dashboard `Shift+R` (`Engine.retry_last_failed()`) re-queues
+error names the file, and in the dashboard `Shift+R` (`Engine::retry_last_failed`) re-queues
 it with current settings, copying the result to the clipboard instead of inserting into the
 terminal (reusing the same failed file on repeat failures and clearing `last_failed` only
 when that clip succeeds).
-STT requests scale their timeout to clip duration (`openrouter.stt_timeout`: `min(25 + 0.5*s, 120)` s).
-`ComboListener` reads each `CGEvent`'s own modifier flags (`CGEventGetFlags` on a listen-only
-tap) and enforces exact modifier matching so dropped key-ups (sleep, Secure Input) don't stick
-and fast presses/macros aren't missed.
+STT requests scale their timeout to clip duration (`openrouter::stt_timeout`: `min(25 + 0.5*s, 120)` s).
+`hotkey.rs` reads each `CGEvent`'s own modifier flags on a listen-only event
+tap and enforces exact modifier matching so dropped key-ups (sleep, Secure Input) don't stick
+and fast presses/macros aren't missed. A letter matches whatever the modifiers make it type, and macOS disabling the tap
+(a slow callback) turns it on again.
 Saving clips, drafts or cleanup can only warn, never block the
-paste. Esc / `Engine.cancel()` discards results (including cancelling a `start()` still in flight; the HTTP request may still finish and be
+paste. Esc / `Engine::cancel` discards results (including cancelling a `start()` still in flight; the HTTP request may still finish and be
 billed); jobs carry an epoch so a cancel can't miss one the worker just took. Every microphone call runs on one audio thread (`whisperer-audio`, a command
 queue); the hotkey and Esc only post to it, and the engine lock is never held across a
-CoreAudio call. Capture uses macOS `AudioQueue` (`AudioToolbox`) and live `CoreAudio`
-HAL queries via `ctypes` (replacing `sounddevice`/PortAudio, whose `Pa_StopStream`
-deadlocked in PortAudio #1174 when FaceTime or other audio was active): `AudioQueue`
+CoreAudio call. Capture uses macOS `AudioQueue` (`AudioToolbox`) and live CoreAudio HAL queries (PortAudio's
+`Pa_StopStream` deadlocked, PortAudio #1174, when FaceTime or other audio was active): `AudioQueue`
 delivers buffers on its own non-realtime internal thread and lets CoreAudio resample to
 16 kHz without touching hardware sample rates. The start/stop deadlines (10 s / 4 s)
-remain as a safety net; an abandoned queue stays pinned in `recorder._ABANDONED` so its
-`CFUNCTYPE` callback trampoline is never freed while CoreAudio might still invoke it. Only one
+remain as a safety net; an abandoned queue is leaked on purpose (`Recorder::abandon`), since CoreAudio
+might still call back into it. Only one
 `whisperer run` at a time (`~/.cache/whisperer/run.lock`). STT and cleanup share one
-keep-alive `httpx.Client` (`openrouter.client()`); tests mock `openrouter._send`.
+keep-alive connection pool (`UreqHttp`). When the terminal is closed the dashboard quits: crossterm would read
+the dead terminal in an endless loop, so `runner.rs` checks for that before every read (`hung_up`).
 
 **Models.** `whisperer models [--cleanup] [--all] [-s WORDS] [--refresh]`; lists are
 cached 24 h in `~/.cache/whisperer`. Sound-event tags (`[pause]`) and control tokens
@@ -170,9 +193,9 @@ suffixes pass through unchanged.
 
 **Data policy.** `data_policy` (Settings, `--data-policy`): `zdr` (default) sends
 `provider.zdr: true` with STT and cleanup requests, `deny` sends `provider.data_collection:
-"deny"`, `any` neither; merged with a pin or the routing (`openrouter.provider_body`).
+"deny"`, `any` neither; merged with a pin or the routing (`openrouter::provider_body`).
 A model without a matching provider gets a 404, never a silent fallback;
-`openrouter.explain` preserves the OpenRouter error and adds the request's policy.
+`openrouter::explain` preserves the OpenRouter error and adds the request's policy.
 OpenRouter account settings and guardrails apply to all three options. To exclude
 Safety Retention endpoints under `zdr`, select ZDR only in OpenRouter privacy settings.
 `GET /api/v1/endpoints/zdr` lists the ZDR endpoints.
@@ -181,7 +204,7 @@ Speech, Grok, Gemini, Muse Voice, Qwen audio, StepAudio, Fish, Voxtral batch); t
 those tried all worked with `deny`. The default bench list uses ZDR-compatible models;
 to try others with a less restrictive policy, use `bench -m MODEL --data-policy deny`.
 
-**Cleanup.** Prompt = fixed rules (`cleanup.SYSTEM_PROMPT`) + the guide
+**Cleanup.** Prompt = fixed rules (`cleanup::SYSTEM_PROMPT`) + the guide
 (`DEFAULT_GUIDE`: a self-correction rule and five examples; config `cleanup_guide`
 on/off, `cleanup_guide_text` unset = built-in; `--no-cleanup-guide` for one run) +
 `cleanup_instructions` + key terms as preferred spellings. Goal: turn dictation into
@@ -189,10 +212,10 @@ what the user would have typed. Tightening and rephrasing are wanted; changing t
 meaning, nuance, language or voice is not. An unclosed `<clean>` is accepted when the
 model finished normally (small models forget `</clean>` on long answers). The model must answer inside `<clean>…</clean>`;
 reasoning is requested with `exclude: true`. `cleanup_reasoning` defaults to `auto`
-(`cleanup.AUTO_REASONING`: low for Luna, minimal for Muse Ember — whose reasoning is
+(`effective_reasoning`: low for Luna, minimal for Muse Ember — whose reasoning is
 mandatory and defaults to `max`, exhausting the `off` output budget — and off for
 everything else); thinking made the flash models slower (Qwen 3.7 Flash median 0.8 s -> 12 s), dearer and no better. On error
-(including an unexpected exception: cleanup can never lose the transcript), after its
+(cleanup can never lose the transcript), after its
 deadline (6 s + 1 s per 250 characters, max 20 s, all retries included), or on output
 under 0.4× (0.2× for inputs under 150 characters, which are often mostly fillers and a correction) or over 1.3× the input length, the raw transcript is inserted and the reason
 logged. `<transcript>`/`<clean>` inside the transcript are escaped. Rules: keep the language mix, never
@@ -251,17 +274,14 @@ references were drafted by MAI 2.5 and so flatter it):
   3.1 ASR Flash 33%; older Voxtral and the 0.6B models 38–50%; Cohere Transcribe 2 46%
   (outputs Japanese for Finnish: the worst).
 
-**Upload format** (`audio.py`; `audio_format` flac (default)/wav/opus/vorbis, `trim_silence`;
-bench `--audio-format`, `--trim`). Encoded with `soundfile` (libsndfile), imported only for a
-non-WAV format: +4.4 MB resident once loaded (the 3 MB libsndfile dylib, which bundles
-every codec, plus its cffi bindings), then +1–2 MB after the first encode, flat over 300
-encodes (measured with sounddevice already loaded, as in `whisperer run`). A 400 for a
+**Upload format** (`audio.rs`; `audio_format` flac (default)/wav/opus/vorbis, `trim_silence`;
+bench `--audio-format`, `--trim`). FLAC with flacenc, Opus with a Rust port of libopus, Vorbis with libvorbis
+(vorbis_rs), in the qualities the Python version used. A 400 for a
 compressed upload retries as WAV, and if that works the model gets WAV for the rest of
 the session; an encode error sends WAV with a warning; a file that isn't a 16-bit mono WAV
-(`whisperer transcribe`) is sent untouched. Engine tests use real WAV clips, so they run
-the FLAC path. Probe (Dec 2026, all 37
+(`whisperer transcribe`) is sent untouched. Probe (Dec 2026, all 37
 OpenRouter STT models): FLAC and Ogg Opus accepted by 36 (Meta Muse wants WAV), Vorbis by
-35 (also not Google Chirp 3). On the 11 bench clips: FLAC is 44% of the WAV size, encodes
+35 (also not Google Chirp 3). With the Python version's encoder (libsndfile) on the 11 bench clips: FLAC is 44% of the WAV size, encodes
 in 0.15 ms per audio second, same WER, median request 0.05 s (MAI) to 0.12 s (Scribe)
 faster, so it is the default. Opus (~32 kbit/s) is 10%, WER within noise, but libsndfile encodes it at ~20 ms
 per audio second (0.7 s for 35 s), which eats the gain unless encoded while recording
@@ -276,7 +296,7 @@ terms screen, `--no-use-keyterms`) turns them off for both STT and cleanup. `whi
 Whisper and Parakeet models reject key terms. A/B with synthetic EN/FI clips and four invented names: MAI 2, MAI 2.5, Scribe v2,
 Azure LLM Speech and AssemblyAI Universal all went from 1–4/5 to 5/5.
 
-**Sounds** (`sounds.py`, played with `afplay`). Start is a generated two-note rising chime
+**Sounds** (`sounds.rs`, played with `afplay`). Start is a generated two-note rising chime
 cached in `~/.cache/whisperer/sounds/`; stop is Pop, error Basso. The old start sound (Tink,
 all its energy in 100 ms) was inaudible on idle Bluetooth headphones, which drop the first
 ~0.1–0.3 s while the link wakes. So when CoreAudio says the default output is Bluetooth and
@@ -284,9 +304,8 @@ not already running, the chime gets 0.3 s of -66 dBFS noise first.
 
 **Microphone.** `whisperer devices [list|select|set NAME|N|clear]` (N = number in the list), `-d NAME` per run.
 Stored by name; if unplugged, falls back to the system default and switches back when
-it returns. In the dashboard, `devices.watch_inputs()` registers CoreAudio HAL listeners
-(`kAudioHardwarePropertyDevices` and `kAudioHardwarePropertyDefaultInputDevice`, with
-`kAudioHardwarePropertyRunLoop = NULL` so notifications fire on HAL's own thread) and
+it returns. In the dashboard, `devices::watch_inputs` registers CoreAudio HAL listeners
+(device list and default input, on HAL's own thread) and
 debounces updates to keep the Mic row live without polling. Bluetooth headset mics drop to
 call quality, so the built-in mic is often better.
 
@@ -301,11 +320,10 @@ and p95 per stage, per model/provider, and the cleanup fallback rate. The dashbo
 "last $x in 1.4s" and the details view (v) the per-stage breakdown.
 
 **Meetings** (`meeting/`; macOS 15+). `whisperer meetings start` captures mic + system audio with
-ScreenCaptureKit; Screen Recording is a meeting-only permission (`permissions.PERMISSIONS["screen_recording"]`,
-not in `permissions.missing()`, so dictation never asks). `meeting.lock` (via `cli._lock`) allows one meeting at a
+ScreenCaptureKit; Screen Recording is a meeting-only permission (`Permission::ScreenRecording`,
+not in `permissions::DICTATION`, so dictation never asks). `meeting.lock` allows one meeting at a
 time. Gotchas of the SCK recipe: the content filter must be display-scoped (a main-display
-filter, no windows); the sample-handler queue is `None` (buffers then arrive on the main run
-loop, which `capture.pump()` runs); capture is asked for 16 kHz mono, and when SCK delivers
+filter, no windows); samples arrive on a dispatch queue of our own; capture is asked for 16 kHz mono, and when SCK delivers
 48 kHz it is resampled. The chunker mixes the two streams and cuts at a quiet stretch (under -50 dBFS or 6 dB over the noise floor) after
 3 minutes (`MIN_CHUNK_S`; half of `meeting_chunk_seconds` if shorter, so there is time to find a pause)
 or at `meeting_chunk_seconds`, so a chunk stays under the 25 MB multipart cap (mono 16 kHz
@@ -316,11 +334,11 @@ in meta as `pending` before its part is written. `meetings finalize N` re-transc
 chunks that are not `done`, from their part on disk (a missing or unreadable part stays
 `failed` with the reason), then merges speakers, rewrites `transcript.md` and the summary;
 `summarize N` redoes only the summary. The chunk still being recorded is saved every 20 s as `open`
-(`Pipeline.checkpoint`), which `finalize` treats like any unfinished chunk, so a crash loses seconds.
+(`Pipeline::checkpoint`), which `finalize` treats like any unfinished chunk, so a crash loses seconds.
 SIGTERM and SIGHUP stop the recording and finish the meeting (after SIGHUP the std streams go to
-/dev/null: printing to a closed terminal raises). `store.acquire(meeting)` locks `<id>/.lock` for whoever
-records or changes a meeting, `store.busy` probes it; `update.install` refuses while `store.any_active()`.
-After rendering, `meeting/cleanup.py` sends the turns (`cleanup_model`, `cleanup_instructions`) in numbered
+/dev/null: printing to a closed terminal raises). `store::acquire(meeting)` locks `<id>/.lock` for whoever
+records or changes a meeting, `store::busy` probes it.
+After rendering, `meeting/cleanup.rs` sends the turns (`cleanup_model`, `cleanup_instructions`) in numbered
 batches of ~6000 characters and puts the answers back under the original headers, so the model never
 handles headers or gap notes. Turns it dropped (and their neighbours), changed too much in length, or
 translated (letter-trigram overlap under 0.2) are kept as transcribed; a batch without its last turn is
@@ -328,40 +346,40 @@ rejected whole, since the model may have renumbered. `cleanup_status` is `ok`, `
 (no turn cleaned); `cost_cleanup` counts rejected answers too. The summary model's `# title` line goes to
 `title` in meta if that is empty, never into `summary.md`. The summary reads the cleaned text when cleanup worked. `transcript.raw.md` is never
 cleaned. `meetings clean N` re-renders from meta and redoes only cleanup; `meetings help [ACTION]`
-prints the texts in `meeting.cli.HELP`/`HELP_LONG` (no API key). Read-only CLI queries wrap
-`meeting/query.py`: `meetings list --since WHEN` (7d/24h/30m or YYYY-MM-DD; row numbers stay those of
+prints the help texts in `meeting/cli.rs` (no API key). Read-only CLI queries wrap
+`meeting/query.rs`: `meetings list --since WHEN` (7d/24h/30m or YYYY-MM-DD; row numbers stay those of
 the full list), `meetings show N|latest [--from TIME] [--to TIME] [--speaker NAME]` (turns from
-`transcript.md`, uncapped) and `meetings search WORDS [--since] [--limit]`; `store.resolve` accepts
-`latest` everywhere. After a recording `Runner` releases its locks, asks for a name on a TTY
-(default `query.display_name`, typed text saved as `title`) and prints the list number. A failed speaker merge prints a line and keeps
+`transcript.md`, uncapped) and `meetings search WORDS [--since] [--limit]`; `store::resolve` accepts
+`latest` everywhere. After a recording `meetings start` releases its locks, asks for a name on a TTY
+(default `query::display_name`, typed text saved as `title`) and prints the list number. A failed speaker merge prints a line and keeps
 `Speaker cN-M` labels.
-Speakers across chunks: each chunk's numbers are its own, so `voices.match` holds "roll calls": up to 8 s of every
+Speakers across chunks: each chunk's numbers are its own, so `voices::match_voices` holds "roll calls": up to 8 s of every
 (chunk, local speaker) in one recording (at most ~10 min of clips), diarized by `meeting_model`; the same number means the same
 voice. Three, in different orders, vote; clustering never merges two speakers of one chunk who both spoke 5 s, nor
 mic with call. One roll call alone confused similar voices in 6 of 26 synthetic meetings; with this, 99.3% of
-words got the right speaker (worst 95.1%), and 99.7% in an hour of 14 chunks. The LLM merge by text (`speakers.reconcile`) got
+words got the right speaker (worst 95.1%), and 99.7% in an hour of 14 chunks. The LLM merge by text (`speakers::reconcile`) got
 98.3% (worst 83%) on those content-rich scripts but 50-85% on a real casual chat, voices 99.1% (Dec 2026); it is only the fallback
 when every roll call fails, and says so. `meetings finalize N` redoes the matching for older meetings.
 "You": the chunker keeps each channel's loudness (10 values/s, int8 dB) next to the audio
-(`chunks/NNNN.levels.npy`), and `channels.attribute` names each diarized speaker's side: `mic`, `call` or
+(`chunks/NNNN.levels.npy`), and `channels::attribute` names each diarized speaker's side: `mic`, `call` or
 `unsure` (`sides` in meta), splitting one the diarizer mixed from both. Someone on the call is always
 audible in the system audio, whatever leaks into the mic. Both ways of matching speakers use the sides and
 never merge a mic speaker with one on the call. Nobody is labelled "You" or guessed to be the user
 (both removed Dec 2026 at the user's request: a wrong label is worse than none); the user says so in the naming screen, with `meetings you`, or when
 `meetings start` asks. `you` in meta holds the `Speaker N` labels shown as "You" (None: unknown, []: the
 user said none); `speakers` keeps the numbers, so it can be undone.
-`names` in meta (`{"Speaker 2": "Anna"}`) works the same way, given in the dashboard (`tui/speakers.py`); `labels.assign` swaps
-only the headers of `transcript.md`, and `labels.carry_over` moves names and `you` along when `finalize` renumbers. With real
+`names` in meta (`{"Speaker 2": "Anna"}`) works the same way, given in the dashboard (`tui/speakers.rs`); `labels::assign` swaps
+only the headers of `transcript.md`, and `labels::carry_over` moves names and `you` along when `finalize` renumbers. With real
 voices (two short in-room recordings spliced with TTS callers, 12 variants, Dec 2026), at most 4 of ~430 words per
 meeting were put on the wrong side of the call. Not measured on real calls.
 Key terms go to the diarizing endpoint as one form field each: a JSON list counts as one term, limited to 100 characters.
-Dictation settings that apply: `device` (`_microphone`: the CoreAudio UID is SCK's
+Dictation settings that apply: `device` (the CoreAudio UID is SCK's
 `microphoneCaptureDeviceID`; `meetings start -d`), `language`, key terms (STT, cleanup and summary; after a
 400 the pipeline stops sending them to STT and says so once), `cleanup_model` (unless `meeting_cleanup_model` is set)/`_instructions`/`_reasoning`/
 `_routing`. `meeting_cleanup` replaces the `cleanup` switch. The cleanup guide is left out on purpose: its
 examples keep spoken Finnish, meetings are turned into standard written language.
 All requests follow `data_policy` (default `zdr`); `meeting_model` must have an
-endpoint that diarizes under it (`openrouter.meeting_model_problem`), checked before recording.
+endpoint that diarizes under it (`meeting_model_problem`), checked before recording.
 
 **Meetings: known gaps and future tests** (Dec 23 2026; nothing here is built).
 - *FaceTime: the call side is silent.* A FaceTime audio call on macOS 26.7.3 (AirPods as output) was recorded with the system
@@ -384,18 +402,18 @@ endpoint that diarizes under it (`openrouter.meeting_model_problem`), checked be
   the call side is active: it would lift leaked call audio. Before turning it on by default, compare WER, speaker count and invented words
   in noise-only stretches over several in-person recordings.
 
-**Meetings in the dashboard.** The TUI never imports capture or `meeting.cli`: `MeetingSession` (`meeting/session.py`)
-starts `python -P -m whisperer meetings start --events` in its own session and reads JSON lines (`started`,
-`level` ~10/s, `status`, `message`, `finishing`, `finished`; documented at `Runner.__init__`), then adds
-`exited`. A separate process because SCK delivers on the main run loop, which Textual occupies. stdin is the
+**Meetings in the dashboard.** The TUI never uses `capture` or `meeting::cli`: `MeetingSession` (`meeting/session.rs`)
+starts `whisperer meetings start --events` (this same program) in its own session and reads JSON lines (`started`,
+`level` ~10/s, `status`, `message`, `finishing`, `finished`; `SessionEvent`), then adds
+`exited`. A separate process so that a meeting survives whatever happens to the dashboard. stdin is the
 lifeline: `stop` ends the recording, end of file too (front end quit, crashed or killed; checked with
 `kill -9`), after which the child writes nothing more and finishes the meeting. stderr joins stdout so nothing prints over the
-TUI. `MeetingView` is a `StateView` of its own, so dictation keeps working and showing its state. Stopping
+TUI. The recording bar has a state of its own, so dictation keeps working and showing its state. Stopping
 and quitting while recording take a second press within `CONFIRM_S`. The list and details are modal so that
 dashboard keys (`x` deletes) don't reach the dictation history. In events mode nothing is asked: the name is
 the summary model's, and an open "which speaker is you" becomes a hint to run `meetings you`.
 
-**Meetings MCP.** `whisperer mcp` (`meeting/mcp.py`) is a hand-rolled read-only newline-delimited JSON-RPC server over `meeting/query.py` (tools `list_meetings`, `search_transcripts`, `get_transcript`, `get_meeting_notes`); it must never import `capture` or `meeting.cli`, writes only JSON-RPC to stdout, and maps wrong-typed arguments to `-32602` and `QueryError` to `isError` results. `list_meetings` is bounded (`limit` 20, `has_more`) with no content filter; search ranks by density (hits, summary/title double, over log10 of document tokens), matches prefixes of 4+ characters and, at half weight, inflected forms (`query._inflected`: common beginning after undoing Finnish consonant gradation; 91 of 93 forms found from the base word in a word list, no dictionary, so related words match too), and returns ±100-character transcript snippets (a hit only in the title gets the title as its snippet); `get_meeting_notes` adds `transcript_available`. `state` is `recording`, `processing` (some process holds the meeting's lock), `done` or `incomplete` (crashed). Both carry `updated`: the newer mtime of `transcript.md`/`summary.md` (ISO UTC, null if neither), which changes on finalize/summarize/clean. `whisperer mcp install [claude] [desktop]` (`meeting/mcp_install.py`, stdlib only) registers `[<absolute whisperer path>, "mcp"]` via `claude mcp remove/add --scope user` or by merging `mcpServers.whisperer` into `claude_desktop_config.json` (atomic write; invalid JSON is left untouched).
+**Meetings MCP.** `whisperer mcp` (`meeting/mcp.rs`) is a hand-rolled read-only newline-delimited JSON-RPC server over `meeting/query.rs` (tools `list_meetings`, `search_transcripts`, `get_transcript`, `get_meeting_notes`); it must never use `capture` or `meeting::cli`, writes only JSON-RPC to stdout, and maps wrong-typed arguments to `-32602` and `QueryError` to `isError` results. `list_meetings` is bounded (`limit` 20, `has_more`) with no content filter; search ranks by density (hits, summary/title double, over log10 of document tokens), matches prefixes of 4+ characters and, at half weight, inflected forms (`query::inflected`: common beginning after undoing Finnish consonant gradation; 91 of 93 forms found from the base word in a word list, no dictionary, so related words match too), and returns ±100-character transcript snippets (a hit only in the title gets the title as its snippet); `get_meeting_notes` adds `transcript_available`. `state` is `recording`, `processing` (some process holds the meeting's lock), `done` or `incomplete` (crashed). Both carry `updated`: the newer mtime of `transcript.md`/`summary.md` (ISO UTC, null if neither), which changes on finalize/summarize/clean. `whisperer mcp install [claude] [desktop]` (`meeting/mcp_install.rs`) registers `[<absolute whisperer path>, "mcp"]` via `claude mcp remove/add --scope user` or by merging `mcpServers.whisperer` into `claude_desktop_config.json` (atomic write; invalid JSON is left untouched).
 
 **Plain mode.** `whisperer run --plain` (also used when stdout isn't a TTY); `c` toggles
 cleanup for the session without saving.

@@ -21,14 +21,16 @@ Then open a new terminal window and run `whisperer`. The first launch asks for y
 API key (stored in the macOS Keychain), lets you pick a microphone, and points you to
 any macOS permissions that are missing.
 
-The script installs [uv](https://docs.astral.sh/uv) if needed and then runs
-`uv tool install git+https://github.com/silverbaum/whisperer`. Nothing else is required.
+The script downloads one program from the newest GitHub release, checks its checksum and puts
+it in `~/.local/bin`. Nothing else is required. If you have an older version installed with uv,
+it is removed; your settings, history, meetings and API key stay.
 
 **Private repo access?** While the repository is private, the line above returns 404.
-If you've been given access and have GitHub SSH keys or the `gh` CLI set up, use:
+If you've been given access, install the [GitHub CLI](https://cli.github.com), log in with
+`gh auth login` and use:
 
 ```bash
-gh api repos/silverbaum/whisperer/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | WHISPERER_REPO=git+ssh://git@github.com/silverbaum/whisperer.git sh
+gh api repos/silverbaum/whisperer/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh
 ```
 
 **Using a coding agent?** Ask it to "install whisperer from
@@ -36,8 +38,9 @@ https://github.com/silverbaum/whisperer". [AGENTS.md](AGENTS.md) tells it the st
 and what you have to do yourself.
 
 Update with `whisperer update` or Settings → Version: it installs the newest release from
-GitHub, which whisperer uses from its next start. To uninstall: `whisperer key delete`, then
-`uv tool uninstall whisperer`.
+GitHub, which whisperer uses from its next start. macOS may ask again whether whisperer may read
+its API key from the Keychain; choose Always Allow. To uninstall: `whisperer key delete`, then
+`rm ~/.local/bin/whisperer`.
 
 ## Permissions
 
@@ -223,4 +226,4 @@ alternative and Scribe the accurate one.
   whisperer keeps no state for the agent: anything it wants to remember between sessions (which meetings
   it has seen, action items it tracks) it stores itself. Text an agent reads through these tools is sent to
   that agent's model provider, so it leaves whisperer's `data_policy`.
-- Developing: `uv sync`, `uv run whisperer`, `uv run pytest`. See [AGENTS.md](AGENTS.md).
+- Developing: `cargo run`, `cargo test`. See [AGENTS.md](AGENTS.md).
