@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tests for install.sh: a temporary HOME, and fake curl, gh, uv, git and cargo first on PATH.
+# Tests for install.sh and bridge/: a temporary HOME, and fake curl, gh, uv, git and cargo first on PATH.
 # Nothing real is installed, asked or removed.
 #
 #   sh scripts/test-install.sh
@@ -177,6 +177,25 @@ ln -s "$home/.local/share/uv/tools/whisperer/bin/whisperer" "$dest"
 ! run WHISPERER_VERSION=v7.7.7 || fail "missing release accepted"
 [ -L "$dest" ] && ! grep -q uninstall "$log" || fail "old version removed although nothing was downloaded"
 
+# What `whisperer update` of a Python version installs: it runs install.sh, then the new program.
+fresh bridge
+tool="$home/.local/share/uv/tools/whisperer/bin"
+package="$root/package"
+mkdir -p "$bin" "$tool" "$package" && echo old >"$tool/whisperer"
+ln -s "$tool/whisperer" "$dest"
+cp -R "$(dirname "$install")/../bridge/whisperer" "$package/"
+cp "$install" "$package/whisperer/"
+bridge() {
+    env -i HOME="$home" PATH="$fakes:/usr/bin:/bin:/usr/sbin" SHELL=/bin/zsh TMPDIR="$root" PYTHONPATH="$package" "$@" \
+        /usr/bin/python3 -Bm whisperer history --stats "two words" >"$root/said" 2>"$root/out"
+}
+! bridge WHISPERER_VERSION=v7.7.7 || fail "the bridge ignored a failed install"
+! grep -q "^whisperer history" "$log" || fail "the bridge went on after a failed install"
+bridge || fail "bridge"
+installed
+logged "^whisperer history --stats two words"
+[ ! -s "$root/said" ] || fail "the bridge printed to stdout"
+
 fresh source
 run WHISPERER_REPO=git+ssh://git@github.com/x/whisperer.git || fail "build from git"
 installed
@@ -187,4 +206,4 @@ run WHISPERER_REPO="$served" || fail "build a folder"
 logged "^cargo install --locked --path $served "
 ! grep -q '^curl' "$log" || fail "source build downloaded a release"
 
-echo "install.sh: all tests passed"
+echo "install.sh and bridge: all tests passed"
