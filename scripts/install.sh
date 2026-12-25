@@ -156,8 +156,9 @@ build_from_source() {
     esac
     say "Building whisperer from $WHISPERER_REPO (this takes a few minutes)"
     # git's own transport knows the user's SSH keys and credentials.
+    # The temporary folder is on PATH only so that cargo doesn't advise adding it.
     CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-true}" \
-        "$cargo" install --locked "$@" --root "$TMP/root" || die "cargo install failed"
+        PATH="$PATH:$TMP/root/bin" "$cargo" install --locked "$@" --root "$TMP/root" || die "cargo install failed"
     mv "$TMP/root/bin/whisperer" "$TMP/whisperer"
     EXPECTED_VERSION=
 }
