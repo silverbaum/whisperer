@@ -546,10 +546,16 @@ impl Dashboard {
             cx.notify(Severity::Warning, format!("could not save the dictation to the history: {e}"), 8.0);
             None
         });
+        let selected = self.selected();
         self.entries.push(saved.unwrap_or_else(|| Entry::from_dictation(d, now)));
         let cap = if self.history.size() > 0 { self.history.size() } else { SESSION_HISTORY_CAP };
-        self.entries.drain(..self.entries.len().saturating_sub(cap));
+        let excess = self.entries.len().saturating_sub(cap);
+        self.entries.drain(..excess);
         self.refilter(None);
+        // To the new entry, unless the filter hides it.
+        if self.shown.last().is_none_or(|&i| i + 1 != self.entries.len()) {
+            self.refilter(selected.and_then(|i| i.checked_sub(excess)));
+        }
     }
 
     fn delete_entry(&mut self, cx: &mut Cx) {
@@ -1071,7 +1077,12 @@ fn warn(cx: &mut Cx, warning: Option<String>) {
 
 /// Read keyterms.txt and the config list again; used from the next dictation.
 fn reload_keyterms(cx: &mut Cx) {
-    match cx.config.keyterms() {
+    // A broken config.toml must not keep the terms in keyterms.txt from being used.
+    let listed = cx.config.list("keyterms").unwrap_or_else(|e| {
+        cx.notify(Severity::Error, e.to_string(), 10.0);
+        vec![]
+    });
+    match cx.config.load_keyterms(&[], None, &listed) {
         Ok(terms) => {
             let n = terms.len();
             lock(&cx.settings).keyterms = terms;

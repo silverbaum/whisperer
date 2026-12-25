@@ -177,6 +177,7 @@ impl SettingsScreen {
         } else {
             cx.update.text.clone()
         };
+        self.w.update.disabled = cx.update.locked;
     }
 
     fn save(&self, cx: &mut Cx) {

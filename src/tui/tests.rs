@@ -379,6 +379,33 @@ fn the_filter_narrows_the_list_while_typing() {
 }
 
 #[test]
+fn a_new_dictation_the_filter_hides_does_not_move_the_selection() {
+    let mut r = with_history(&["Apple pie.", "Apple tart.", "Banana bread."]);
+    r.press(&["/"]);
+    r.type_text("apple");
+    r.press(&["enter", "up"]);
+    r.engine(Event::Dictation(Box::new(dictation("Cherry cake.", "Cherry cake."))));
+    r.sees("2/4 matching");
+    r.press(&["y"]);
+    r.engine(Event::Dictation(Box::new(dictation("Apple juice.", "Apple juice."))));
+    r.press(&["y"]);
+    assert_eq!(copied(&r), ["Apple pie.", "Apple juice."]);
+}
+
+#[test]
+fn key_terms_are_reloaded_although_the_config_is_broken() {
+    let mut r = dashboard();
+    std::fs::create_dir_all(&r.config.paths.config_dir).unwrap();
+    std::fs::write(r.config.paths.config_file(), "model = \n").unwrap();
+    std::fs::write(r.config.paths.keyterms_file(), "Zulu\nYankee\n").unwrap();
+    r.press(&["k"]);
+    r.type_text("Xray");
+    r.press(&["enter", "ctrl+s"]);
+    r.sees("3 key terms in use");
+    assert_eq!(r.settings().keyterms, ["Xray", "Zulu", "Yankee"]);
+}
+
+#[test]
 fn esc_discards_what_is_going_on_before_it_closes_the_filter() {
     let mut r = with_history(&["Apple pie."]);
     r.engine(phase(Phase::Transcribing, "stt/model", 0));

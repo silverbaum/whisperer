@@ -2,7 +2,6 @@
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -11,7 +10,7 @@ use chrono::{Local, NaiveDate, NaiveDateTime, TimeDelta, Timelike};
 use regex::Regex;
 use serde_json::{Value, json};
 
-use super::capture::{self, Capture, OnBuffer, SckCapture};
+use super::capture::{self, Capture, Health, OnBuffer, SckCapture};
 use super::chunker::{Chunker, ChunkerOptions};
 use super::cleanup::{self, CleanRequest};
 use super::pipeline::{Pipeline, SharedMeeting, Status};
@@ -25,7 +24,7 @@ use crate::devices::{self, InputDevice};
 use crate::openrouter::{Api, DiarizeRequest, Remote, usage_cost};
 use crate::permissions::{self, Permission};
 use crate::sounds::{self, Sound};
-use crate::util::{lock, py_repr, write_atomic};
+use crate::util::{guarded, lock, py_repr, write_atomic};
 use crate::world::instance_lock;
 
 const STATUS_EVERY: Duration = Duration::from_secs(2);
@@ -267,6 +266,7 @@ impl Control {
 
     /// Before quitting at once: save the open chunk and say where the meeting is.
     fn abandon(&self, paths: &Paths) -> String {
+        let mut all_saved = true;
         if let Some(salvage) = lock(&self.salvage).take() {
             // On a thread of its own: a disk that hangs must not keep the user from quitting.
             let (done, saved) = mpsc::channel();
@@ -274,10 +274,14 @@ impl Control {
                 salvage();
                 let _ = done.send(());
             });
-            let _ = saved.recv_timeout(SALVAGE_TIMEOUT);
+            all_saved = saved.recv_timeout(SALVAGE_TIMEOUT).is_ok();
         }
         match lock(&self.meeting).as_ref() {
             None => "stopped".into(),
+            Some(m) if all_saved && store::load_meta(&m.path).is_ok_and(|m| m.chunks.is_empty()) => {
+                let _ = store::delete(m);
+                "stopped; nothing was recorded".into()
+            }
             Some(m) => {
                 let n = number(paths, &m.id).map_or("N".into(), |n| n.to_string());
                 format!("stopped; audio kept in {}, run `whisperer meetings finalize {n}`", m.path.display())
@@ -800,7 +804,7 @@ pub fn finalize(
 
 // ---------------------------------------------------------------- status line
 
-fn problems(st: &Status, stall_s: f64, skew_dropped: u64) -> Vec<String> {
+fn problems(st: &Status, stall_s: f64, health: &Health, skew_dropped: u64) -> Vec<String> {
     let mut found = vec![];
     if let Some(error) = st.error.as_deref().filter(|e| !e.is_empty()) {
         found.push(format!("error: {error}"));
@@ -808,13 +812,16 @@ fn problems(st: &Status, stall_s: f64, skew_dropped: u64) -> Vec<String> {
     if stall_s >= STALL_AFTER_S {
         found.push(format!("no audio for {}s", stall_s as u64));
     }
+    if health.callback_errors > 0 {
+        found.push(format!("capture errors: {} (last: {})", health.callback_errors, health.callback_error));
+    }
     if skew_dropped > 0 {
         found.push(format!("{:.1}s of late audio dropped", skew_dropped as f64 / 16000.0));
     }
     found
 }
 
-fn status_line(elapsed: f64, st: &Status, stall_s: f64, skew_dropped: u64) -> String {
+fn status_line(elapsed: f64, st: &Status, stall_s: f64, health: &Health, skew_dropped: u64) -> String {
     let mut line = format!("recording {} · chunks {} done, {} pending", clock(elapsed), st.done, st.pending);
     if st.failed > 0 {
         line.push_str(&format!(", {} failed", st.failed));
@@ -827,7 +834,7 @@ fn status_line(elapsed: f64, st: &Status, stall_s: f64, skew_dropped: u64) -> St
         let text: String = words(text).collect::<Vec<_>>().join(" ").chars().take(60).collect();
         line.push_str(&format!(" · last {}s ago: \"{text}\"", age as u64));
     }
-    for problem in problems(st, stall_s, skew_dropped) {
+    for problem in problems(st, stall_s, health, skew_dropped) {
         line.push_str(" · ");
         line.push_str(&problem);
     }
@@ -1188,14 +1195,6 @@ struct Runner<'a> {
     tick: Duration,
     status_every: Duration,
     checkpoint_every: Duration,
-}
-
-/// A panic's message: a bug in one step must not skip the ones that save the recording.
-fn guarded<T>(step: impl FnOnce() -> T) -> Result<T, String> {
-    catch_unwind(AssertUnwindSafe(step)).map_err(|panic| {
-        let text = panic.downcast_ref::<&str>().map(|s| s.to_string());
-        text.or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default()
-    })
 }
 
 /// Put the length and end of the recording into the meeting.
@@ -1600,7 +1599,7 @@ impl<'a> Runner<'a> {
                     self.console.event(json!({"event": "level", "level": (level * 1e4).round_ties_even() / 1e4}));
                 }
                 let health = capture.health();
-                if let Some(error) = health.error.filter(|e| !e.is_empty()) {
+                if let Some(error) = health.error.as_deref().filter(|e| !e.is_empty()) {
                     self.say(&format!("capture stopped: {error}; finishing with what was recorded"));
                     break;
                 }
@@ -1624,14 +1623,14 @@ impl<'a> Runner<'a> {
                     let stall = now.saturating_duration_since(health.last_buffer.unwrap_or(started)).as_secs_f64();
                     let elapsed = now.duration_since(started).as_secs_f64();
                     if events {
-                        let warning = problems(&st, stall, skew_dropped).join(" · ");
+                        let warning = problems(&st, stall, &health, skew_dropped).join(" · ");
                         self.console.event(json!({
                             "event": "status", "elapsed_s": (elapsed * 10.0).round_ties_even() / 10.0,
                             "done": st.done, "pending": st.pending, "failed": st.failed, "lost": st.lost,
                             "excerpt": st.excerpt, "warning": (!warning.is_empty()).then_some(warning),
                         }));
                     } else {
-                        self.console.status(&status_line(elapsed, &st, stall, skew_dropped));
+                        self.console.status(&status_line(elapsed, &st, stall, &health, skew_dropped));
                     }
                     next_status += self.status_every;
                 }
@@ -2182,7 +2181,8 @@ mod tests {
     fn a_dead_stream_or_a_failing_step_does_not_lose_the_meeting() {
         let mut rig = Rig::new();
         rig.setup.panic_on_stop = true;
-        let script: Script = Box::new(|_| Health { error: Some("display was disconnected".into()), last_buffer: None });
+        let script: Script =
+            Box::new(|_| Health { error: Some("display was disconnected".into()), ..Health::default() });
         assert_eq!(rig.runner_with(Arc::default(), false, script).start(None, None), 0, "{}", rig.text());
         let text = rig.text();
         assert!(text.contains("capture stopped: display was disconnected; finishing with what was recorded\n"));
@@ -2230,6 +2230,20 @@ mod tests {
         );
         // What was on disk at the moment of quitting, before the recorder went on in this test.
         assert!(m.ended.is_some() && m.chunks.len() == 1 && m.chunk_path(1).exists());
+    }
+
+    #[test]
+    fn quitting_at_once_leaves_no_empty_meeting() {
+        let mut rig = Rig::new();
+        rig.setup.audio = 0;
+        let paths = rig.config.paths.clone();
+        let script: Script = Box::new(move |control| {
+            control.signal(libc::SIGINT);
+            assert_eq!(control.abandon(&paths), "stopped; nothing was recorded");
+            assert!(store::list_meetings(&paths).is_empty());
+            Health::default()
+        });
+        rig.runner_with(Arc::default(), false, script).start(None, None);
     }
 
     #[test]
@@ -2927,12 +2941,16 @@ mod tests {
             error: Some("chunk 4 not saved: disk full".into()),
             ..Default::default()
         };
-        let line = status_line(65.0, &st, 12.4, 32000);
+        let lossy = Health { callback_errors: 3, callback_error: "odd buffer".into(), ..Health::default() };
+        let line = status_line(65.0, &st, 12.4, &lossy, 32000);
         assert!(!line.contains('\n') && !line.contains('\r'));
         assert!(line.starts_with("recording 1:05 · chunks 1 done, 0 pending, 1 failed, 2 LOST · last 3s ago: \""));
         assert!(line.contains(&format!("\"two lines here {}\" · error: chunk 4", "ä".repeat(45))), "{line}");
-        assert!(line.ends_with(" · no audio for 12s · 2.0s of late audio dropped"));
-        assert_eq!(status_line(5.0, &Status::default(), 3.0, 0), "recording 0:05 · chunks 0 done, 0 pending");
+        assert!(
+            line.ends_with(" · no audio for 12s · capture errors: 3 (last: odd buffer) · 2.0s of late audio dropped")
+        );
+        let fine = status_line(5.0, &Status::default(), 3.0, &Health::default(), 0);
+        assert_eq!(fine, "recording 0:05 · chunks 0 done, 0 pending");
     }
 
     #[test]

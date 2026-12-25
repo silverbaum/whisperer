@@ -683,6 +683,9 @@ mod tests {
         assert_eq!(err(c.set_value("sounds", Some(&s("yes")))), "sounds must be a bool");
         assert!(err(c.set_value("nope", None)).contains("unknown option"));
         assert_eq!(parse_value("insert", "teleport").unwrap_err().0, "insert must be one of: paste, type");
+        for (seconds, fine) in [("59", false), ("60", true), ("900", true), ("901", false)] {
+            assert_eq!(parse_value("meeting_chunk_seconds", seconds).is_ok(), fine, "{seconds}");
+        }
         assert!(!c.paths.config_file().exists(), "a refused value must not even create the file");
     }
 
@@ -864,6 +867,7 @@ mod tests {
 
     #[test]
     fn every_default_is_valid_and_every_key_has_a_help_and_env_name() {
+        assert_eq!(cfg().1.str("data_policy").unwrap().as_deref(), Some("zdr")); // privacy: never by accident
         for opt in options() {
             if let Some(d) = &opt.default {
                 assert_eq!(problem(opt, &d.into()), None, "{}", opt.key);

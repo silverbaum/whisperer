@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -14,7 +13,7 @@ use super::speakers::words;
 use super::store::{self, ChunkStatus, Meeting};
 use super::{Chunks, Side, channels};
 use crate::openrouter::{DiarizeRequest, Remote, Segment, Usage, usage_cost};
-use crate::util::lock;
+use crate::util::{guarded, lock};
 
 /// The meeting while several threads work on it.
 pub type SharedMeeting = Arc<Mutex<Meeting>>;
@@ -78,16 +77,10 @@ impl Shared {
     fn run(&self, queue: mpsc::Receiver<i64>) {
         for index in queue {
             // Never let one chunk kill the worker.
-            let failure = match catch_unwind(AssertUnwindSafe(|| self.process(index))) {
+            let failure = match guarded(|| self.process(index)) {
                 Ok(Ok(())) => continue,
                 Ok(Err(e)) => format!("I/O error: {e}"),
-                Err(panic) => {
-                    let why = panic
-                        .downcast_ref::<&str>()
-                        .map(|s| s.to_string())
-                        .or_else(|| panic.downcast_ref::<String>().cloned());
-                    format!("panic: {}", why.unwrap_or_default())
-                }
+                Err(panic) => format!("panic: {panic}"),
             };
             if let Err(e) = self.finish(index, Outcome::Failed(failure)) {
                 // Even the bookkeeping failed (disk full, folder gone).

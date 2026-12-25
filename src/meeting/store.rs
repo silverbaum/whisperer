@@ -552,11 +552,6 @@ pub fn recording_now(paths: &Paths) -> bool {
     locked(&paths.cache_dir.join("meeting.lock"))
 }
 
-/// Whether any whisperer process is recording or processing a meeting.
-pub fn any_active(paths: &Paths) -> bool {
-    recording_now(paths) || list_meetings(paths).iter().any(busy)
-}
-
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::MetadataExt;
@@ -817,15 +812,12 @@ mod tests {
     fn recording_now_follows_the_meeting_lock() {
         let dir = tempfile::tempdir().unwrap();
         let p = paths(&dir);
-        assert!(!recording_now(&p) && !any_active(&p));
+        assert!(!recording_now(&p));
         fs::create_dir_all(&p.cache_dir).unwrap();
         let held = try_flock(File::create(p.cache_dir.join("meeting.lock")).unwrap()).unwrap().unwrap();
-        assert!(recording_now(&p) && any_active(&p));
+        assert!(recording_now(&p));
         drop(held);
         assert!(!recording_now(&p));
-        let m = new(&p, when());
-        let _held = acquire(&m).unwrap();
-        assert!(any_active(&p));
     }
 
     // Fixtures: np.save of np.stack([[-20, -127, 5], [-60, -6, 0]]) as int8, C and Fortran order.

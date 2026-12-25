@@ -273,6 +273,9 @@ fn describe(arg: Arg, paths: &Paths) -> Arg {
         "files" => return arg.help(format!("audio files or directories (default {})", samples())),
         _ => {}
     }
+    if let Some(opt) = id.strip_prefix("no_").and_then(config::option) {
+        return arg.help(format!("the opposite of --{}", opt.key.replace('_', "-")));
+    }
     let Some(opt) = config::option(id) else { return arg };
     let own = arg.get_help().map(ToString::to_string).unwrap_or_default();
     if !own.is_empty() && !own.starts_with(';') {

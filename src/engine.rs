@@ -9,7 +9,6 @@
 //! Callbacks run on the engine's threads (audio thread, worker, timers). A UI must hand events
 //! over to its own thread.
 
-use std::any::Any;
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -25,7 +24,7 @@ use crate::config::{Config, ConfigError};
 use crate::devices::InputDevice;
 use crate::openrouter::{ApiError, SttRequest, Transcript, stt_timeout, usage_cost};
 use crate::sounds::Sound;
-use crate::util::{Timer, lock, make_dirs, write_private};
+use crate::util::{Timer, guarded, lock, make_dirs, write_private};
 
 pub const MIN_SECONDS: f64 = 0.3;
 /// Safety net if a microphone call into CoreAudio ever hangs. Starting gets longer: waking a
@@ -812,8 +811,8 @@ impl Inner {
                 }
             };
             // Never let one bad command kill the audio thread.
-            if let Err(e) = catch_unwind(AssertUnwindSafe(|| (cmd.run)(&self, cmd.ticket.epoch))) {
-                self.emit(Event::notice(Severity::Error, format!("microphone error: {}", panic_text(&*e))));
+            if let Err(e) = guarded(|| (cmd.run)(&self, cmd.ticket.epoch)) {
+                self.emit(Event::notice(Severity::Error, format!("microphone error: {e}")));
                 self.play(Sound::Error);
             }
             lock(&self.state).audio_current = None;
@@ -1088,8 +1087,8 @@ impl Inner {
                 }
             };
             // Never let one bad job kill the worker.
-            if let Err(e) = catch_unwind(AssertUnwindSafe(|| self.process(g, &job, "wav", Some(job.queued_at)))) {
-                self.emit_for(g, Event::notice(Severity::Error, format!("unexpected error: {}", panic_text(&*e))));
+            if let Err(e) = guarded(|| self.process(g, &job, "wav", Some(job.queued_at))) {
+                self.emit_for(g, Event::notice(Severity::Error, format!("unexpected error: {e}")));
                 self.set_phase(g, Phase::Idle, None);
             }
             let mut st = lock(&self.state);
@@ -1244,10 +1243,10 @@ impl Inner {
             self.set_phase(g, Phase::Cleaning, Some(&s.cleanup_model));
             let t = Instant::now();
             // Cleanup is optional: never lose the transcript to it.
-            let done = catch_unwind(AssertUnwindSafe(|| self.world.cleanup(&res.text, &s.cleanup_request())))
-                .unwrap_or_else(|e| CleanupResult {
+            let done =
+                guarded(|| self.world.cleanup(&res.text, &s.cleanup_request())).unwrap_or_else(|e| CleanupResult {
                     text: res.text.clone(),
-                    problem: Some(format!("failed unexpectedly ({})", panic_text(&*e))),
+                    problem: Some(format!("failed unexpectedly ({e})")),
                     ..CleanupResult::default()
                 });
             d.cleanup_s = Some(t.elapsed().as_secs_f64());
@@ -1308,13 +1307,6 @@ fn cancel_cap(st: &mut State) {
     if let Some(t) = st.cap_timer.take() {
         t.cancel();
     }
-}
-
-fn panic_text(e: &(dyn Any + Send)) -> String {
-    e.downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| e.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "internal error".into())
 }
 
 #[cfg(test)]
@@ -1972,6 +1964,58 @@ pub(crate) mod tests {
         r.wait_idle();
         assert_eq!(r.notices(Severity::Warn), ["Reached 10m recording limit; stopping and transcribing."]);
         assert_eq!(r.inserted().len(), 1);
+    }
+
+    #[test]
+    fn the_recording_limit_can_be_switched_off_and_fires_by_itself() {
+        for (limit, stops) in [(0, 0), (1, 1)] {
+            let r = rig(FakeWorld::default(), FakeMic::default(), |s| s.max_record_seconds = limit);
+            r.press();
+            r.engine.inner.call(|_, _| {});
+            assert_eq!(lock(&r.engine.inner.state).cap_timer.is_some(), limit > 0);
+            let until = Instant::now() + SOON;
+            while r.mic.stops.load(SeqCst) < stops {
+                assert!(Instant::now() < until, "the limit never fired");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn settings_changed_during_a_dictation_apply_from_the_next_one() {
+        let (block, reached, release) = gate();
+        let transcribe: Transcribe = Box::new(move |n, _, _| {
+            if n == 1 {
+                block();
+            }
+            heard("hello")
+        });
+        let r = rig(FakeWorld { transcribe, ..Default::default() }, FakeMic::default(), |_| {});
+        r.dictate();
+        reached.recv_timeout(SOON).unwrap();
+        {
+            let mut s = lock(&r.engine.inner.settings);
+            (s.cleanup, s.trailing_space, s.insert) = (true, true, "type".into());
+        }
+        release.send(()).unwrap();
+        r.wait_idle();
+        r.dictate();
+        r.wait_idle();
+        assert_eq!(
+            *lock(&r.world.inserted),
+            [("hello".into(), "paste".into()), ("Hello world. ".into(), "type".into())]
+        );
+    }
+
+    #[test]
+    fn a_failed_clip_that_is_gone_is_forgotten() {
+        let r = rig(FakeWorld { transcribe: fails(), ..Default::default() }, FakeMic::default(), |_| {});
+        r.enqueue();
+        r.wait_idle();
+        std::fs::remove_file(r.last_failed().unwrap()).unwrap();
+        assert!(!r.engine.retry_last_failed());
+        assert!(r.notices(Severity::Error).last().unwrap().starts_with("could not read saved clip "));
+        assert_eq!(r.last_failed(), None);
     }
 
     #[test]

@@ -671,6 +671,8 @@ mod tests {
             call(2, "get_meeting_notes", json!({"id": m.id})),
             call(3, "get_transcript", json!({"id": m.id, "speaker": "Speaker 1"})),
             call(4, "search_transcripts", json!({"query": "parkkipaikka"})),
+            call(5, "list_meetings", json!({"date_from": "2026-12-23"})),
+            call(6, "search_transcripts", json!({"query": "parkkipaikka", "date_to": "2026-12-21"})),
         ]
         .join("\n")
             + "\n";
@@ -678,7 +680,10 @@ mod tests {
         serve(&cfg.paths, Cursor::new(reqs), &mut out).unwrap();
         let replies: Vec<Value> =
             String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert_eq!(replies.len(), 4);
+        assert_eq!(replies.len(), 6);
         assert!(replies.iter().all(|r| r["result"]["isError"] == false));
+        let found: Vec<bool> =
+            replies.iter().map(|r| r["result"]["content"][0]["text"].as_str().unwrap().contains(&m.id)).collect();
+        assert_eq!(found, [true, true, true, true, false, false]);
     }
 }

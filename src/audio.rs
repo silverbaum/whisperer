@@ -545,6 +545,9 @@ mod tests {
         let y = trim_silence(&x, RATE);
         // 0.3 pad + 1 speech + 1.0 pause + 1 speech + 0.3 pad
         assert_approx(secs(&y), 3.6, 0.1);
+        let uploaded = prepare(&encode_wav(&x, RATE), "flac", true).unwrap();
+        let (samples, _) = decode_flac(&uploaded.data).unwrap();
+        assert_eq!((to_i16(&samples), uploaded.format), (y, "flac"));
     }
 
     #[test]

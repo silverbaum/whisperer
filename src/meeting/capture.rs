@@ -25,7 +25,7 @@ use objc2_screen_capture_kit::{
 };
 
 use super::chunker::Channel;
-use crate::util::lock;
+use crate::util::{guarded, lock};
 
 pub const SAMPLE_RATE: u32 = 16_000;
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,6 +40,9 @@ pub struct Health {
     pub error: Option<String>,
     /// When the latest audio buffer arrived.
     pub last_buffer: Option<Instant>,
+    /// Buffers lost to a bug, and what the latest one said.
+    pub callback_errors: usize,
+    pub callback_error: String,
 }
 
 pub trait Capture {
@@ -191,7 +194,12 @@ define_class!(
                 _ => return,
             };
             // Never let a panic unwind into ScreenCaptureKit.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ivars().receive(channel, buffer)));
+            let shared = self.ivars();
+            if let Err(e) = guarded(|| shared.receive(channel, buffer)) {
+                let mut health = lock(&shared.health);
+                health.callback_errors += 1;
+                health.callback_error = e;
+            }
         }
     }
 
@@ -317,6 +325,16 @@ impl Capture for SckCapture {
 }
 
 fn main_display() -> Result<Retained<SCDisplay>, String> {
+    let main = CGMainDisplayID();
+    match listed_display(main) {
+        Ok(Some(display)) => Ok(display),
+        Ok(None) => sleeping_display(main).ok_or_else(|| "no display to capture audio from".into()),
+        // Starting the capture says what is wrong, if it still is.
+        Err(e) => sleeping_display(main).ok_or(e),
+    }
+}
+
+fn listed_display(main: u32) -> Result<Option<Retained<SCDisplay>>, String> {
     let (done, found) = mpsc::channel();
     let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
         let result = match unsafe { (Retained::retain(content), error.as_ref()) } {
@@ -332,9 +350,7 @@ fn main_display() -> Result<Retained<SCDisplay>, String> {
     };
     let Handover(content) = found.recv_timeout(START_TIMEOUT).map_err(|_| "timed out looking for a display")??;
     let displays = unsafe { content.displays() };
-    let main = CGMainDisplayID();
-    let display = displays.iter().find(|d| unsafe { d.displayID() } == main).or_else(|| displays.firstObject());
-    display.or_else(|| sleeping_display(main)).ok_or_else(|| "no display to capture audio from".into())
+    Ok(displays.iter().find(|d| unsafe { d.displayID() } == main).or_else(|| displays.firstObject()))
 }
 
 /// The main display while it is asleep: macOS doesn't list it then, but its audio can be captured
