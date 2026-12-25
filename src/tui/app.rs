@@ -45,6 +45,9 @@ const CONFIRM_S: f64 = 4.0;
 /// macOS reports a new device and a new default input separately, a moment apart.
 const MIC_REFRESH_DEBOUNCE: Duration = Duration::from_millis(150);
 const PERMISSION_POLL: Duration = Duration::from_secs(2);
+/// A pause this long ends a scroll that began before a screen closed; `SCROLL_MAX` ends it anyway.
+const SCROLL_GAP: Duration = Duration::from_millis(200);
+const SCROLL_MAX: Duration = Duration::from_secs(2);
 
 const WHEN_W: u16 = 6;
 const COST_W: u16 = 9;
@@ -67,6 +70,9 @@ pub struct App {
     toast_areas: Vec<Option<Rect>>,
     footer: Vec<(Rect, &'static str)>,
     next_tick: Option<Instant>,
+    /// Set when a screen closes: until when the wheel is taken for the rest of a scroll that began
+    /// on that screen, and when that ends at the latest.
+    old_scroll: Option<(Instant, Instant)>,
     pub quit: bool,
     /// A file to open in the user's editor; the runner does it, since it owns the terminal.
     pub edit: Option<PathBuf>,
@@ -187,6 +193,7 @@ impl App {
             toast_areas: vec![],
             footer: vec![],
             next_tick: None,
+            old_scroll: None,
             quit: false,
             edit: None,
         }
@@ -261,7 +268,24 @@ impl App {
         self.settle();
     }
 
+    /// Whether the wheel is still turning from before a screen closed: a trackpad scrolls on for a
+    /// moment, and a terminal may deliver late. What is underneath must not jump because of that.
+    fn is_old_scroll(&mut self, input: &Input) -> bool {
+        let Input::Mouse(mouse) = input else { return false };
+        if !matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+            return false;
+        }
+        let now = Instant::now();
+        self.old_scroll = self.old_scroll.filter(|(until, _)| now < *until);
+        let Some((until, end)) = &mut self.old_scroll else { return false };
+        *until = (now + SCROLL_GAP).min(*end);
+        true
+    }
+
     fn pass_on(&mut self, input: &Input) {
+        if self.is_old_scroll(input) {
+            return;
+        }
         match self.stack.last_mut() {
             Some(screen) => screen.input(input, &mut self.cx),
             None => self.dashboard.input(input, &mut self.cx, &mut self.quit),
@@ -276,6 +300,8 @@ impl App {
                     Command::Push(screen) => self.stack.push(screen),
                     Command::Dismiss(outcome) => {
                         self.stack.pop();
+                        let now = Instant::now();
+                        self.old_scroll = Some((now + SCROLL_GAP, now + SCROLL_MAX));
                         if let Some(outcome) = outcome {
                             if let Some(below) = self.stack.last_mut() {
                                 below.outcome(&outcome, &mut self.cx);

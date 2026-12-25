@@ -4,8 +4,10 @@
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
+use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+
 use super::testing::{Rig, Setup, dashboard, input_device, model};
-use super::ui::{Severity, Toast};
+use super::ui::{Input, Severity, Toast};
 use super::{Message, Outcome, Pick, Recleaned};
 use crate::catalog::Source;
 use crate::cleanup::CleanupResult;
@@ -685,4 +687,26 @@ fn keys_open_the_screens_they_name() {
         r.press(&["esc"]);
         assert_eq!(r.screen(), before, "{key}: closed again");
     }
+}
+
+#[test]
+fn a_scroll_that_began_in_settings_does_not_move_the_history() {
+    let mut r = with_history(&["First.", "Second.", "Third."]);
+    let row = r.lines().iter().position(|l| l.contains("Third.")).unwrap() as u16;
+    let up =
+        Input::Mouse(MouseEvent { kind: MouseEventKind::ScrollUp, column: 20, row, modifiers: KeyModifiers::NONE });
+    let selected = |r: &mut Rig, text: &str| r.lines().iter().any(|l| l.contains('▸') && l.contains(text));
+    r.press(&["s"]);
+    r.app.input(&up);
+    r.press(&["esc"]);
+    r.draw();
+    for _ in 0..5 {
+        r.app.input(&up); // the trackpad's momentum, or what the terminal held back
+    }
+    assert!(selected(&mut r, "Third."), "{}", r.screen());
+    r.press(&["up"]);
+    assert!(selected(&mut r, "Second."), "keys work at once");
+    std::thread::sleep(Duration::from_millis(250));
+    r.app.input(&up);
+    assert!(selected(&mut r, "First."), "a new scroll works");
 }
