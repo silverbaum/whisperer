@@ -1,7 +1,9 @@
 #!/bin/sh
 # Make a release: bump the version, build, commit, tag vX.Y.Z, push both and publish
 # a GitHub release with the programs. `whisperer update` and install.sh take the newest
-# release, so publishing it is what ships it; pushing main alone ships nothing.
+# release, or where GitHub doesn't show them any (private repository) the newest tag, which
+# has the same programs in dist/. Versions 0.9 and older always take the tag
+# (uv_package.py). Pushing main alone ships nothing.
 #
 #   scripts/release.sh patch|minor|major|X.Y.Z
 #
@@ -16,11 +18,11 @@ set -eu
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-# The version line of the package in Cargo.toml / pyproject.toml.
+# The version line of the package in Cargo.toml.
 set_version() {
     sed "s/^version = \"[^\"]*\"/version = \"$version\"/" "$1" >"$1.new" && mv "$1.new" "$1"
 }
-# The version of the whisperer entry in Cargo.lock / uv.lock.
+# The version of the whisperer entry in Cargo.lock.
 set_locked_version() {
     awk -v version="$version" '
         ours && /^version = / { $0 = "version = \"" version "\""; ours = 0 }
@@ -56,7 +58,8 @@ version="$(printf '%s\n' "$current" | awk -F. -v bump="$bump" '
 tag="v$version"
 ! git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null || die "$tag already exists"
 
-prev="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null || true)"
+# Not `git describe`: a tag is a commit of its own beside main.
+prev="$(git tag --list --sort=-version:refname | grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
 subjects="$(git log --no-merges --invert-grep --grep='^Release [0-9]' --format='%s' ${prev:+"$prev"..}HEAD)"
 [ -n "$subjects" ] || die "nothing new since $prev"
 
@@ -103,14 +106,6 @@ printf '%s\n' "$notes" >"$notes_file"
 bumped="Cargo.toml Cargo.lock"
 set_version Cargo.toml
 set_locked_version Cargo.lock
-if [ -f pyproject.toml ]; then
-    bumped="$bumped pyproject.toml"
-    set_version pyproject.toml
-    if [ -f uv.lock ]; then
-        bumped="$bumped uv.lock"
-        set_locked_version uv.lock
-    fi
-fi
 
 files=
 for target in $targets; do
@@ -143,8 +138,20 @@ done
 # --allow-empty: the first release may be the version Cargo.toml already has.
 git commit --quiet --allow-empty -m "Release $version" -- $bumped
 bumped=
-git tag --annotate "$tag" -m "whisperer $version" -m "$notes" ||
-    die "git tag failed; to undo the release commit: git reset --hard HEAD~1"
+# The tag is a commit on top of that with the programs in dist/, which main doesn't have.
+tag_release() {
+    export GIT_INDEX_FILE="$stage/index"
+    git read-tree HEAD || return 1
+    for file in $files; do
+        blob="$(git hash-object -w "$file")" &&
+            git update-index --add --cacheinfo "100644,$blob,dist/${file##*/}" || return 1
+    done
+    tree="$(git write-tree)" || return 1
+    unset GIT_INDEX_FILE
+    tagged="$(git commit-tree "$tree" -p HEAD -m "whisperer $version with its programs")" &&
+        git tag --annotate "$tag" -m "whisperer $version" -m "$notes" "$tagged"
+}
+tag_release || die "tagging failed; to undo the release commit: git reset --hard HEAD~1"
 
 push="git push --atomic origin main $tag"
 publish="gh release create $tag --verify-tag --title $tag --notes-file $notes_file$files"

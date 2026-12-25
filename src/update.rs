@@ -1,4 +1,5 @@
-//! Self-update from the newest vX.Y.Z release on GitHub.
+//! Self-update from the newest vX.Y.Z release on GitHub, or, where that can't be read anonymously
+//! (private repository, rate limit), with git from the newest tag, which has the same files in dist/.
 //!
 //! No UI code here: the command line and the dashboard share it.
 
@@ -19,6 +20,8 @@ use crate::openrouter::{Body, Http, HttpError, Method, Request, Response, UreqHt
 
 const REPO: &str = "silverbaum/whisperer";
 const URL: &str = "https://github.com/silverbaum/whisperer";
+/// For git, which knows the user's SSH key or password for GitHub.
+const REMOTES: [&str; 2] = [URL, "ssh://git@github.com/silverbaum/whisperer.git"];
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(600); // a slow download of the release
 const MAX_REDIRECTS: usize = 5; // release downloads redirect to GitHub's file host
@@ -90,9 +93,13 @@ fn run_command(argv: &[OsString], timeout: Duration) -> io::Result<Output> {
             data
         })
     }
-    let mut child = Command::new(&argv[0])
+    let mut command = Command::new(&argv[0]);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    let mut child = command
         .args(&argv[1..])
-        .env("GH_PROMPT_DISABLED", "1") // never wait for an answer nobody will type
+        .env("GIT_TERMINAL_PROMPT", "0") // never wait for a password nobody will type
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -125,25 +132,28 @@ fn last_line(output: &Output) -> String {
     }
 }
 
-/// Why `gh`, the fallback for a repository that can't be read anonymously, didn't work.
-fn gh_result(result: io::Result<Output>, timeout: Duration, rate_limited: bool) -> Result<Output, UpdateError> {
-    let output = result.map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound if rate_limited => error(
-            "GitHub's limit for anonymous requests is used up: try again in an hour, \
-             or install the GitHub CLI and run `gh auth login`",
-        ),
-        io::ErrorKind::NotFound => error(format!("{URL} is private: install the GitHub CLI and run `gh auth login`")),
-        io::ErrorKind::TimedOut => error(format!("gh did not finish in {} s", timeout.as_secs())),
-        _ => error(format!("could not run gh: {e}")),
-    })?;
-    if output.status.success() {
-        return Ok(output);
+/// Run git with the words that `words` makes for a remote, on the first of `REMOTES` it can read.
+fn git(run: &Run, timeout: Duration, words: &dyn Fn(&str) -> Vec<OsString>) -> Result<Output, UpdateError> {
+    // gh's login, if there is one, for a git that has none of its own.
+    let base = argv(&[&"git", &"-c", &"credential.https://github.com.helper=!gh auth git-credential"]);
+    let mut why = String::new();
+    for remote in REMOTES {
+        why = match run(&[base.clone(), words(remote)].concat(), timeout) {
+            Ok(output) if output.status.success() => return Ok(output),
+            // The first line names the problem, the rest is general advice.
+            Ok(output) => String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or("git failed").to_string(),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => format!("no answer in {} s", timeout.as_secs()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(error(format!("could not read {URL}: git isn't installed (xcode-select --install)")));
+            }
+            Err(e) => return Err(error(format!("could not run git: {e}"))),
+        };
     }
-    // 4 is gh's exit status for "authentication required".
-    if output.status.code() == Some(4) || String::from_utf8_lossy(&output.stderr).contains("gh auth login") {
-        return Err(error(format!("{URL} is private: run `gh auth login`")));
-    }
-    Err(error(format!("could not read {URL} with gh: {}", last_line(&output))))
+    Err(error(format!(
+        "could not read {URL}: {}. While it is private, git needs an SSH key of a GitHub account with access to it, \
+         or run `gh auth login`",
+        why.trim_end_matches('.')
+    )))
 }
 
 // ---------------------------------------------------------------- GitHub
@@ -175,25 +185,12 @@ fn get(http: &dyn Http, url: &str, timeout: Duration) -> Result<Response, Update
     Err(error("GitHub redirected too many times"))
 }
 
-/// How the repository could be read; downloads go the same way.
-#[derive(Clone, Copy, PartialEq)]
-enum Via {
-    Anonymous,
-    Gh,
-}
-
-/// Ask GitHub's API about the repository: anonymously, else (private) through `gh`.
-fn api(http: &dyn Http, run: &Run, path: &str) -> Result<(Value, Via), UpdateError> {
-    let unexpected = || error("GitHub sent an unexpected answer");
+/// Ask GitHub's API about the repository; None if it doesn't answer strangers (any more).
+fn api(http: &dyn Http, path: &str) -> Result<Option<Value>, UpdateError> {
     let response = get(http, &format!("https://api.github.com/repos/{REPO}/{path}"), CHECK_TIMEOUT)?;
-    let rate_limited = response.status == 429 || response.header("x-ratelimit-remaining") == Some("0");
     match response.status {
-        200 => Ok((response.json().ok_or_else(unexpected)?, Via::Anonymous)),
-        401 | 403 | 404 | 429 => {
-            let command = argv(&[&"gh", &"api", &format!("repos/{REPO}/{path}")]);
-            let output = gh_result(run(&command, CHECK_TIMEOUT), CHECK_TIMEOUT, rate_limited)?;
-            Ok((serde_json::from_slice(&output.stdout).map_err(|_| unexpected())?, Via::Gh))
-        }
+        200 => Ok(Some(response.json().ok_or_else(|| error("GitHub sent an unexpected answer"))?)),
+        401 | 403 | 404 | 429 => Ok(None),
         status => Err(error(format!("GitHub answered HTTP {status} for {URL}"))),
     }
 }
@@ -215,17 +212,23 @@ fn installed_file(exe: &Path) -> Result<PathBuf, UpdateError> {
 
 fn check_with(http: &dyn Http, run: &Run, exe: &Path) -> Result<Check, UpdateError> {
     installed_file(exe)?;
-    let (releases, _) = api(http, run, "releases?per_page=30")?;
-    let latest = releases
-        .as_array()
-        .ok_or_else(|| error("GitHub sent an unexpected answer"))?
-        .iter()
-        .filter(|r| r["draft"] != true && r["prerelease"] != true)
-        .filter_map(|r| r["tag_name"].as_str())
-        .filter(|tag| tag.starts_with('v'))
-        .filter_map(|tag| Some((parse_version(tag)?, tag)))
-        .max()
-        .map(|(_, tag)| tag.to_string());
+    let tags: Vec<String> = match api(http, "releases?per_page=30")? {
+        Some(releases) => releases
+            .as_array()
+            .ok_or_else(|| error("GitHub sent an unexpected answer"))?
+            .iter()
+            .filter(|r| r["draft"] != true && r["prerelease"] != true)
+            .filter_map(|r| r["tag_name"].as_str().map(str::to_string))
+            .collect(),
+        None => {
+            let list = |remote: &str| argv(&[&"ls-remote", &"--tags", &"--refs", &remote]);
+            let output = git(run, CHECK_TIMEOUT, &list)?;
+            let lines = String::from_utf8_lossy(&output.stdout);
+            lines.lines().filter_map(|l| Some(l.split_once("refs/tags/")?.1.to_string())).collect()
+        }
+    };
+    let tags = tags.into_iter().filter(|tag| tag.starts_with('v'));
+    let latest = tags.filter_map(|tag| Some((parse_version(&tag)?, tag))).max().map(|(_, tag)| tag);
     Ok(Check { current: env!("CARGO_PKG_VERSION").to_string(), latest, url: URL.to_string() })
 }
 
@@ -267,22 +270,45 @@ fn sha256_hex(data: &[u8]) -> Option<String> {
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Fetch the release files into `dir`.
-fn download(http: &dyn Http, run: &Run, via: Via, tag: &str, names: &[&str], dir: &Path) -> Result<(), UpdateError> {
-    if via == Via::Gh {
-        let mut command = argv(&[&"gh", &"release", &"download", &tag, &"--repo", &REPO, &"--dir", &dir]);
+/// Fetch the release's files `names` into `dir`.
+fn download(http: &dyn Http, run: &Run, tag: &str, names: &[&str], dir: &Path) -> Result<(), UpdateError> {
+    let save = |name: &str, data: &[u8]| {
+        fs::write(dir.join(name), data).map_err(|e| error(format!("could not save {name}: {e}")))
+    };
+    let no_build = || {
+        error(format!(
+            "release {tag} has no build for this Mac ({}); build it with: cargo install --git {URL} --tag {tag}",
+            names[0]
+        ))
+    };
+    let Some(release) = api(http, &format!("releases/tags/{tag}"))? else {
+        let repo = dir.join("git");
+        let local = |words: &[OsString]| {
+            let words = [argv(&[&"git", &"-C", &dir]), words.to_vec()].concat();
+            run(&words, INSTALL_TIMEOUT).map_err(|e| error(format!("could not run git: {e}")))
+        };
+        local(&argv(&[&"init", &"--quiet", &"--template=", &repo]))?;
+        let tag = format!("refs/tags/{tag}");
+        git(run, INSTALL_TIMEOUT, &|remote| argv(&[&"-C", &repo, &"fetch", &"--quiet", &"--depth=1", &remote, &tag]))?;
         for name in names {
-            command.extend(argv(&[&"--pattern", name]));
+            let file = local(&argv(&[&"-C", &repo, &"show", &format!("FETCH_HEAD:dist/{name}")]))?;
+            if !file.status.success() {
+                return Err(no_build());
+            }
+            save(name, &file.stdout)?;
         }
-        gh_result(run(&command, INSTALL_TIMEOUT), INSTALL_TIMEOUT, false)?;
         return Ok(());
+    };
+    let has = |name: &&str| release["assets"].as_array().is_some_and(|all| all.iter().any(|a| a["name"] == **name));
+    if !names.iter().all(has) {
+        return Err(no_build());
     }
     for name in names {
         let response = get(http, &format!("{URL}/releases/download/{tag}/{name}"), INSTALL_TIMEOUT)?;
         if response.status != 200 {
             return Err(error(format!("could not download {name}: HTTP {}", response.status)));
         }
-        fs::write(dir.join(name), &response.body).map_err(|e| error(format!("could not save {name}: {e}")))?;
+        save(name, &response.body)?;
     }
     Ok(())
 }
@@ -299,14 +325,7 @@ fn install_with(http: &dyn Http, run: &Run, exe: &Path, found: &Check) -> Result
 
     let asset = format!("whisperer-{}-apple-darwin.tar.gz", std::env::consts::ARCH);
     let checksum = format!("{asset}.sha256");
-    let (release, via) = api(http, run, &format!("releases/tags/{tag}"))?;
-    let has = |name: &str| release["assets"].as_array().is_some_and(|all| all.iter().any(|a| a["name"] == name));
-    if !has(&asset) || !has(&checksum) {
-        return Err(error(format!(
-            "release {tag} has no build for this Mac ({asset}); build it with: cargo install --git {URL} --tag {tag}"
-        )));
-    }
-    download(http, run, via, tag, &[&asset, &checksum], dir)?;
+    download(http, run, tag, &[&asset, &checksum], dir)?;
 
     let read = |name: &str| fs::read(dir.join(name)).map_err(|e| error(format!("could not read {name}: {e}")));
     let expected = String::from_utf8_lossy(&read(&checksum)?).split_whitespace().next().map(str::to_lowercase);
@@ -342,7 +361,6 @@ fn install_with(http: &dyn Http, run: &Run, exe: &Path, found: &Check) -> Result
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::os::unix::fs::symlink;
     use std::os::unix::process::ExitStatusExt;
@@ -388,7 +406,7 @@ mod tests {
         Ok(Output { status: ExitStatus::from_raw(code << 8), stdout: stdout.into(), stderr: stderr.into() })
     }
 
-    fn no_gh(_: &[OsString], _: Duration) -> io::Result<Output> {
+    fn no_git(_: &[OsString], _: Duration) -> io::Result<Output> {
         Err(io::ErrorKind::NotFound.into())
     }
 
@@ -491,7 +509,7 @@ mod tests {
             {"tag_name": "nightly"},
         ]);
         let http = Fake::default().ok(LIST, releases.to_string());
-        let check = check_with(&http, &no_gh, &setup.link).unwrap();
+        let check = check_with(&http, &no_git, &setup.link).unwrap();
         assert_eq!(check.latest.as_deref(), Some("v0.10.0"));
         assert_eq!(check.current, env!("CARGO_PKG_VERSION"));
         assert_eq!(check.url, URL);
@@ -500,20 +518,67 @@ mod tests {
         assert_eq!(seen[0].headers, [("User-Agent".to_string(), "whisperer".to_string())]);
 
         let none = Fake::default().ok(LIST, "[]");
-        assert_eq!(check_with(&none, &no_gh, &setup.link).unwrap().latest, None);
+        assert_eq!(check_with(&none, &no_git, &setup.link).unwrap().latest, None);
+    }
+
+    /// A repository with the tags v0.9.2 and, with the release's files in dist/, v9.9.9.
+    fn repository(setup: &Setup) -> PathBuf {
+        let repo = setup.tmp.path().join("repo");
+        let git = |words: &[&dyn AsRef<OsStr>]| {
+            let who = argv(&[&"git", &"-c", &"user.name=t", &"-c", &"user.email=t@example.com"]);
+            let unsigned = argv(&[&"-c", &"commit.gpgsign=false", &"-c", &"tag.gpgsign=false", &"-C", &repo]);
+            let output = run_command(&[who, unsigned, argv(words)].concat(), INSTALL_TIMEOUT).unwrap();
+            assert!(output.status.success(), "{}", last_line(&output));
+        };
+        fs::create_dir_all(repo.join("dist")).unwrap();
+        git(&[&"init", &"--quiet", &"--template="]);
+        git(&[&"commit", &"--quiet", &"--allow-empty", &"-m", &"old"]);
+        for tag in ["v0.9.2", "v10.0.0-rc1", "w11.0.0"] {
+            git(&[&"tag", &tag]);
+        }
+        fs::write(repo.join("dist").join(&setup.asset), &setup.archive).unwrap();
+        fs::write(repo.join("dist").join(format!("{}.sha256", setup.asset)), &setup.sum).unwrap();
+        git(&[&"add", &"--force", &"dist"]);
+        git(&[&"commit", &"--quiet", &"-m", &"new"]);
+        git(&[&"tag", &"--annotate", &"v9.9.9", &"-m", &"notes"]);
+        repo
+    }
+
+    /// Runs commands with `repo` in the place of the SSH remote; there is no login for the other.
+    fn over_ssh(repo: &Path) -> impl Fn(&[OsString], Duration) -> io::Result<Output> {
+        move |command, timeout| {
+            if command.iter().any(|word| word == REMOTES[0]) {
+                return output(128, "", "fatal: could not read Username for 'https://github.com'\n");
+            }
+            let local = |word: &OsString| if word == REMOTES[1] { repo.into() } else { word.clone() };
+            run_command(&command.iter().map(local).collect::<Vec<_>>(), timeout)
+        }
     }
 
     #[test]
-    fn a_private_repository_is_read_through_gh() {
+    fn a_private_repository_is_read_with_git() {
         let setup = Setup::new(NEW);
-        let ran = RefCell::new(Vec::new());
-        let gh = |command: &[OsString], _| {
-            ran.borrow_mut().push(command.join(OsStr::new(" ")));
-            output(0, r#"[{"tag_name": "v1.2.3"}]"#, "")
+        let repo = repository(&setup);
+        let run = over_ssh(&repo);
+        let check = check_with(&Fake::default(), &run, &setup.link).unwrap();
+        assert_eq!(check.latest.as_deref(), Some("v9.9.9"));
+        assert_eq!(setup.install(&Fake::default(), &run).unwrap(), "9.9.9");
+        assert!(fs::read_to_string(&setup.file).unwrap().contains(NEW));
+        setup.assert_clean();
+    }
+
+    #[test]
+    fn a_tag_without_a_program_changes_nothing() {
+        let setup = Setup::new(NEW);
+        let repo = repository(&setup);
+        let run = over_ssh(&repo);
+        let install = |tag: &str| {
+            let found = Check { current: "0.1.0".into(), latest: Some(tag.into()), url: URL.into() };
+            install_with(&Fake::default(), &run, &setup.link, &found).unwrap_err().0
         };
-        let check = check_with(&Fake::default(), &gh, &setup.link).unwrap();
-        assert_eq!(check.latest.as_deref(), Some("v1.2.3"));
-        assert_eq!(*ran.borrow(), ["gh api repos/silverbaum/whisperer/releases?per_page=30"]);
+        assert!(install("v0.9.2").contains("has no build for this Mac"));
+        assert!(install("v8.8.8").contains("refs/tags/v8.8.8"));
+        setup.assert_untouched();
     }
 
     #[test]
@@ -522,24 +587,26 @@ mod tests {
         let message = |http: &Fake, run: &Run| check_with(http, run, &setup.link).unwrap_err().0;
         let private = Fake::default();
         assert_eq!(
-            message(&private, &no_gh),
-            "https://github.com/silverbaum/whisperer is private: install the GitHub CLI and run `gh auth login`"
+            message(&private, &no_git),
+            "could not read https://github.com/silverbaum/whisperer: git isn't installed (xcode-select --install)"
         );
-        let logged_out = |_: &[OsString], _| output(4, "", "To get started, please run:  gh auth login\n");
-        assert!(message(&private, &logged_out).ends_with("is private: run `gh auth login`"));
-        let denied = |_: &[OsString], _| output(1, "{}", "gh: Not Found (HTTP 404)\n");
-        assert!(message(&private, &denied).ends_with("with gh: gh: Not Found (HTTP 404)"));
-        let limited = Fake::default().on(LIST, 403, &[("x-ratelimit-remaining", "0")], "");
-        assert!(message(&limited, &no_gh).starts_with("GitHub's limit"));
+        let denied = |_: &[OsString], _| {
+            output(128, "", "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote\n")
+        };
+        let said = message(&private, &denied);
+        assert!(said.contains("whisperer: git@github.com: Permission denied (publickey). While"), "{said}");
+        assert!(said.ends_with("or run `gh auth login`"));
+        let slow = |_: &[OsString], _| Err(io::ErrorKind::TimedOut.into());
+        assert!(message(&private, &slow).contains("no answer in 20 s"));
         let broken = Fake::default().on(LIST, 500, &[], "");
-        assert!(message(&broken, &no_gh).contains("HTTP 500"));
-        assert_eq!(message(&Fake::default().ok(LIST, "<html>"), &no_gh), "GitHub sent an unexpected answer");
+        assert!(message(&broken, &no_git).contains("HTTP 500"));
+        assert_eq!(message(&Fake::default().ok(LIST, "<html>"), &no_git), "GitHub sent an unexpected answer");
 
         let mut offline = Fake::default();
         offline.answers.insert(LIST.into(), Err(HttpError::Other("dns failed\u{2026}".into())));
-        assert_eq!(message(&offline, &no_gh), "could not reach GitHub: dns failed\u{2026}");
+        assert_eq!(message(&offline, &no_git), "could not reach GitHub: dns failed\u{2026}");
         offline.answers.insert(LIST.into(), Err(HttpError::Timeout));
-        assert_eq!(message(&offline, &no_gh), "no answer from GitHub in 20 s");
+        assert_eq!(message(&offline, &no_git), "no answer from GitHub in 20 s");
     }
 
     #[test]
@@ -552,7 +619,7 @@ mod tests {
             for exe in [dir.join("whisperer"), dir.join("deps/whisperer")] {
                 fs::write(&exe, OLD).unwrap();
                 let http = Fake::default();
-                let message = check_with(&http, &no_gh, &exe).unwrap_err().0;
+                let message = check_with(&http, &no_git, &exe).unwrap_err().0;
                 assert!(message.ends_with("git pull && cargo build --release"), "{message}");
                 assert!(lock(&http.seen).is_empty());
             }
@@ -570,27 +637,6 @@ mod tests {
         setup.assert_clean();
         let slow = lock(&http.seen).iter().filter(|r| r.timeout == INSTALL_TIMEOUT).count();
         assert_eq!(slow, 3); // the archive, its redirect and the checksum
-    }
-
-    #[test]
-    fn install_downloads_a_private_release_with_gh() {
-        let setup = Setup::new(NEW);
-        let gh = |command: &[OsString], timeout| {
-            if command[0] != "gh" {
-                return run_command(command, timeout);
-            }
-            if command[1] == "api" {
-                return output(0, &setup.release(), "");
-            }
-            assert_eq!(command[1..4], ["release", "download", "v9.9.9"]);
-            let dir = PathBuf::from(&command[command.iter().position(|w| w == "--dir").unwrap() + 1]);
-            fs::write(dir.join(&setup.asset), &setup.archive).unwrap();
-            fs::write(dir.join(format!("{}.sha256", setup.asset)), &setup.sum).unwrap();
-            output(0, "", "")
-        };
-        assert_eq!(setup.install(&Fake::default(), &gh).unwrap(), "9.9.9");
-        assert!(fs::read_to_string(&setup.file).unwrap().contains(NEW));
-        setup.assert_clean();
     }
 
     #[test]

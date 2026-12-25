@@ -5,7 +5,7 @@
 #
 # Steps, all visible below:
 #   1. download the newest release for this Mac and verify its checksum
-#      (through the GitHub CLI, `gh`, if the repository isn't readable anonymously)
+#      (with git if the repository can't be read anonymously)
 #   2. put it in ~/.local/bin/whisperer (WHISPERER_BIN_DIR to change)
 #   3. remove an older whisperer installed with uv; your settings, data and API key stay
 #   4. put that folder on your PATH if it isn't there
@@ -16,6 +16,7 @@ set -eu
 
 SLUG=silverbaum/whisperer
 WEB="https://github.com/$SLUG"
+SSH="ssh://git@github.com/$SLUG.git"
 API="https://api.github.com/repos/$SLUG"
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
@@ -32,25 +33,18 @@ fetch() {
         die "could not reach GitHub"
 }
 
-# Run gh; on failure say what the user has to do.
-with_gh() {
-    command -v gh >/dev/null 2>&1 ||
-        die "$WEB can't be read anonymously: it is private (or GitHub's rate limit is used up). Install the GitHub CLI (https://cli.github.com), run \`gh auth login\` and try again."
-    GH_PROMPT_DISABLED=1 gh "$@" ||
-        die "gh could not read $WEB; check \`gh auth status\` (and \`gh auth login\`)"
+# git, which knows the user's SSH key or password for GitHub, or else has gh's if that is logged in.
+with_git() {
+    GIT_TERMINAL_PROMPT=0 git -c "credential.https://github.com.helper=!gh auth git-credential" "$@"
 }
 
-# Read API path $1 into file $2, anonymously or, for a private repository, with gh.
-api() {
-    if [ "$VIA" = curl ]; then
-        fetch "$API/$1" "$2"
-        case "$STATUS" in
-            200) return 0 ;;
-            401 | 403 | 404 | 429) VIA=gh ;;
-            *) die "GitHub answered HTTP $STATUS for $API/$1" ;;
-        esac
-    fi
-    with_gh api "repos/$SLUG/$1" >"$2"
+# Find out how git can read the repository: sets REMOTE, and lists its tags in file $1.
+find_remote() {
+    for REMOTE in "$WEB" "$SSH"; do
+        ! with_git ls-remote --tags --refs "$REMOTE" >"$1" 2>"$TMP/why" || return 0
+    done
+    cat "$TMP/why" >&2
+    die "could not read $WEB. While it is private, git needs an SSH key of a GitHub account with access to it, or run \`gh auth login\`. Nothing was changed."
 }
 
 # The newest published vX.Y.Z in the release list $1 (nothing if there is none).
@@ -90,33 +84,38 @@ download_release() {
     esac
     asset="whisperer-$arch-apple-darwin.tar.gz"
 
-    VIA=curl
-    api "releases?per_page=30" "$TMP/releases.json"
-    tag="${WHISPERER_VERSION:-}"
-    if [ -z "$tag" ]; then
-        tag="$(newest_release "$TMP/releases.json")"
-        [ -n "$tag" ] || die "there is no release to install at $WEB"
-    fi
+    REMOTE=
+    fetch "$API/releases?per_page=30" "$TMP/releases.json"
+    case "$STATUS" in
+        200) newest="$(newest_release "$TMP/releases.json")" ;;
+        401 | 403 | 404 | 429) # private, or GitHub's rate limit is used up
+            find_remote "$TMP/tags"
+            newest="$(sed 's|.*refs/tags/||' "$TMP/tags" | newest_tag)"
+            ;;
+        *) die "GitHub answered HTTP $STATUS for $API" ;;
+    esac
+    tag="${WHISPERER_VERSION:-$newest}"
+    [ -n "$tag" ] || die "there is no release to install at $WEB"
     [ "$(printf '%s\n' "$tag" | newest_tag)" = "$tag" ] || die "$tag is not a release tag (vX.Y.Z)"
+    no_build="release $tag has no build for this Mac ($asset). Build it from source: WHISPERER_REPO=git+${REMOTE:-$WEB}@$tag sh install.sh"
 
-    if [ "$VIA" = curl ]; then
+    say "Downloading whisperer $tag"
+    if [ -n "$REMOTE" ]; then
+        # A release tag has the programs of the release in dist/.
+        with_git init --quiet --template= "$TMP/git"
+        with_git -C "$TMP/git" fetch --quiet --depth 1 "$REMOTE" "refs/tags/$tag" || die "could not download $tag"
+        for name in "$asset" "$asset.sha256"; do
+            with_git -C "$TMP/git" show "FETCH_HEAD:dist/$name" >"$TMP/$name" 2>/dev/null || die "$no_build"
+        done
+    else
         fetch "$API/releases/tags/$tag" "$TMP/release.json"
         [ "$STATUS" != 404 ] || die "there is no release $tag"
         [ "$STATUS" = 200 ] || die "GitHub answered HTTP $STATUS for release $tag"
-    else
-        with_gh api "repos/$SLUG/releases/tags/$tag" >"$TMP/release.json"
-    fi
-    has_asset "$asset" "$TMP/release.json" && has_asset "$asset.sha256" "$TMP/release.json" ||
-        die "release $tag has no build for this Mac ($asset). Build it from source: WHISPERER_REPO=git+$WEB@$tag sh install.sh"
-
-    say "Downloading whisperer $tag"
-    if [ "$VIA" = curl ]; then
+        has_asset "$asset" "$TMP/release.json" && has_asset "$asset.sha256" "$TMP/release.json" || die "$no_build"
         for name in "$asset" "$asset.sha256"; do
             fetch "$WEB/releases/download/$tag/$name" "$TMP/$name"
             [ "$STATUS" = 200 ] || die "could not download $name: HTTP $STATUS"
         done
-    else
-        with_gh release download "$tag" --repo "$SLUG" --dir "$TMP" --pattern "$asset" --pattern "$asset.sha256"
     fi
 
     expected="$(awk '{ print tolower($1); exit }' "$TMP/$asset.sha256")"
@@ -185,7 +184,7 @@ remove_uv_tool() {
         listed=1
     fi
     [ -n "$listed" ] || is_uv_link "$HOME/.local/bin/whisperer" || is_uv_link "$DEST" || return 0
-    # The old version loads parts of itself while it runs (Python), so taking them away could cost
+    # A Python version loads parts of itself while it runs, so taking them away could cost
     # a dictation or a meeting. It holds these files open for as long as it runs or records.
     cache="${XDG_CACHE_HOME:-$HOME/.cache}/whisperer"
     for lock in run.lock meeting.lock; do
@@ -282,10 +281,12 @@ main() {
     [ -z "$EXPECTED_VERSION" ] || [ "$said" = "$EXPECTED_VERSION" ] ||
         die "the download says '$said', expected '$EXPECTED_VERSION'; nothing was changed"
 
+    trap '' HUP INT TERM # from here to the new program being in place there may be none
     remove_uv_tool
     mv -f "$new" "$file" || die "could not put $said in $file"
     # uv removes its bin path even if the user has since made it a link of their own.
     [ -e "$DEST" ] || ln -s "$file" "$DEST"
+    trap 'exit 130' HUP INT TERM
     say "Installed $said to $DEST"
 
     FAILED=0

@@ -21,15 +21,14 @@ uv, points Claude's MCP registration at the new program if it named the old one,
 folder to PATH if needed. `WHISPERER_VERSION=vX.Y.Z` picks a release. `WHISPERER_REPO` builds from
 source with cargo instead (`git+URL[@tag]` or a local folder).
 
-The repository is currently **private**: anonymous downloads get 404, and the script then uses
-the GitHub CLI. The user needs access to it and a logged-in `gh` (check `gh auth status`). Then:
+The repository is currently **private**: anonymous downloads get 404, and the script then uses git.
+The user's GitHub account needs access, and git an SSH key for it or a logged-in `gh`. Then:
 
 ```bash
+git clone --depth 1 git@github.com:silverbaum/whisperer.git /tmp/whisperer && sh /tmp/whisperer/scripts/install.sh
+# or, with gh logged in:
 gh api repos/silverbaum/whisperer/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh
 ```
-
-With only SSH access (and Rust installed): `cargo install --locked --git ssh://git@github.com/silverbaum/whisperer.git --tag vX.Y.Z`
-(newest tag: `git ls-remote --tags git@github.com:silverbaum/whisperer.git`).
 
 Then the user opens a **new terminal** and runs `whisperer`. The first launch walks
 them through the rest. Things the user must do themselves:
@@ -47,7 +46,7 @@ them through the rest. Things the user must do themselves:
 
 Check: `whisperer --version`, `whisperer key` (key source and remaining credit),
 `whisperer config`. Update with `whisperer update` (or Settings → Version); uninstall with
-`whisperer key delete && rm ~/.local/bin/whisperer`.
+`whisperer key delete && rm ~/.local/bin/whisperer` (`uv tool uninstall whisperer` if `uv tool list` has it).
 
 ## Developing
 
@@ -55,7 +54,7 @@ Check: `whisperer --version`, `whisperer key` (key source and remaining credit),
 cargo run                     # dashboard (needs a TTY)
 cargo test                    # ~600 tests, ~10 s, no network, no real Keychain/mic
 cargo clippy --all-targets && cargo fmt
-sh scripts/test-install.sh    # install.sh and the bridge, with fake curl, gh, uv, git and cargo
+sh scripts/test-install.sh    # install.sh and uv_package.py, with fake curl, uv, git and cargo
 ```
 
 Needs only the Command Line Tools and Rust (`rust-version` in `Cargo.toml`). Tests never touch the
@@ -94,9 +93,11 @@ tests; try them by hand after changing `hotkey.rs`, `typer.rs`, `recorder.rs`, `
 | `meeting/` | `whisperer meetings start`: `capture.rs` (ScreenCaptureKit mic + system audio), `chunker.rs`, `channels.rs` (who is on the mic, who on the call), `pipeline.rs` (diarized STT per chunk), `voices.rs` (the same speaker across chunks, by voice), `speakers.rs` (labels, render; matching by text as the fallback), `summary.rs`, `cleanup.rs` (transcript cleanup), `store.rs` (meeting folders), `labels.rs` (names and "You", samples per speaker; UI- and capture-free), `query.rs` (read-only queries: list, transcript turns, notes, fuzzy search), `mcp.rs` (stdio MCP server over `query`), `mcp_install.rs` (register with Claude), `session.rs` (UI-free: run a meeting in a child process, for the dashboard), `cli.rs` (recording, `finalize`, `meetings`) |
 | `tui/` | dashboard: `runner.rs` (the terminal and the main loop), `app.rs` (dashboard screen, dispatch), `ui.rs` (canvas, keys, form and text widgets), `widgets.rs`, `views.rs` (status box), `system.rs` (what screens may do to the outside), `onboarding.rs`, `settings.rs`, `meeting_settings.rs`, `speakers.rs` (name a meeting's speakers), `pickers.rs`, `keyterms.rs`, `guide.rs`, `fulltext.rs`, `meetings.rs` (recording bar, list, details) |
 
-`bridge/` and `pyproject.toml` are only for installs of 0.9 and older, which update with `uv tool install
-git+URL@newest-tag`: that gets them a small Python package whose first start runs the bundled
-`install.sh` and then becomes the native program. Keep both until nobody has a Python version.
+`pyproject.toml` and `scripts/uv_package.py` are only for installs of 0.9 and older, which update with `uv tool
+install --force git+URL@newest-tag`: that gets them the native program from the tag's `dist/`, packed as a wheel. uv
+removes the old version before it builds a package, but after it has read the metadata, so the whole build has to
+happen for the metadata (see the script); then a failed upgrade leaves the old version (checked with uv 0.4.30,
+0.7.22, 0.9.30 and 0.14.0). Keep both until nobody has a Python version.
 
 User files: `~/.config/whisperer/config.toml`, `~/.config/whisperer/keyterms.txt`,
 `~/.local/share/whisperer/history.jsonl`, `~/.cache/whisperer/`.
@@ -115,19 +116,21 @@ User files: `~/.config/whisperer/config.toml`, `~/.config/whisperer/keyterms.txt
 - Keep the engine free of UI code so another front end (e.g. a menu bar app) can reuse it.
 - The dashboard draws on the main thread only; other threads send it a `tui::Message`. Nothing slow
   (network, Keychain, CoreAudio) runs there.
-- Version lives in `Cargo.toml` (`pyproject.toml` follows it for the bridge). `whisperer --version` must print
+- Version lives in `Cargo.toml`. `whisperer --version` must print
   exactly `whisperer X.Y.Z`: the installer, the updater and the release script compare it.
   Releases are `vX.Y.Z` tags with a GitHub release, made by `scripts/release.sh patch|minor|major|X.Y.Z` from a
   clean main with `gh` logged in: tests, then the commit subjects since the last tag open in the git editor as
   release notes, with chore/build/ci/docs/test/style and README/AGENTS.md commits commented
   out; empty notes cancel with nothing changed. Then it sets the version, builds for Apple silicon (and Intel if
   the `x86_64-apple-darwin` target is installed), commits "Release X.Y.Z", makes an
-  annotated tag with the notes, and asks before `git push --atomic origin main vX.Y.Z` and
+  annotated tag with the notes (on a commit of its own beside main that adds the programs in `dist/`, about 5 MB per
+  release, for everyone who can't download the release: 0.9 and older, and private access through git), and asks before `git push --atomic origin main vX.Y.Z` and
   `gh release create` with `whisperer-<target>.tar.gz` and its `.sha256`.
   Pushing main without a tag ships nothing. `WHISPERER_SIGN_IDENTITY` signs the program; without it the
   signature is ad hoc and differs in every build, so the Keychain asks again after an update.
 - Self-update (`update.rs`): the newest `vX.Y.Z` release from GitHub's API (drafts and prereleases
-  skipped), anonymously or, if that is refused (private repository, rate limit), through `gh`. Download,
+  skipped) or, if that is refused (private repository, rate limit), the newest tag through git, over HTTPS (with
+  gh's login if there is one), then SSH. Download,
   SHA-256, `--version` of the new program, then an atomic rename over the installed file. The
   running process keeps the old version until restarted; there is deliberately no restart
   offer. A copy in a cargo build folder gets `git pull && cargo build --release` advice instead.

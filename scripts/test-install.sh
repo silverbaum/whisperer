@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tests for install.sh and bridge/: a temporary HOME, and fake curl, gh, uv, git and cargo first on PATH.
+# Tests for install.sh and uv_package.py: a temporary HOME, and fake curl, uv, git and cargo first on PATH.
 # Nothing real is installed, asked or removed.
 #
 #   sh scripts/test-install.sh
@@ -57,20 +57,6 @@ case "\$1" in
 esac
 printf 200
 EOF
-fake gh <<EOF
-echo "gh \$*" >>"$log"
-case "\$1 \$2" in
-    "api "*per_page*) cat "$served/list.json" ;;
-    "api "*tags/v1.2.0) cat "$served/release.json" ;;
-    "release download")
-        while [ \$# -gt 1 ]; do
-            [ "\$1" != --dir ] || dir="\$2"
-            shift
-        done
-        cp "$served/$asset" "$served/$asset.sha256" "\$dir" ;;
-    *) exit 1 ;;
-esac
-EOF
 fake uv <<EOF
 echo "uv \$*" >>"$log"
 case "\$2" in
@@ -80,7 +66,14 @@ esac
 EOF
 fake git <<EOF
 echo "git \$*" >>"$log"
-printf '1\trefs/tags/v0.9.1\n2\trefs/tags/v0.10.0\n3\trefs/tags/v1.0.0-rc1\n'
+case "\$*" in
+    *"ls-remote "*https://github.com/silverbaum/*) echo "fatal: no login" >&2; exit 128 ;;
+    *"ls-remote "*ssh://git@github.com/silverbaum/*)
+        [ -z "\${DENIED:-}" ] || { echo "Permission denied (publickey)." >&2; exit 128; }
+        printf '1\trefs/tags/v1.2.0\n2\trefs/tags/v1.1.9\n3\trefs/tags/v2.0.0-rc1\n' ;;
+    *ls-remote*) printf '1\trefs/tags/v0.9.1\n2\trefs/tags/v0.10.0\n3\trefs/tags/v1.0.0-rc1\n' ;;
+    *" show FETCH_HEAD:dist/"*) all="\$*"; cat "$served/\${all##*:dist/}" ;;
+esac
 EOF
 fake cargo <<EOF
 echo "cargo \$*" >>"$log"
@@ -118,7 +111,7 @@ fresh new
 run || fail "fresh install"
 installed
 logged "releases/download/v1.2.0/$asset"
-! grep -q '^gh \|mcp\|uninstall' "$log" || fail "fresh install did too much"
+! grep -q '^git \|mcp\|uninstall' "$log" || fail "fresh install did too much"
 run || fail "second install"
 [ "$(grep -c '.local/bin' "$home/.zshenv")" = 1 ] || fail "PATH line not added exactly once"
 (HOME="$home" && PATH=/bin && . "$home/.zshenv" && [ "$PATH" = "$bin:/bin" ]) || fail "bad PATH line"
@@ -135,13 +128,13 @@ cp "$root/good.sha256" "$served/$asset.sha256"
 fresh private
 run PRIVATE=1 || fail "private repository"
 installed
-logged "^gh release download v1.2.0 "
+logged "fetch --quiet --depth 1 ssh://git@github.com/silverbaum/whisperer.git refs/tags/v1.2.0$"
 
-fresh private-without-gh
-mv "$fakes/gh" "$root/gh.off"
-! run PRIVATE=1 || fail "private repository without gh"
-grep -q "gh auth login" "$root/out" || fail "no advice"
-mv "$root/gh.off" "$fakes/gh"
+fresh private-without-access
+mkdir -p "$bin" && echo old >"$dest"
+! run PRIVATE=1 DENIED=1 || fail "private repository without access"
+grep -q "Permission denied" "$root/out" && grep -q "SSH key" "$root/out" || fail "no advice"
+[ "$(cat "$dest")" = old ] && [ "$(ls -A "$bin")" = whisperer ] || fail "old file touched"
 
 fresh symlink
 mkdir -p "$bin" "$home/elsewhere" && echo old >"$home/elsewhere/whisperer"
@@ -177,24 +170,24 @@ ln -s "$home/.local/share/uv/tools/whisperer/bin/whisperer" "$dest"
 ! run WHISPERER_VERSION=v7.7.7 || fail "missing release accepted"
 [ -L "$dest" ] && ! grep -q uninstall "$log" || fail "old version removed although nothing was downloaded"
 
-# What `whisperer update` of a Python version installs: it runs install.sh, then the new program.
-fresh bridge
-tool="$home/.local/share/uv/tools/whisperer/bin"
-package="$root/package"
-mkdir -p "$bin" "$tool" "$package" && echo old >"$tool/whisperer"
-ln -s "$tool/whisperer" "$dest"
-cp -R "$(dirname "$install")/../bridge/whisperer" "$package/"
-cp "$install" "$package/whisperer/"
-bridge() {
-    env -i HOME="$home" PATH="$fakes:/usr/bin:/bin:/usr/sbin" SHELL=/bin/zsh TMPDIR="$root" PYTHONPATH="$package" "$@" \
-        /usr/bin/python3 -Bm whisperer history --stats "two words" >"$root/said" 2>"$root/out"
+# What `whisperer update` of a Python version makes uv build, while the old version is still there.
+source="$root/source"
+mkdir -p "$source/dist"
+printf '[package]\nname = "whisperer"\nversion = "1.2.0"\n' >"$source/Cargo.toml"
+build() {
+    (cd "$source" && PYTHONPATH="$(dirname "$install")" /usr/bin/python3 -Bc \
+        'import sys, uv_package; print(uv_package.build_wheel(sys.argv[1]))' "$root") >"$root/out" 2>&1
 }
-! bridge WHISPERER_VERSION=v7.7.7 || fail "the bridge ignored a failed install"
-! grep -q "^whisperer history" "$log" || fail "the bridge went on after a failed install"
-bridge || fail "bridge"
-installed
-logged "^whisperer history --stats two words"
-[ ! -s "$root/said" ] || fail "the bridge printed to stdout"
+! build || fail "built a package without a program"
+grep -q "there is no whisperer 1.2.0 for" "$root/out" || fail "no reason"
+cp "$served/$asset" "$source/dist/"
+build || fail "uv package"
+rm -rf "$root/wheel" && mkdir "$root/wheel"
+unzip -q "$root/whisperer-1.2.0-py3-none-any.whl" -d "$root/wheel" || fail "bad wheel"
+cmp -s "$root/wheel/whisperer-1.2.0.data/scripts/whisperer" "$served/build/whisperer" || fail "not the program"
+sed -i '' 's/1.2.0/1.3.0/' "$source/Cargo.toml"
+! build || fail "packaged a program of another version"
+grep -q "does not run on this Mac (whisperer 1.2.0)" "$root/out" || fail "no reason"
 
 fresh source
 run WHISPERER_REPO=git+ssh://git@github.com/x/whisperer.git || fail "build from git"
@@ -206,4 +199,4 @@ run WHISPERER_REPO="$served" || fail "build a folder"
 logged "^cargo install --locked --path $served "
 ! grep -q '^curl' "$log" || fail "source build downloaded a release"
 
-echo "install.sh and bridge: all tests passed"
+echo "install.sh and uv_package.py: all tests passed"

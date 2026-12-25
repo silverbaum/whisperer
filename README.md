@@ -22,12 +22,16 @@ API key (stored in the macOS Keychain), lets you pick a microphone, and points y
 any macOS permissions that are missing.
 
 The script downloads one program from the newest GitHub release, checks its checksum and puts
-it in `~/.local/bin`. Nothing else is required. If you have an older version installed with uv,
-it is removed; your settings, history, meetings and API key stay.
+it in `~/.local/bin`. Nothing else is required.
 
-**Private repo access?** While the repository is private, the line above returns 404.
-If you've been given access, install the [GitHub CLI](https://cli.github.com), log in with
-`gh auth login` and use:
+**Private repo access?** While the repository is private, the line above returns 404. If you've
+been given access and have an SSH key on GitHub, use:
+
+```bash
+git clone --depth 1 git@github.com:silverbaum/whisperer.git /tmp/whisperer && sh /tmp/whisperer/scripts/install.sh
+```
+
+Or with the [GitHub CLI](https://cli.github.com), logged in:
 
 ```bash
 gh api repos/silverbaum/whisperer/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh
@@ -39,8 +43,12 @@ and what you have to do yourself.
 
 Update with `whisperer update` or Settings → Version: it installs the newest release from
 GitHub, which whisperer uses from its next start. macOS may ask again whether whisperer may read
-its API key from the Keychain; choose Always Allow. To uninstall: `whisperer key delete`, then
-`rm ~/.local/bin/whisperer`.
+its API key from the Keychain; choose Always Allow. If an update fails, the version you have stays.
+To uninstall: `whisperer key delete`, then `rm ~/.local/bin/whisperer`.
+
+**Coming from 0.9 or older (Python)?** `whisperer update` works for this step too and needs nothing
+new. Your settings, history, meetings and API key stay. As before, uv has the program then:
+uninstall it with `uv tool uninstall whisperer`.
 
 ## Permissions
 
