@@ -327,7 +327,10 @@ ScreenCaptureKit; Screen Recording is a meeting-only permission (`Permission::Sc
 not in `permissions::DICTATION`, so dictation never asks). `meeting.lock` allows one meeting at a
 time. Gotchas of the SCK recipe: the content filter must be display-scoped (a main-display
 filter, no windows); samples arrive on a dispatch queue of our own; capture is asked for 16 kHz mono, and when SCK delivers
-48 kHz it is resampled. The chunker mixes the two streams and cuts at a quiet stretch (under -50 dBFS or 6 dB over the noise floor) after
+48 kHz it is resampled. macOS's capture daemon (`replayd`) needs 15 s to give up on audio that doesn't start and refuses a
+stop (-3808) until then; a client that quits earlier leaves it recording the screen until `replayd` restarts (seven such
+sessions on Dec 25 2026, all started in a dark wake, when audio hardware is off). So `capture.rs` refuses to start in a dark wake
+and otherwise waits 20 s. A locked screen alone is fine. Don't test capture while the Mac sleeps. The chunker mixes the two streams and cuts at a quiet stretch (under -50 dBFS or 6 dB over the noise floor) after
 3 minutes (`MIN_CHUNK_S`; half of `meeting_chunk_seconds` if shorter, so there is time to find a pause)
 or at `meeting_chunk_seconds`, so a chunk stays under the 25 MB multipart cap (mono 16 kHz
 FLAC). Layout: `DATA_DIR/meetings/<id>/{meta.json, chunks/NNNN.flac, transcript.raw.md,

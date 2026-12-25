@@ -4,8 +4,8 @@
 //! has to cover a whole display: one without a display gets video and the mic, while system audio
 //! silently doesn't arrive.
 
-use std::ffi::c_void;
-use std::ptr::NonNull;
+use std::ffi::{c_char, c_void};
+use std::ptr::{NonNull, null};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, ClassType, DefinedClass, define_class, msg_send, sel};
+use objc2_core_foundation::{CFNumber, CFRetained, CFString, CFType};
 use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID};
 use objc2_core_media::{CMAudioFormatDescriptionGetStreamBasicDescription, CMSampleBuffer};
 use objc2_foundation::{
@@ -28,7 +29,10 @@ use super::chunker::Channel;
 use crate::util::{guarded, lock};
 
 pub const SAMPLE_RATE: u32 = 16_000;
-const START_TIMEOUT: Duration = Duration::from_secs(10);
+/// macOS's capture daemon gives audio that doesn't start 15 s and refuses to stop a stream until
+/// then. Whoever quits earlier leaves it capturing the screen until the daemon is restarted.
+const START_TIMEOUT: Duration = Duration::from_secs(20);
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Mono 16 kHz samples in [-1, 1] of one channel, and the PTS in seconds.
 pub type OnBuffer = Box<dyn FnMut(Channel, &[f32], f64) + Send>;
@@ -256,6 +260,9 @@ impl SckCapture {
     }
 
     fn open(&self) -> Result<(Retained<SCStream>, Retained<Output>), String> {
+        if !audio_powered(system_capabilities()) {
+            return Err("the Mac is asleep apart from background work, so its audio is off; wake it first".into());
+        }
         let display = main_display()?;
         let output: Retained<Output> =
             unsafe { msg_send![super(Output::alloc().set_ivars(self.shared.clone())), init] };
@@ -290,15 +297,57 @@ impl SckCapture {
             let _ = done.send(unsafe { error.as_ref() }.map(describe_error));
         });
         unsafe { stream.startCaptureWithCompletionHandler(Some(&handler)) };
-        match started.recv_timeout(START_TIMEOUT) {
-            Ok(None) => Ok((stream, output)),
-            Ok(Some(error)) => Err(error),
-            Err(_) => {
-                // It may still start later; don't leave it running with nobody in charge.
-                unsafe { stream.stopCaptureWithCompletionHandler(None) };
-                Err("timed out starting capture".into())
-            }
+        let error = match started.recv_timeout(START_TIMEOUT) {
+            Ok(None) => return Ok((stream, output)),
+            Ok(Some(error)) => error,
+            Err(_) => "timed out starting capture".into(),
+        };
+        // The screen half may be running although the audio failed.
+        stop_and_wait(&stream);
+        Err(error)
+    }
+}
+
+fn stop_and_wait(stream: &SCStream) {
+    let (done, stopped) = mpsc::channel();
+    let handler = RcBlock::new(move |_: *mut NSError| {
+        let _ = done.send(());
+    });
+    unsafe { stream.stopCaptureWithCompletionHandler(Some(&handler)) };
+    let _ = stopped.recv_timeout(STOP_TIMEOUT);
+}
+
+/// Whether audio hardware has power. In a "dark wake" (Power Nap, maintenance) it hasn't: a capture
+/// can't start then, and trying can leave the screen being recorded. A locked screen or a sleeping
+/// display is fine.
+fn audio_powered(capabilities: Option<i64>) -> bool {
+    const AUDIO: i64 = 1 << 2; // kIOPMSystemCapabilityAudio
+    capabilities.is_none_or(|c| c & AUDIO != 0)
+}
+
+/// What the power manager has switched on; None if it doesn't say.
+fn system_capabilities() -> Option<i64> {
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IORegistryEntryFromPath(port: u32, path: *const c_char) -> u32;
+        fn IORegistryEntryCreateCFProperty(
+            entry: u32,
+            key: *const CFString,
+            allocator: *const c_void,
+            options: u32,
+        ) -> *mut CFType;
+        fn IOObjectRelease(object: u32) -> i32;
+    }
+    let path = c"IOPower:/IOPowerConnection/IOPMrootDomain";
+    let key = CFString::from_static_str("System Capabilities");
+    unsafe {
+        let entry = IORegistryEntryFromPath(0, path.as_ptr());
+        if entry == 0 {
+            return None;
         }
+        let value = IORegistryEntryCreateCFProperty(entry, &*key, null(), 0);
+        IOObjectRelease(entry);
+        CFRetained::from_raw(NonNull::new(value)?).downcast_ref::<CFNumber>()?.as_i64()
     }
 }
 
@@ -310,12 +359,7 @@ impl Capture for SckCapture {
 
     fn stop(&mut self) {
         let Some((stream, _output)) = self.running.take() else { return };
-        let (done, stopped) = mpsc::channel();
-        let handler = RcBlock::new(move |_: *mut NSError| {
-            let _ = done.send(());
-        });
-        unsafe { stream.stopCaptureWithCompletionHandler(Some(&handler)) };
-        let _ = stopped.recv_timeout(Duration::from_secs(2));
+        stop_and_wait(&stream);
         self.queue.exec_sync(|| {}); // buffers already queued are delivered before we return
     }
 
@@ -406,6 +450,13 @@ mod tests {
             }
             assert!(close(&pieces, &whole), "{rate}: {} vs {}", pieces.len(), whole.len());
         }
+    }
+
+    #[test]
+    fn capture_needs_audio_hardware_that_has_power() {
+        assert!(audio_powered(Some(0b1111)), "awake");
+        assert!(!audio_powered(Some(0b1001)), "dark wake: processor and network only");
+        assert!(audio_powered(None), "unknown: let the capture itself find out");
     }
 
     #[test]
