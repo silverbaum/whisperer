@@ -153,6 +153,7 @@ enum Outcome {
         meeting: Box<Meeting>,
         summarize: bool,
     },
+    MeetingDeleted,
     /// Setup is done, with this microphone (None: the system default).
     Onboarded(Option<String>),
 }
@@ -163,6 +164,8 @@ enum Command {
     Notify(Toast),
     /// Start or stop a meeting, like shift+m on the dashboard.
     ToggleMeeting,
+    /// Throw away the meeting being recorded, like shift+x on the dashboard.
+    DiscardMeeting,
     Edit(PathBuf),
 }
 
@@ -208,6 +211,9 @@ impl Cx {
     }
     fn toggle_meeting(&mut self) {
         self.commands.push(Command::ToggleMeeting);
+    }
+    fn discard_meeting(&mut self) {
+        self.commands.push(Command::DiscardMeeting);
     }
     /// Hand the terminal to the user's editor; `Message::Edited` follows when it is closed.
     fn edit(&mut self, path: PathBuf) {

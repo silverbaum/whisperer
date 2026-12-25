@@ -412,10 +412,11 @@ endpoint that diarizes under it (`meeting_model_problem`), checked before record
 starts `whisperer meetings start --events` (this same program) in its own session and reads JSON lines (`started`,
 `level` ~10/s, `status`, `message`, `finishing`, `finished`; `SessionEvent`), then adds
 `exited`. A separate process so that a meeting survives whatever happens to the dashboard. stdin is the
-lifeline: `stop` ends the recording, end of file too (front end quit, crashed or killed; checked with
+lifeline: `stop` ends the recording, `discard` also deletes it (`Pipeline::abandon` first, so that a late answer can't
+write the folder again; event `discarded`), end of file is like `stop` (front end quit, crashed or killed; checked with
 `kill -9`), after which the child writes nothing more and finishes the meeting. stderr joins stdout so nothing prints over the
-TUI. The recording bar has a state of its own, so dictation keeps working and showing its state. Stopping
-and quitting while recording take a second press within `CONFIRM_S`. The list and details are modal so that
+TUI. The recording bar has a state of its own, so dictation keeps working and showing its state. Stopping, discarding
+and quitting while recording take a second press within `CONFIRM_S`; deleting a saved meeting asks in a box and takes `y`. The list and details are modal so that
 dashboard keys (`x` deletes) don't reach the dictation history. In events mode nothing is asked: the name is
 the summary model's, and an open "which speaker is you" becomes a hint to run `meetings you`.
 

@@ -581,6 +581,27 @@ fn stopping_a_meeting_takes_a_second_press() {
 }
 
 #[test]
+fn discarding_a_meeting_takes_a_second_press() {
+    let mut r = meeting_started();
+    r.sees("shift+x discards");
+    r.press(&["X"]);
+    r.sees("Press shift+x again to discard the meeting");
+    r.press(&["M"]); // something else: starts asking anew
+    r.press(&["X"]);
+    assert_eq!(lock(&r.system.meeting.calls).len(), 1);
+    r.press(&["h", "X"]); // the list has the key too
+    assert_eq!(*lock(&r.system.meeting.calls), ["start default", "discard"]);
+    r.press(&["esc"]);
+    r.sees("discarding the meeting…");
+    r.meeting(State::Finishing, SessionEvent::Discarded);
+    r.meeting(State::Idle, SessionEvent::Exited { code: Some(0), finished: true, detail: String::new() });
+    r.sees("Discarded, nothing was kept");
+    r.sees_not("discarding the meeting…");
+    r.press(&["X"]);
+    r.sees("No meeting is being recorded");
+}
+
+#[test]
 fn a_meeting_that_fails_says_why_once() {
     let mut r = dashboard();
     r.press(&["M"]);

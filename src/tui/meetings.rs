@@ -16,7 +16,7 @@ use super::ui::{
 };
 use super::views::clock;
 use super::widgets::{List, ScrollText};
-use super::{Cx, Message, Screen};
+use super::{Cx, Message, Outcome, Screen};
 use crate::config::Paths;
 use crate::meeting::store::{self, Meeting};
 use crate::meeting::{labels, query};
@@ -83,6 +83,12 @@ impl MeetingsScreen {
         }
     }
 
+    fn delete(&self, cx: &mut Cx) {
+        if let Some(meeting) = self.meetings.get(self.table.selected) {
+            ask_to_delete(meeting, cx);
+        }
+    }
+
     fn details(&self, cx: &mut Cx) {
         if let Some(meeting) = self.meetings.get(self.table.selected) {
             cx.push(MeetingDetails::new(meeting.clone()));
@@ -108,6 +114,10 @@ impl Screen for MeetingsScreen {
                 return self.details(cx);
             } else if is_key(key, "M") {
                 return cx.toggle_meeting();
+            } else if is_key(key, "X") {
+                return cx.discard_meeting();
+            } else if is_key(key, "x") {
+                return self.delete(cx);
             }
         }
         // Enter or a click.
@@ -126,14 +136,89 @@ impl Screen for MeetingsScreen {
         vec![
             binding("esc", "Close"),
             binding("enter", "Details"),
+            binding("x", "Delete"),
             Binding { key: "M", shown: "shift+m", what: "Start/stop meeting" },
         ]
     }
 }
 
+// ---------------------------------------------------------------- deleting
+
+fn ask_to_delete(meeting: &Meeting, cx: &mut Cx) {
+    if store::busy(meeting) {
+        return cx.notify(Severity::Warning, "This meeting is still being recorded or written", 4.0);
+    }
+    cx.push(DeleteMeeting { meeting: meeting.clone(), buttons: vec![] });
+}
+
+/// Asks before a meeting is deleted. Not a second press of the same key: this can't be undone, and
+/// a key held too long must not do it.
+struct DeleteMeeting {
+    meeting: Meeting,
+    buttons: Vec<(Rect, &'static str)>,
+}
+
+impl DeleteMeeting {
+    fn key(&self, key: &KeyEvent, cx: &mut Cx) {
+        if is_key(key, "esc") || is_key(key, "n") || is_key(key, "q") {
+            cx.close();
+        } else if is_key(key, "y") {
+            match store::delete_idle(&self.meeting) {
+                Ok(()) => {
+                    cx.mailbox.send(Message::MeetingsChanged);
+                    cx.notify(Severity::Info, "Deleted the meeting", 3.0);
+                    cx.dismiss(Outcome::MeetingDeleted);
+                }
+                Err(e) => {
+                    cx.notify(Severity::Error, e, 6.0);
+                    cx.close();
+                }
+            }
+        }
+    }
+}
+
+impl Screen for DeleteMeeting {
+    fn draw(&mut self, c: &mut Canvas, area: Rect, cx: &Cx) {
+        let m = &self.meeting;
+        let name = Some(query::display_name(m)).filter(|n| !n.is_empty()).unwrap_or_else(|| "(no name)".into());
+        let mut text = ScrollText::default();
+        text.set(Text::from(vec![
+            Line::from(styled(name, bold())),
+            Line::from(styled(format!("{} · {}", started(m), clock(query::length_s(m))), dim())),
+            Line::default(),
+            Line::from("Its transcript, summary and audio are deleted for good."),
+        ]));
+        let width = area.width.min(64);
+        let height = text.height(width.saturating_sub(4)).saturating_add(4).min(area.height);
+        let inside = modal(c, area, width, height, Line::from("Delete this meeting?"));
+        let [body, _, keys] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(1), Constraint::Length(1)]).areas(inside);
+        text.draw(c, body, false);
+        self.buttons = draw_footer(c, keys, &self.bindings(cx));
+    }
+
+    fn input(&mut self, input: &Input, cx: &mut Cx) {
+        match input {
+            Input::Key(key) => self.key(key, cx),
+            Input::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+                let at = Position::new(mouse.column, mouse.row);
+                if let Some(key) = self.buttons.iter().find(|(a, _)| a.contains(at)).and_then(|(_, k)| parse_key(k)) {
+                    self.key(&key, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn bindings(&self, _cx: &Cx) -> Vec<Binding> {
+        vec![binding("y", "Delete"), binding("esc", "Keep it")]
+    }
+}
+
 // ---------------------------------------------------------------- one meeting
 
-fn keys() -> [Binding; 6] {
+fn keys() -> [Binding; 7] {
     [
         binding("esc", "Close"),
         binding("s", "Name speakers"),
@@ -141,6 +226,7 @@ fn keys() -> [Binding; 6] {
         binding("t", "Open transcript"),
         binding("f", "Show in Finder"),
         binding("y", "Copy summary"),
+        binding("x", "Delete"),
     ]
 }
 
@@ -244,6 +330,8 @@ impl MeetingDetails {
         let is = |name: &str| is_key(key, name);
         if is("esc") || is("v") || is("q") {
             cx.close();
+        } else if is("x") {
+            ask_to_delete(m, cx);
         } else if is("s") {
             self.name_speakers(cx);
         } else if is("o") {
@@ -293,6 +381,12 @@ impl Screen for MeetingDetails {
                 }
             }
             Input::Paste(_) => {}
+        }
+    }
+
+    fn outcome(&mut self, outcome: &Outcome, cx: &mut Cx) {
+        if matches!(outcome, Outcome::MeetingDeleted) {
+            cx.close();
         }
     }
 
@@ -488,6 +582,51 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn deleting_asks_first_and_works_from_the_list_and_the_details() {
+        let mut r = rig(|c| {
+            for (i, name) in ["First", "Second", "Third"].into_iter().enumerate() {
+                meeting(c, name, i as u32, Some(SUMMARY));
+            }
+        });
+        let left = |r: &Rig| store::list_meetings(&r.config.paths).len();
+        r.press(&["h", "x"]);
+        r.sees("Delete this meeting?");
+        r.sees("deleted for good");
+        r.press(&["x", "x", "enter", "space"]); // held, or a habit
+        assert_eq!(left(&r), 3);
+        r.press(&["esc"]);
+        r.sees_not("Delete this meeting?");
+        assert_eq!(left(&r), 3);
+
+        r.press(&["x", "y"]);
+        r.wait_for("Meetings · 2 recorded");
+        r.sees_not("Third");
+        r.press(&["enter", "x"]);
+        r.click("y Delete");
+        r.wait_for("Meetings · 1 recorded"); // the details are closed too
+        r.sees("First");
+        r.sees_not("We agreed on the rent.");
+        assert_eq!(left(&r), 1);
+    }
+
+    #[test]
+    fn a_meeting_in_use_is_not_deleted() {
+        let mut m = None;
+        let mut r = rig(|c| m = Some(meeting(c, "Budget", 0, Some(SUMMARY))));
+        let m = m.unwrap();
+        let held = store::acquire(&m).unwrap().unwrap();
+        r.press(&["h", "x"]);
+        r.sees("still being recorded or written");
+        r.sees_not("Delete this meeting?");
+        drop(held);
+        r.press(&["x"]);
+        let _held = store::acquire(&m).unwrap().unwrap(); // while we were asking
+        r.press(&["y"]);
+        assert!(m.path.exists());
+        r.sees("this meeting is still being recorded");
+    }
+
+    #[test]
     fn details_scroll_and_every_key_can_be_clicked_at_80_columns() {
         let long: String = (0..60).map(|i| format!("- point {i}\n")).collect();
         let mut r = rig(|c| {
@@ -510,7 +649,7 @@ pub(super) mod tests {
         let mut r = rig(|c| {
             meeting(c, "漢字 👨\u{200d}👩\u{200d}👧 a\u{308}", 0, Some("# Äänestys\n\n| a | b |\n|-|-|\n| 漢 | 1 |"));
         });
-        for keys in [["h"], ["enter"]] {
+        for keys in [["h"], ["enter"], ["x"]] {
             r.press(&keys);
             for width in [1, 2, 5, 20, 80] {
                 for height in [1, 2, 3, 6, 24] {

@@ -48,6 +48,8 @@ pub trait System: Send + Sync {
 pub trait MeetingControl {
     fn start(&self, device: Option<&str>) -> bool;
     fn stop(&self);
+    /// End the recording and delete it.
+    fn discard(&self);
     /// Let go: a recording ends, and the meeting is finished without us.
     fn close(&self);
     fn state(&self) -> State;
@@ -60,6 +62,9 @@ impl MeetingControl for MeetingSession {
     }
     fn stop(&self) {
         self.stop();
+    }
+    fn discard(&self) {
+        self.discard();
     }
     fn close(&self) {
         self.close();

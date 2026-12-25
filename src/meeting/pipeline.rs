@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -71,11 +72,17 @@ struct Shared {
     /// One chunk is saved at a time; holds the newest chunk that was submitted. Taken before the
     /// meeting's lock.
     newest: Mutex<i64>,
+    /// The meeting is being discarded: nothing is written any more. Changed and read under the
+    /// meeting's lock.
+    abandoned: AtomicBool,
 }
 
 impl Shared {
     fn run(&self, queue: mpsc::Receiver<i64>) {
         for index in queue {
+            if self.abandoned.load(Ordering::SeqCst) {
+                return;
+            }
             // Never let one chunk kill the worker.
             let failure = match guarded(|| self.process(index)) {
                 Ok(Ok(())) => continue,
@@ -117,6 +124,9 @@ impl Shared {
     /// Record the result in the meeting (and its raw transcript), then in meta.json.
     fn finish(&self, index: i64, outcome: Outcome) -> io::Result<()> {
         let mut meeting = lock(&self.meeting);
+        if self.abandoned.load(Ordering::SeqCst) {
+            return Ok(()); // writing would bring the folder back
+        }
         let mut state = lock(&self.state);
         let line = match outcome {
             Outcome::Failed(error) => {
@@ -176,7 +186,13 @@ impl Pipeline {
             lost: 0,
             error: None,
         };
-        let shared = Arc::new(Shared { meeting, remote, state: Mutex::new(state), newest: Mutex::new(0) });
+        let shared = Arc::new(Shared {
+            meeting,
+            remote,
+            state: Mutex::new(state),
+            newest: Mutex::new(0),
+            abandoned: AtomicBool::new(false),
+        });
         let (sender, receiver) = mpsc::channel();
         let worker = shared.clone();
         let spawned =
@@ -198,6 +214,9 @@ impl Pipeline {
         let Some(queue) = lock(&self.queue).clone() else { return Err("pipeline is closed".into()) };
         let saved = {
             let mut newest = lock(&self.shared.newest);
+            if self.shared.abandoned.load(Ordering::SeqCst) {
+                return Err("pipeline is closed".into());
+            }
             *newest = (*newest).max(chunk.index);
             store::save_chunk(&self.shared.meeting, &chunk, ChunkStatus::Pending) // encode and IO outside the meeting's lock
         };
@@ -219,7 +238,7 @@ impl Pipeline {
     pub fn checkpoint(&self, chunk: Chunk) {
         let saved = {
             let newest = lock(&self.shared.newest);
-            if chunk.index <= *newest {
+            if chunk.index <= *newest || self.shared.abandoned.load(Ordering::SeqCst) {
                 return;
             }
             store::save_chunk(&self.shared.meeting, &chunk, ChunkStatus::Open)
@@ -245,6 +264,15 @@ impl Pipeline {
         if let Some(handle) = worker.take() {
             let _ = handle.join();
         }
+    }
+
+    /// Give up on everything without waiting for the request that is under way; once this returns
+    /// nothing touches the meeting's folder any more, so it can be deleted.
+    pub fn abandon(&self) {
+        lock(&self.queue).take();
+        let _saving = lock(&self.shared.newest);
+        let _finishing = lock(&self.shared.meeting);
+        self.shared.abandoned.store(true, Ordering::SeqCst);
     }
 
     pub fn status(&self) -> Status {
@@ -367,6 +395,36 @@ mod tests {
         assert_eq!(p.submit(chunk(1, 0.0)), Err("pipeline is closed".to_string()));
         p.retry(1); // nobody is left to work on it, and that is not an error
         assert!(reload(&meeting).chunks.is_empty());
+    }
+
+    #[test]
+    fn a_late_answer_does_not_bring_an_abandoned_meeting_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let meeting = shared(&dir);
+        for index in [1, 2] {
+            put_part(&meeting, index, Some(b"fLaC"));
+        }
+        let (asked, was_asked) = mpsc::channel();
+        let (answer, may_answer) = mpsc::channel::<()>();
+        let may_answer = Mutex::new(may_answer);
+        let remote = stt(move |_, _| {
+            asked.send(()).unwrap();
+            let _ = may_answer.lock().unwrap().recv();
+            Ok(Diarized { segments: vec![seg(0.0, 1.0, 0, "late")], ..Diarized::default() })
+        });
+        let p = Pipeline::new(meeting.clone(), remote.clone(), request());
+        p.retry(1);
+        p.retry(2);
+        was_asked.recv().unwrap();
+        p.abandon(); // does not wait for the answer
+        let path = lock(&meeting).path.clone();
+        fs::remove_dir_all(&path).unwrap();
+        drop(answer);
+        p.checkpoint(chunk(3, 0.0));
+        assert!(p.submit(chunk(3, 0.0)).is_err());
+        p.join();
+        assert!(!path.exists());
+        assert_eq!(remote.seen.lock().unwrap().len(), 1, "what was queued is not sent");
     }
 
     #[test]

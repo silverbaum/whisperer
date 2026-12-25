@@ -161,14 +161,25 @@ impl MeetingBar {
         };
         spans.extend(self.status.meter.spans(RED));
         spans.push(Span::raw(" "));
-        let keys = "  shift+m stops";
+        // Discarding matters most right after an accidental start; later the transcript needs the room.
+        let quiet = [&self.warning, &self.excerpt].iter().all(|t| t.as_deref().unwrap_or("").is_empty());
+        let both = quiet || width >= 110;
+        let keys = if both { "  shift+m stops · shift+x discards" } else { "  shift+m stops" };
         let used: usize = spans.iter().map(Span::width).sum::<usize>() + keys.width();
         let (text, style) = match (&self.warning, &self.excerpt) {
             (Some(w), _) if !w.is_empty() => (w.as_str(), Style::new().fg(Color::Yellow)),
             (_, Some(e)) if !e.is_empty() => (e.as_str(), Style::new()),
             _ => ("transcript follows in minutes · FaceTime: only your side", dim()),
         };
-        spans.push(styled(tail(text, width.saturating_sub(used)), style));
+        let room = width.saturating_sub(used);
+        // Half of the hint says nothing.
+        let text = match quiet {
+            true => {
+                [text, "FaceTime: only your side"].into_iter().find(|t| t.width() <= room).unwrap_or("").to_string()
+            }
+            false => tail(text, room),
+        };
+        spans.push(styled(text, style));
         spans.push(styled(keys, dim()));
         Some(Line::from(spans))
     }
@@ -222,7 +233,11 @@ mod tests {
         let mut bar = MeetingBar::new();
         assert!(bar.line(80).is_none());
         bar.recording();
-        assert!(bar.line(120).unwrap().to_string().contains("transcript follows in minutes"));
+        assert!(bar.line(140).unwrap().to_string().contains("transcript follows in minutes"));
+        assert!(
+            bar.line(110).unwrap().to_string().ends_with("FaceTime: only your side  shift+m stops · shift+x discards")
+        );
+        assert!(bar.line(80).unwrap().to_string().ends_with("│   shift+m stops · shift+x discards"));
         bar.excerpt = Some("we agreed on Friday".into());
         assert!(bar.line(80).unwrap().to_string().ends_with("we agreed on Friday  shift+m stops"));
         bar.warning = Some("the microphone is silent".into());

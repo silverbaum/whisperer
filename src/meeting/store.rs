@@ -517,6 +517,20 @@ pub fn delete(meeting: &Meeting) -> io::Result<()> {
     std::fs::remove_dir_all(&meeting.path)
 }
 
+/// Delete the meeting unless it is being recorded or worked on; one that is already gone is fine.
+/// Err is a message for the user.
+pub fn delete_idle(meeting: &Meeting) -> Result<(), String> {
+    let deleted = match acquire(meeting) {
+        Ok(None) => return Err("this meeting is still being recorded or written".into()),
+        Ok(Some(_held)) => delete(meeting),
+        Err(e) => Err(e),
+    };
+    match deleted {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(format!("could not delete the meeting: {e}")),
+        _ => Ok(()),
+    }
+}
+
 // ---------------------------------------------------------------- locks
 
 /// Whether another process holds the lock file. A probe only reads: it must not create the file.

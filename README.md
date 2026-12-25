@@ -80,7 +80,8 @@ The keys are listed on screen; the main ones:
 | `k` | key terms: names and jargon to spell exactly |
 | `d` | microphone |
 | `M` (shift+m) | record a meeting; twice to stop (macOS 15+, see [Meetings](#more)) |
-| `h` | meetings: list, details and summary; in the details `s` names the speakers, `o` / `t` opens the summary / transcript, `f` shows it in Finder |
+| `X` (shift+x) | twice: discard the meeting being recorded; nothing is kept |
+| `h` | meetings: list, details and summary; in the details `s` names the speakers, `o` / `t` opens the summary / transcript, `f` shows it in Finder; `x` deletes a meeting after asking |
 | `s` | settings: language, hotkey, hold-to-talk, cleanup instructions, recording limit, meetings… |
 | `/` | filter history |
 | `v` / `enter` | show (with `c` to re-clean) / copy the selected dictation |

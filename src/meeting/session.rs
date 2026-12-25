@@ -4,8 +4,8 @@
 //! JSON object per line (see `Runner` in cli.rs). This side only starts it, follows the events and
 //! asks it to stop. No UI code here, so another front end can use it too.
 //!
-//! The child's stdin is a lifeline: "stop" ends the recording, and so does the pipe closing, so the
-//! meeting is finished in the background even if the front end is killed.
+//! The child's stdin is a lifeline: "stop" ends the recording, "discard" also deletes it, and the
+//! pipe closing is like "stop", so the meeting is finished in the background even if the front end is killed.
 
 use std::io::{self, BufRead, BufReader, PipeReader, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -40,6 +40,8 @@ pub enum SessionEvent {
         /// Nobody has said which speaker is the user, and someone was on the microphone.
         you_open: bool,
     },
+    /// The recording was thrown away, as asked.
+    Discarded,
     /// The very last event, always sent. `detail`: the child's last words when it failed.
     Exited {
         code: Option<i32>,
@@ -158,12 +160,21 @@ impl MeetingSession {
 
     /// End the recording; the child then writes the transcript and the summary.
     pub fn stop(&self) {
+        self.end(b"stop\n");
+    }
+
+    /// End the recording and delete it, without a transcript or a summary.
+    pub fn discard(&self) {
+        self.end(b"discard\n");
+    }
+
+    fn end(&self, how: &[u8]) {
         let mut inner = lock(&self.shared.inner);
         if matches!(inner.state, State::Starting | State::Recording) {
             inner.state = State::Finishing;
             if let Some(stdin) = &mut inner.stdin {
                 // Fails if the child is already gone; "exited" is on its way.
-                let _ = stdin.write_all(b"stop\n");
+                let _ = stdin.write_all(how);
             }
         }
     }
@@ -227,6 +238,10 @@ impl Shared {
                     "finishing" => {
                         (inner.state, inner.level) = (State::Finishing, 0.0);
                         Some(SessionEvent::Finishing)
+                    }
+                    "discarded" => {
+                        finished = true;
+                        Some(SessionEvent::Discarded)
                     }
                     "finished" => {
                         finished = true;
@@ -348,6 +363,19 @@ echo '{"event": "finished", "id": "x", "name": "Sync", "you_open": true}'
         assert!(rig.session.start(None));
         rig.session.stop();
         assert!(rig.exited().1);
+    }
+
+    #[test]
+    fn discarding_is_not_a_failure() {
+        let script =
+            r#"echo '{"event": "started"}'; read -r line; [ "$line" = discard ] && echo '{"event": "discarded"}'"#;
+        let rig = Rig::script(script, Path::new(""));
+        rig.session.start(None);
+        rig.until(|e| *e == SessionEvent::Started);
+        rig.session.discard();
+        rig.session.stop(); // too late
+        rig.until(|e| *e == SessionEvent::Discarded);
+        assert_eq!(rig.exited(), (Some(0), true, String::new()));
     }
 
     #[test]

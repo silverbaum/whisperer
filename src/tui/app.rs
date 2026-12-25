@@ -58,6 +58,7 @@ const WRITING: &str = "writing the meeting's transcript and summary…";
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirm {
     StopMeeting,
+    DiscardMeeting,
     Quit,
 }
 
@@ -311,6 +312,7 @@ impl App {
                     }
                     Command::Notify(toast) => self.toasts.push(toast),
                     Command::ToggleMeeting => self.dashboard.toggle_meeting(&mut self.cx),
+                    Command::DiscardMeeting => self.dashboard.discard_meeting(&mut self.cx),
                     Command::Edit(path) => self.edit = Some(path),
                 }
             }
@@ -771,6 +773,25 @@ impl Dashboard {
         }
     }
 
+    /// Throw away the meeting being recorded.
+    fn discard_meeting(&mut self, cx: &mut Cx) {
+        match self.meeting_state() {
+            State::Idle => cx.notify(Severity::Info, "No meeting is being recorded; h lists the saved ones", 3.0),
+            State::Finishing => {
+                cx.notify(Severity::Info, "The meeting is being written; then you can delete it: h, x", 4.0);
+            }
+            State::Starting | State::Recording => {
+                let ask = "Press shift+x again to discard the meeting, audio included";
+                if self.again(Confirm::DiscardMeeting, ask, cx) {
+                    if let Some(meeting) = &self.meeting {
+                        meeting.discard();
+                    }
+                    self.bar.status.working("discarding the meeting…", true);
+                }
+            }
+        }
+    }
+
     fn meeting_event(&mut self, event: &SessionEvent, cx: &mut Cx) {
         match event {
             // Not if it was stopped meanwhile.
@@ -784,6 +805,7 @@ impl Dashboard {
                 self.meeting_note.clone_from(text);
                 cx.notify_titled("Meeting", Severity::Info, text, 8.0);
             }
+            SessionEvent::Discarded => cx.notify_titled("Meeting", Severity::Info, "Discarded, nothing was kept", 4.0),
             SessionEvent::Finished { name, you_open } => {
                 let more = if *you_open { " To name the speakers: h, enter, s." } else { "" };
                 let seconds = if *you_open { 15.0 } else { 6.0 };
@@ -878,6 +900,8 @@ impl Dashboard {
             cx.push(screen);
         } else if is("M") {
             self.toggle_meeting(cx);
+        } else if is("X") {
+            self.discard_meeting(cx);
         } else if is("h") {
             let screen = MeetingsScreen::new(cx);
             cx.push(screen);
@@ -959,6 +983,7 @@ impl Dashboard {
     /// Apply what a screen was dismissed with.
     fn apply(&mut self, outcome: Outcome, cx: &mut Cx) {
         match outcome {
+            Outcome::MeetingDeleted => {} // the list hears of it by message
             Outcome::Model(Pick::Transcription, Some(model)) => {
                 if model != cx.settings().model {
                     lock(&cx.settings).model.clone_from(&model);

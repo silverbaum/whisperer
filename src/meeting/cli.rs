@@ -177,6 +177,8 @@ struct Control {
 #[derive(Default)]
 struct Asked {
     stop: bool,
+    /// Stop, and delete what was recorded.
+    discard: bool,
     terminated: bool,
     /// Waiting for the user to type an answer.
     prompting: bool,
@@ -230,6 +232,19 @@ impl Control {
     fn stop(&self) {
         lock(&self.asked).stop = true;
         self.woken.notify_all();
+    }
+
+    /// Stop and keep nothing; too late once the recording was told to stop.
+    fn discard(&self) {
+        let mut asked = lock(&self.asked);
+        asked.discard |= !asked.stop;
+        asked.stop = true;
+        drop(asked);
+        self.woken.notify_all();
+    }
+
+    fn discarded(&self) -> bool {
+        lock(&self.asked).discard
     }
 
     /// The terminal or front end is gone: finish without it.
@@ -338,13 +353,16 @@ fn detach_std() {
     }
 }
 
-/// "stop" on the lifeline ends the recording; its end means the front end is gone.
+/// "stop" on the lifeline ends the recording, "discard" also deletes it; its end means the front end is gone.
 fn follow_lifeline(mut input: impl Read, control: &Control) -> Act {
     let mut data = [0; 64];
     loop {
         match input.read(&mut data) {
             Ok(n) if n > 0 => {
-                if data[..n].windows(4).any(|w| w == b"stop") {
+                let says = |word: &[u8]| data[..n].windows(word.len()).any(|w| w == word);
+                if says(b"discard") {
+                    control.discard();
+                } else if says(b"stop") {
                     control.stop();
                 }
             }
@@ -1511,6 +1529,10 @@ impl<'a> Runner<'a> {
     /// Record until told to stop, then finalize. The meeting is None if none was kept.
     fn record(&mut self, title: Option<&str>, cfg: &Settings, device: Option<&str>) -> (i32, Option<Meeting>) {
         // Ctrl-C during the checks: no meeting folder yet.
+        if self.control.discarded() {
+            self.console.event(json!({"event": "discarded"}));
+            return (0, None);
+        }
         if self.control.stopped() {
             self.say("stopped before recording started");
             return (1, None);
@@ -1638,6 +1660,21 @@ impl<'a> Runner<'a> {
         });
         if let Err(e) = watched {
             self.say(&format!("warning: panic: {e}; finishing with what was recorded"));
+        }
+        if self.control.discarded() {
+            lock(&self.control.salvage).take();
+            if let Err(e) = guarded(|| capture.stop()) {
+                self.say(&format!("warning: panic: {e}"));
+            }
+            pipe.abandon();
+            play(Sound::Stop);
+            *lock(&self.control.meeting) = None;
+            if let Err(e) = store::delete(&meeting) {
+                self.say(&format!("could not delete the discarded meeting: {e}"));
+                return (1, None);
+            }
+            self.console.event(json!({"event": "discarded"}));
+            return (0, None);
         }
         self.console.event(json!({"event": "finishing"}));
         // A failing step must not skip the rest: keep what was recorded. The end is noted before the
@@ -2449,6 +2486,39 @@ mod tests {
             assert_eq!(followed.join().unwrap(), Act::Detach);
         });
         assert!(control.gone());
+    }
+
+    #[test]
+    fn a_discarded_recording_leaves_nothing_and_costs_no_summary() {
+        let rig = Rig::new();
+        let fake = Arc::new(Fake::default());
+        let script: Script = Box::new(|control| {
+            control.discard();
+            Health::default()
+        });
+        assert_eq!(rig.runner_with(fake.clone(), true, script).start(None, None), 0);
+        assert!(rig.all().is_empty());
+        assert_eq!(std::fs::read_dir(rig.config.paths.meetings_dir()).unwrap().count(), 0);
+        assert!(lock(&fake.chunks).is_empty() && lock(&fake.chats).is_empty());
+        let text = rig.text();
+        assert!(text.contains(r#""discarded""#) && !text.contains("finish"), "{text}");
+        assert_eq!(*lock(&rig.played), [Sound::Start, Sound::Stop]);
+
+        // Told before there was a recording.
+        rig.take();
+        assert_eq!(rig.runner_with(fake, true, stop_at_once()).start(None, None), 0);
+        assert_eq!(rig.take(), [r#"{"event":"discarded"}"#]);
+    }
+
+    #[test]
+    fn a_discard_after_stop_is_too_late() {
+        let control = Control::default();
+        follow_lifeline(&b"stop\n"[..], &control);
+        follow_lifeline(&b"discard\n"[..], &control);
+        assert!(control.stopped() && !control.discarded());
+        let control = Control::default();
+        follow_lifeline(&b"discard\n"[..], &control);
+        assert!(control.stopped() && control.discarded(), "also when the front end is gone right after");
     }
 
     // ------------------------------------------------------------ finalize

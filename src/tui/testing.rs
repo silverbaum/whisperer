@@ -48,6 +48,10 @@ impl MeetingControl for Arc<FakeMeeting> {
         lock(&self.calls).push("stop".into());
         *lock(&self.state) = State::Finishing;
     }
+    fn discard(&self) {
+        lock(&self.calls).push("discard".into());
+        *lock(&self.state) = State::Finishing;
+    }
     fn close(&self) {
         lock(&self.calls).push("close".into());
     }
