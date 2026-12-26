@@ -202,14 +202,43 @@ impl Drop for Stream {
     }
 }
 
+struct StreamState<S = Stream> {
+    stream: Option<S>,
+    abandoned: bool,
+}
+
+impl<S> Default for StreamState<S> {
+    fn default() -> Self {
+        StreamState { stream: None, abandoned: false }
+    }
+}
+
+impl<S> StreamState<S> {
+    fn install(&mut self, stream: S) -> Result<(), S> {
+        if self.abandoned {
+            return Err(stream);
+        }
+        self.stream = Some(stream);
+        Ok(())
+    }
+
+    fn take(&mut self) -> Option<S> {
+        self.stream.take()
+    }
+
+    fn abandon(&mut self) -> Option<S> {
+        self.abandoned = true;
+        self.stream.take()
+    }
+}
+
 /// `start` and `stop` may hang inside CoreAudio, so no lock is held across them and a stream being
 /// started or stopped lives on the calling thread's stack: if that thread never returns, the
 /// callback's data is never freed under CoreAudio's feet.
 #[derive(Default)]
 pub struct Recorder {
-    stream: Mutex<Option<Stream>>,
+    state: Mutex<StreamState>,
     capture: Mutex<Arc<Capture>>,
-    abandoned: AtomicBool,
 }
 
 impl Recorder {
@@ -220,27 +249,35 @@ impl Recorder {
 
 impl Mic for Recorder {
     fn start(&self, device: Option<&InputDevice>) -> Result<(), String> {
-        if self.recording() {
-            return Ok(());
+        {
+            let state = lock(&self.state);
+            if state.stream.is_some() {
+                return Ok(());
+            }
+            if state.abandoned {
+                return Err("the microphone took too long to start".into());
+            }
         }
-        let capture = Arc::new(Capture::default());
-        *lock(&self.capture) = capture.clone();
         let uid = match device {
             Some(d) if d.uid.is_empty() => return Err(format!("input device {} is no longer available", d.name)),
             d => d.map(|d| d.uid.as_str()),
         };
+        let capture = Arc::new(Capture::default());
+        *lock(&self.capture) = capture.clone();
         let stream = Stream::open(uid, capture)?;
         stream.start()?;
-        if self.abandoned.load(Ordering::Acquire) {
-            return Err("the microphone took too long to start".into()); // don't leave it open
+        let installed = lock(&self.state).install(stream);
+        if let Err(stream) = installed {
+            // Drop outside the lock: disposing the AudioQueue may take time.
+            drop(stream);
+            return Err("the microphone took too long to start".into());
         }
-        *lock(&self.stream) = Some(stream); // only now does recording() turn true
         Ok(())
     }
 
     fn stop(&self) -> Result<(Vec<u8>, f64), String> {
         // Forget the stream first: a broken one must not leave the recorder "recording".
-        let Some(stream) = lock(&self.stream).take() else { return Ok((vec![], 0.0)) };
+        let Some(stream) = lock(&self.state).take() else { return Ok((vec![], 0.0)) };
         stream.stop()?;
         let capture = stream.capture.clone();
         drop(stream);
@@ -249,7 +286,7 @@ impl Mic for Recorder {
     }
 
     fn recording(&self) -> bool {
-        lock(&self.stream).is_some()
+        lock(&self.state).stream.is_some()
     }
 
     fn level(&self) -> f32 {
@@ -261,9 +298,9 @@ impl Mic for Recorder {
     }
 
     fn abandon(&self) {
-        self.abandoned.store(true, Ordering::Release);
         // Left untouched and never freed: stopping or disposing it would hang the caller too.
-        std::mem::forget(lock(&self.stream).take());
+        let stream = lock(&self.state).abandon();
+        std::mem::forget(stream);
     }
 }
 
@@ -288,5 +325,75 @@ mod tests {
         assert_eq!(c.peak.load(Ordering::Relaxed), 32768);
         assert_eq!(f32::from_bits(c.level.load(Ordering::Relaxed)), 0.25, "the loudness of the latest block");
         assert_eq!(*lock(&c.samples), [0, 0, 0, 0, i16::MIN, 16384, -8192, 8192]);
+    }
+
+    #[test]
+    fn coreaudio_abi_layouts_match_headers() {
+        assert_eq!(std::mem::size_of::<Format>(), 40);
+        assert_eq!(std::mem::offset_of!(Format, sample_rate), 0);
+        assert_eq!(std::mem::offset_of!(Format, format_id), 8);
+        assert_eq!(std::mem::offset_of!(Format, flags), 12);
+        assert_eq!(std::mem::offset_of!(Format, bytes_per_packet), 16);
+        assert_eq!(std::mem::offset_of!(Format, frames_per_packet), 20);
+        assert_eq!(std::mem::offset_of!(Format, bytes_per_frame), 24);
+        assert_eq!(std::mem::offset_of!(Format, channels), 28);
+        assert_eq!(std::mem::offset_of!(Format, bits_per_channel), 32);
+        assert_eq!(std::mem::offset_of!(Format, reserved), 36);
+
+        assert_eq!(std::mem::offset_of!(Buffer, capacity), 0);
+        assert_eq!(std::mem::offset_of!(Buffer, data), std::mem::size_of::<*mut c_void>());
+        assert_eq!(std::mem::offset_of!(Buffer, size), 2 * std::mem::size_of::<*mut c_void>());
+    }
+
+    #[test]
+    fn idle_recorder_defaults_and_validation() {
+        let rec = Recorder::new();
+        assert!(!rec.recording());
+        assert_eq!(rec.level(), 0.0);
+        assert_eq!(rec.peak(), 0);
+        assert_eq!(rec.stop().unwrap(), (vec![], 0.0));
+
+        let missing = InputDevice { id: 1, name: "Headset".into(), channels: 1, is_default: false, uid: String::new() };
+        let err = rec.start(Some(&missing)).unwrap_err();
+        assert!(err.contains("Headset") && err.contains("no longer available"), "{err}");
+        assert!(!rec.recording());
+
+        rec.abandon();
+        let err = rec.start(None).unwrap_err();
+        assert!(err.contains("took too long to start"), "{err}");
+        assert!(!rec.recording());
+    }
+
+    #[test]
+    fn stream_state_prevents_install_after_abandon() {
+        struct FakeStream(Arc<AtomicBool>);
+        impl Drop for FakeStream {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        // Normal install + take drops cleanly.
+        let mut state = StreamState::<FakeStream>::default();
+        let dropped = Arc::new(AtomicBool::new(false));
+        assert!(state.install(FakeStream(dropped.clone())).is_ok());
+        assert!(state.stream.is_some());
+        drop(state.take());
+        assert!(dropped.load(Ordering::Acquire));
+        assert!(state.stream.is_none());
+
+        // Abandon while active takes the stream so the caller can forget it without dropping.
+        let active_dropped = Arc::new(AtomicBool::new(false));
+        assert!(state.install(FakeStream(active_dropped.clone())).is_ok());
+        std::mem::forget(state.abandon());
+        assert!(!active_dropped.load(Ordering::Acquire), "abandoned live stream must be leaked, not disposed");
+        assert!(state.stream.is_none());
+
+        // Racing start finishing after abandon must reject and drop the newly opened stream.
+        let late_dropped = Arc::new(AtomicBool::new(false));
+        let err = state.install(FakeStream(late_dropped.clone())).expect_err("install after abandon must fail");
+        drop(err);
+        assert!(late_dropped.load(Ordering::Acquire), "late stream must be disposed outside the lock");
+        assert!(state.stream.is_none());
     }
 }

@@ -109,15 +109,33 @@ const MEDIA: [(&str, u16); 7] = [
     ("media_eject", 14),
 ];
 
-/// The modifier a key code belongs to.
-fn modifier_of(code: u16) -> Option<Modifier> {
+/// The modifier a key code belongs to, and its macOS device-dependent left/right flag masks
+/// (`NX_DEVICE*KEYMASK` from `IOLLEvent.h`: `(this_side, both_sides)`).
+fn modifier_info(code: u16) -> Option<(Modifier, u64, u64)> {
+    const LCTL: u64 = 0x0001;
+    const LSHIFT: u64 = 0x0002;
+    const RSHIFT: u64 = 0x0004;
+    const LCMD: u64 = 0x0008;
+    const RCMD: u64 = 0x0010;
+    const LALT: u64 = 0x0020;
+    const RALT: u64 = 0x0040;
+    const RCTL: u64 = 0x2000;
     Some(match code {
-        0x38 | 0x3C => Modifier::Shift,
-        0x3B | 0x3E => Modifier::Ctrl,
-        0x3A | 0x3D => Modifier::Alt,
-        0x37 | 0x36 => Modifier::Cmd,
+        0x38 => (Modifier::Shift, LSHIFT, LSHIFT | RSHIFT),
+        0x3C => (Modifier::Shift, RSHIFT, LSHIFT | RSHIFT),
+        0x3B => (Modifier::Ctrl, LCTL, LCTL | RCTL),
+        0x3E => (Modifier::Ctrl, RCTL, LCTL | RCTL),
+        0x3A => (Modifier::Alt, LALT, LALT | RALT),
+        0x3D => (Modifier::Alt, RALT, LALT | RALT),
+        0x37 => (Modifier::Cmd, LCMD, LCMD | RCMD),
+        0x36 => (Modifier::Cmd, RCMD, LCMD | RCMD),
         _ => return None,
     })
+}
+
+/// The modifier a key code belongs to.
+fn modifier_of(code: u16) -> Option<Modifier> {
+    modifier_info(code).map(|(m, _, _)| m)
 }
 
 /// A parsed combination such as `<cmd>+<shift>+<space>`, `<ctrl>+d` or `<f13>`.
@@ -162,6 +180,10 @@ impl Combo {
             }
         }
         Ok(combo)
+    }
+
+    fn needs_char(&self) -> bool {
+        self.keys.iter().any(|k| matches!(k, Key::Char(_)))
     }
 }
 
@@ -259,6 +281,8 @@ struct Tap {
     on_deactivate: Option<Callback>,
     /// Set once created, so the callback can switch it back on.
     port: Mutex<Option<Port>>,
+    stop: Arc<AtomicBool>,
+    needs_char: bool,
 }
 
 struct Port(CFRetained<CFMachPort>);
@@ -274,6 +298,7 @@ struct TapListener {
     run_loop: Option<Loop>,
     running: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Listener for TapListener {
@@ -281,10 +306,22 @@ impl Listener for TapListener {
         self.stop.store(true, Ordering::Release);
         if let Some(l) = &self.run_loop {
             l.0.stop();
+            let handle = lock(&self.thread).take();
+            if let Some(handle) = handle
+                && handle.thread().id() != std::thread::current().id()
+            {
+                let _ = handle.join();
+            }
         }
     }
     fn alive(&self) -> bool {
         self.running.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for TapListener {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -293,27 +330,36 @@ impl Listener for TapListener {
 /// thread and must return at once. Err when the combination can't be parsed; without permission
 /// the listener is returned dead (`alive()` is false).
 pub fn listen(spec: &str, on_activate: Callback, on_deactivate: Option<Callback>) -> Result<Box<dyn Listener>, String> {
-    let matcher = Mutex::new(Matcher::new(Combo::parse(spec)?));
-    let tap = Tap { matcher, on_activate, on_deactivate, port: Mutex::new(None) };
+    let combo = Combo::parse(spec)?;
+    let needs_char = combo.needs_char();
     let (stop, running) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let tap = Tap {
+        matcher: Mutex::new(Matcher::new(combo)),
+        on_activate,
+        on_deactivate,
+        port: Mutex::new(None),
+        stop: stop.clone(),
+        needs_char,
+    };
     let (ready, started) = mpsc::channel();
-    let (stop_flag, running_flag) = (stop.clone(), running.clone());
+    let running_flag = running.clone();
     let thread = move || {
-        run_tap(Box::new(tap), &stop_flag, |run_loop| {
+        run_tap(Box::new(tap), |run_loop| {
             running_flag.store(true, Ordering::Release);
             let _ = ready.send(Loop(run_loop));
         });
         running_flag.store(false, Ordering::Release);
     };
-    std::thread::Builder::new().name("whisperer-hotkey".into()).spawn(thread).map_err(|e| e.to_string())?;
+    let handle =
+        std::thread::Builder::new().name("whisperer-hotkey".into()).spawn(thread).map_err(|e| e.to_string())?;
     // The channel closes without a run loop when there is no permission.
     let run_loop = started.recv_timeout(Duration::from_secs(5)).ok();
-    Ok(Box::new(TapListener { run_loop, running, stop }))
+    Ok(Box::new(TapListener { run_loop, running, stop, thread: Mutex::new(Some(handle)) }))
 }
 
 // The tap's callback holds a pointer to the box's content.
 #[allow(clippy::boxed_local)]
-fn run_tap(tap: Box<Tap>, stop: &AtomicBool, ready: impl FnOnce(CFRetained<CFRunLoop>)) {
+fn run_tap(tap: Box<Tap>, ready: impl FnOnce(CFRetained<CFRunLoop>)) {
     let bit = |t: u32| 1u64 << t;
     let events = bit(CGEventType::KeyDown.0)
         | bit(CGEventType::KeyUp.0)
@@ -337,7 +383,7 @@ fn run_tap(tap: Box<Tap>, stop: &AtomicBool, ready: impl FnOnce(CFRetained<CFRun
     CGEvent::tap_enable(&port, true);
     *lock(&tap.port) = Some(Port(port.clone()));
     ready(run_loop);
-    while !stop.load(Ordering::Acquire) {
+    while !tap.stop.load(Ordering::Acquire) {
         CFRunLoop::run_in_mode(mode, 1.0, false);
     }
     CGEvent::tap_enable(&port, false);
@@ -351,6 +397,9 @@ unsafe extern "C-unwind" fn on_event(
     user: *mut c_void,
 ) -> *mut CGEvent {
     let tap = unsafe { &*(user as *const Tap) };
+    if tap.stop.load(Ordering::Acquire) {
+        return event.as_ptr();
+    }
     if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
         // macOS switches off a tap it thinks is slow; without this the hotkey would stay dead.
         if let Some(port) = &*lock(&tap.port) {
@@ -361,7 +410,7 @@ unsafe extern "C-unwind" fn on_event(
     // One bad key press must not kill the hotkey, nor unwind into CoreGraphics.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         objc2::rc::autoreleasepool(|_| {
-            for event in translate(kind, unsafe { event.as_ref() }) {
+            for event in translate(kind, unsafe { event.as_ref() }, tap.needs_char) {
                 let fired = lock(&tap.matcher).handle(event);
                 for f in fired {
                     match f {
@@ -379,7 +428,7 @@ unsafe extern "C-unwind" fn on_event(
     event.as_ptr()
 }
 
-fn translate(kind: CGEventType, event: &CGEvent) -> Vec<KeyEvent> {
+fn translate(kind: CGEventType, event: &CGEvent, needs_char: bool) -> Vec<KeyEvent> {
     let flags = CGEvent::flags(Some(event));
     let held: BTreeSet<Modifier> = MODIFIER_FLAGS.iter().filter(|(_, f)| flags.contains(*f)).map(|(m, _)| *m).collect();
     let key_event = |press, keys| KeyEvent { press, keys, held: held.clone() };
@@ -396,13 +445,22 @@ fn translate(kind: CGEventType, event: &CGEvent) -> Vec<KeyEvent> {
             // There is only one event when it is toggled.
             return vec![key_event(true, vec![Key::Code(code)]), key_event(false, vec![Key::Code(code)])];
         }
-        let Some(m) = modifier_of(code) else { return vec![] };
-        return vec![key_event(held.contains(&m), vec![Key::Modifier(m), Key::Code(code)])];
+        let Some((m, side_mask, pair_mask)) = modifier_info(code) else { return vec![] };
+        // Use macOS device-side flag bits when present so releasing one side while the opposite
+        // side is still held is reported as a release of that side's key code, without claiming
+        // that the generic modifier itself was released.
+        let press = if flags.0 & pair_mask != 0 { flags.0 & side_mask != 0 } else { held.contains(&m) };
+        let keys =
+            if !press && held.contains(&m) { vec![Key::Code(code)] } else { vec![Key::Modifier(m), Key::Code(code)] };
+        return vec![key_event(press, keys)];
     }
-    // What the key types with the modifiers held, and without: ⌥D types "∂" and ⌃D a control
-    // character, but both are "d" with a modifier.
-    let characters = [typed(event), unmodified(code)].into_iter().flatten().map(|t| Key::Char(t.to_lowercase()));
-    vec![key_event(kind == CGEventType::KeyDown, std::iter::once(Key::Code(code)).chain(characters).collect())]
+    let mut keys = vec![Key::Code(code)];
+    if needs_char {
+        // What the key types with the modifiers held, and without: ⌥D types "∂" and ⌃D a control
+        // character, but both are "d" with a modifier.
+        keys.extend([typed(event), unmodified(code)].into_iter().flatten().map(|t| Key::Char(t.to_lowercase())));
+    }
+    vec![key_event(kind == CGEventType::KeyDown, keys)]
 }
 
 /// The characters a keyboard event types, in the user's layout.
@@ -513,14 +571,130 @@ mod tests {
         CGEvent::set_flags(Some(&event), CGEventFlags::MaskAlternate);
         let text: Vec<u16> = "Å".encode_utf16().collect();
         unsafe { CGEvent::keyboard_set_unicode_string(Some(&event), 1, text.as_ptr()) };
-        let [event] = translate(CGEventType::KeyDown, &event).try_into().ok().unwrap();
+        let [event] = translate(CGEventType::KeyDown, &event, true).try_into().ok().unwrap();
         assert!(event.press && event.held == BTreeSet::from([Alt]));
         assert_eq!(event.keys[..2], [Key::Code(0x02), Key::Char("å".into())]);
 
         let event = CGEvent::new_keyboard_event(None, 0x36, true).unwrap();
         CGEvent::set_flags(Some(&event), CGEventFlags::MaskCommand);
-        let [event] = translate(CGEventType::FlagsChanged, &event).try_into().ok().unwrap();
+        let [event] = translate(CGEventType::FlagsChanged, &event, true).try_into().ok().unwrap();
         assert!(event.press);
         assert_eq!(event.keys, [Key::Modifier(Cmd), Key::Code(0x36)]);
+    }
+
+    #[test]
+    fn releasing_one_side_of_a_modifier_while_the_other_is_held_emits_release() {
+        let cases = [
+            (0x36, CGEventFlags::MaskCommand.0, 0x0010, 0x0008, "<cmd_r>"),
+            (0x37, CGEventFlags::MaskCommand.0, 0x0008, 0x0010, "<cmd_l>"),
+            (0x3C, CGEventFlags::MaskShift.0, 0x0004, 0x0002, "<shift_r>"),
+            (0x38, CGEventFlags::MaskShift.0, 0x0002, 0x0004, "<shift_l>"),
+            (0x3D, CGEventFlags::MaskAlternate.0, 0x0040, 0x0020, "<alt_r>"),
+            (0x3A, CGEventFlags::MaskAlternate.0, 0x0020, 0x0040, "<alt_l>"),
+            (0x3E, CGEventFlags::MaskControl.0, 0x2000, 0x0001, "<ctrl_r>"),
+            (0x3B, CGEventFlags::MaskControl.0, 0x0001, 0x2000, "<ctrl_l>"),
+        ];
+        for (code, general, this_side, other_side, spec) in cases {
+            let mut m = matcher(spec);
+            // Press target side while opposite side is already held.
+            let down = CGEvent::new_keyboard_event(None, code, true).unwrap();
+            CGEvent::set_flags(Some(&down), CGEventFlags(general | this_side | other_side));
+            let [ev] = translate(CGEventType::FlagsChanged, &down, false).try_into().ok().unwrap();
+            assert!(ev.press, "{spec} press");
+            assert_eq!(m.handle(ev), [Activate], "{spec} activate");
+
+            // Release target side while opposite side stays held: general flag is still set.
+            let up = CGEvent::new_keyboard_event(None, code, false).unwrap();
+            CGEvent::set_flags(Some(&up), CGEventFlags(general | other_side));
+            let [ev] = translate(CGEventType::FlagsChanged, &up, false).try_into().ok().unwrap();
+            assert!(!ev.press, "{spec} release while opposite held");
+            assert_eq!(m.handle(ev), [Deactivate], "{spec} deactivate");
+        }
+
+        // Releasing the opposite side while the held side stays down must NOT deactivate `<cmd_r>`,
+        // `<cmd>`, or `<ctrl>+<alt>+<space>`.
+        let flags_ev = |code, flags| {
+            let ev = CGEvent::new_keyboard_event(None, code, false).unwrap();
+            CGEvent::set_flags(Some(&ev), CGEventFlags(flags));
+            let [ev] = translate(CGEventType::FlagsChanged, &ev, false).try_into().ok().unwrap();
+            ev
+        };
+        let cmd = CGEventFlags::MaskCommand.0;
+        let (lcmd, rcmd) = (0x0008u64, 0x0010u64);
+        for spec in ["<cmd_r>", "<cmd>"] {
+            let mut m = matcher(spec);
+            assert_eq!(m.handle(flags_ev(0x36, cmd | rcmd)), [Activate], "{spec} right down");
+            assert_eq!(m.handle(flags_ev(0x37, cmd | rcmd | lcmd)), [], "{spec} left down");
+            assert_eq!(m.handle(flags_ev(0x37, cmd | rcmd)), [], "{spec} left up stays active");
+            assert_eq!(m.handle(flags_ev(0x36, 0)), [Deactivate], "{spec} right up deactivates");
+        }
+
+        let ctrl_alt = CGEventFlags::MaskControl.0 | CGEventFlags::MaskAlternate.0;
+        let (lctl, rctl, lalt) = (0x0001u64, 0x2000u64, 0x0020u64);
+        let mut m = matcher("<ctrl>+<alt>+<space>");
+        let space = CGEvent::new_keyboard_event(None, 0x31, true).unwrap();
+        CGEvent::set_flags(Some(&space), CGEventFlags(ctrl_alt | lctl | lalt));
+        let [ev] = translate(CGEventType::KeyDown, &space, false).try_into().ok().unwrap();
+        assert_eq!(m.handle(ev), [Activate]);
+        // Tap right Ctrl while left Ctrl + Alt + Space stay held.
+        assert_eq!(m.handle(flags_ev(0x3E, ctrl_alt | lctl | rctl | lalt)), []);
+        assert_eq!(m.handle(flags_ev(0x3E, ctrl_alt | lctl | lalt)), [], "right ctrl up stays active");
+        // Releasing left Ctrl (the last Ctrl) does deactivate.
+        assert_eq!(m.handle(flags_ev(0x3B, CGEventFlags::MaskAlternate.0 | lalt)), [Deactivate]);
+    }
+
+    #[test]
+    fn needs_char_skips_character_lookup_for_non_character_hotkeys() {
+        assert!(!Combo::parse("<f13>").unwrap().needs_char());
+        assert!(!Combo::parse("<ctrl>+<alt>+<space>").unwrap().needs_char());
+        assert!(!Combo::parse("<cmd_r>").unwrap().needs_char());
+        assert!(!Combo::parse("<media_play_pause>").unwrap().needs_char());
+        assert!(Combo::parse("<ctrl>+d").unwrap().needs_char());
+        assert!(Combo::parse("ä").unwrap().needs_char());
+
+        let event = CGEvent::new_keyboard_event(None, 0x02, true).unwrap();
+        let text: Vec<u16> = "d".encode_utf16().collect();
+        unsafe { CGEvent::keyboard_set_unicode_string(Some(&event), 1, text.as_ptr()) };
+        let [without] = translate(CGEventType::KeyDown, &event, false).try_into().ok().unwrap();
+        assert_eq!(without.keys, [Key::Code(0x02)]);
+        let [with] = translate(CGEventType::KeyDown, &event, true).try_into().ok().unwrap();
+        assert!(with.keys.contains(&Key::Char("d".into())));
+    }
+
+    #[test]
+    fn media_keys_and_parse_edge_cases() {
+        for (name, code) in MEDIA {
+            let spec = format!("<{name}>");
+            let combo = Combo::parse(&spec).unwrap();
+            assert_eq!(combo.keys, BTreeSet::from([Key::Media(code)]));
+            assert!(combo.modifiers.is_empty());
+            let mut m = Matcher::new(combo);
+            assert_eq!(press(&mut m, &[Key::Media(code)], &[]), [Activate]);
+            assert_eq!(release(&mut m, &[Key::Media(code)], &[]), [Deactivate]);
+        }
+
+        // Media key with modifier.
+        let mut m = matcher("<ctrl>+<media_play_pause>");
+        assert_eq!(press(&mut m, &[Key::Media(16)], &[]), []);
+        assert_eq!(press(&mut m, &[Key::Media(16)], &[Ctrl]), [Activate]);
+        assert_eq!(release(&mut m, &[Key::Media(16)], &[Ctrl]), [Deactivate]);
+
+        // Edge cases in Combo::parse.
+        assert_eq!(Combo::parse("<alt_gr>"), Combo::parse("<alt_r>"));
+        assert_eq!(
+            Combo::parse("+"),
+            Ok(Combo { modifiers: BTreeSet::new(), keys: BTreeSet::from([Key::Char("+".into())]) })
+        );
+        assert_eq!(Combo::parse("<caps_lock>").unwrap().keys, BTreeSet::from([Key::Code(CAPS_LOCK)]));
+        for bad in ["++", "+a", "<65536>", "<-1>", "<f21>", "<ctrl>+<CTRL>", "<alt_r>+<alt_gr>", "<cmd_r>+<cmd>"] {
+            assert!(Combo::parse(bad).is_err(), "{bad}");
+        }
+
+        // Caps Lock FlagsChanged produces a synthetic press+release pair.
+        let caps = CGEvent::new_keyboard_event(None, CAPS_LOCK, true).unwrap();
+        let events = translate(CGEventType::FlagsChanged, &caps, false);
+        assert_eq!(events.len(), 2);
+        assert!(events[0].press && !events[1].press);
+        assert_eq!(events[0].keys, [Key::Code(CAPS_LOCK)]);
     }
 }

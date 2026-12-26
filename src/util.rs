@@ -20,11 +20,13 @@ pub fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
+const MAX_SYMLINK_HOPS: usize = 40;
+
 /// Follow symlinks as far as the path exists (like Python's non-strict `Path.resolve`), so that
 /// replacing a symlinked dotfile replaces its target and leaves the link alone.
 pub fn resolve_links(path: &Path) -> PathBuf {
     let mut p = path.to_path_buf();
-    for _ in 0..40 {
+    for _ in 0..MAX_SYMLINK_HOPS {
         match fs::read_link(&p) {
             Ok(target) if target.is_absolute() => p = target,
             Ok(target) => p = p.parent().unwrap_or(Path::new("")).join(target),
@@ -32,6 +34,24 @@ pub fn resolve_links(path: &Path) -> PathBuf {
         }
     }
     p
+}
+
+fn resolve_links_checked(path: &Path) -> io::Result<PathBuf> {
+    let mut p = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        match fs::read_link(&p) {
+            Ok(target) if target.is_absolute() => p = target,
+            Ok(target) => p = p.parent().unwrap_or(Path::new("")).join(target),
+            Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::EINVAL) => {
+                return Ok(p);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if fs::read_link(&p).is_ok() {
+        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+    }
+    Ok(p)
 }
 
 /// Create a directory with `mode`, and its parents with the usual one, if they don't exist.
@@ -51,7 +71,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
 
 pub fn write_atomic_mode(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     static N: AtomicU64 = AtomicU64::new(0);
-    let target = resolve_links(path);
+    let target = resolve_links_checked(path)?;
     if let Some(dir) = target.parent() {
         make_dirs(dir, 0o755)?;
     }
@@ -80,7 +100,10 @@ pub fn write_atomic_mode(path: &Path, data: &[u8], mode: u32) -> io::Result<()> 
 
 /// Write a file only this user can read (dictated audio and text are private).
 pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
-    OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?.write_all(data)
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    f.write_all(data)
 }
 
 /// An exclusively locked file; the lock goes when this is dropped or the process ends.
@@ -89,11 +112,17 @@ pub struct FileLock(pub File);
 
 /// Try to take an exclusive `flock` on an open file without waiting. Ok(None): someone else holds it.
 pub fn try_flock(file: File) -> io::Result<Option<FileLock>> {
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(FileLock(file)));
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(FileLock(file)));
+        }
+        let e = io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EWOULDBLOCK) => return Ok(None),
+            _ => return Err(e),
+        }
     }
-    let e = io::Error::last_os_error();
-    if e.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(None) } else { Err(e) }
 }
 
 /// `$VISUAL`, else `$EDITOR`, split into words; None if neither is set.
@@ -160,4 +189,171 @@ pub fn py_repr(s: &str) -> String {
     }
     out.push(quote);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::config::Env;
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn resolve_links_follows_chains_and_detects_loops() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        let rel = dir.path().join("rel");
+        let abs = dir.path().join("abs");
+        symlink("target.txt", &rel).unwrap();
+        symlink(&rel, &abs).unwrap();
+
+        assert_eq!(resolve_links(&target), target);
+        assert_eq!(resolve_links(&rel), target);
+        assert_eq!(resolve_links(&abs), target);
+        assert_eq!(resolve_links_checked(&abs).unwrap(), target);
+
+        // Self-loop and two-node loop fail with ELOOP in write_atomic.
+        let self_loop = dir.path().join("self");
+        symlink(&self_loop, &self_loop).unwrap();
+        let err = write_atomic(&self_loop, b"x").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        symlink(&b, &a).unwrap();
+        symlink(&a, &b).unwrap();
+        let err = write_atomic(&a, b"x").unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+    }
+
+    #[test]
+    fn make_dirs_creates_leaf_with_requested_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a").join("b").join("secret");
+        make_dirs(&nested, 0o700).unwrap();
+        assert_eq!(mode(&nested), 0o700);
+        // Existing directory is fine.
+        make_dirs(&nested, 0o700).unwrap();
+    }
+
+    #[test]
+    fn write_atomic_sets_mode_and_preserves_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sub").join("config.toml");
+        write_atomic(&file, b"hello").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"hello");
+        assert_eq!(mode(&file), 0o600);
+
+        let public = dir.path().join("public.txt");
+        write_atomic_mode(&public, b"world", 0o644).unwrap();
+        assert_eq!(fs::read(&public).unwrap(), b"world");
+        assert_eq!(mode(&public), 0o644);
+
+        // Writing through a symlink updates the target and keeps the link intact.
+        let link = dir.path().join("link.toml");
+        symlink(&file, &link).unwrap();
+        write_atomic(&link, b"updated").unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&file).unwrap(), b"updated");
+        assert_eq!(mode(&file), 0o600);
+    }
+
+    #[test]
+    fn write_private_tightens_existing_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        fs::write(&file, b"old").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(mode(&file), 0o644);
+
+        write_private(&file, b"secret").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"secret");
+        assert_eq!(mode(&file), 0o600);
+
+        let fresh = dir.path().join("fresh.txt");
+        write_private(&fresh, b"new").unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"new");
+        assert_eq!(mode(&fresh), 0o600);
+    }
+
+    #[test]
+    fn try_flock_is_exclusive_until_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let open = || OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).unwrap();
+
+        let guard = try_flock(open()).unwrap().expect("first lock should succeed");
+        assert!(try_flock(open()).unwrap().is_none(), "second lock must see contention");
+        drop(guard);
+        assert!(try_flock(open()).unwrap().is_some(), "lock should be free after drop");
+    }
+
+    #[test]
+    fn editor_prefers_visual_and_splits_arguments() {
+        assert_eq!(editor(&Env::of(&[])), None);
+        assert_eq!(editor(&Env::of(&[("EDITOR", "   ")])), None);
+        assert_eq!(
+            editor(&Env::of(&[("EDITOR", "nvim -u NONE")])),
+            Some(vec!["nvim".into(), "-u".into(), "NONE".into()])
+        );
+        assert_eq!(
+            editor(&Env::of(&[("VISUAL", "code --wait 'my file'"), ("EDITOR", "vi")])),
+            Some(vec!["code".into(), "--wait".into(), "my file".into()])
+        );
+        assert_eq!(editor(&Env::of(&[("VISUAL", "\"unterminated")])), None);
+    }
+
+    #[test]
+    fn timer_fires_and_can_be_cancelled() {
+        let (tx, rx) = mpsc::channel();
+        let _timer = Timer::after(Duration::from_millis(10), "test-fire", move || {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(1)).expect("timer should fire");
+
+        let (tx, rx) = mpsc::channel();
+        let timer = Timer::after(Duration::from_millis(40), "test-cancel", move || {
+            let _ = tx.send(());
+        });
+        timer.cancel();
+        assert!(rx.recv_timeout(Duration::from_millis(80)).is_err(), "cancelled timer must not fire");
+    }
+
+    #[test]
+    fn guarded_and_lock_recover_from_panics() {
+        assert_eq!(guarded(|| 42), Ok(42));
+        assert_eq!(guarded(|| panic!("boom")), Err("boom".into()));
+        assert_eq!(guarded(|| panic!("owned {}", 7)), Err("owned 7".into()));
+        assert_eq!(guarded(|| std::panic::panic_any(123u32)), Err("internal error".into()));
+
+        let m = Arc::new(Mutex::new(10));
+        let m2 = m.clone();
+        let _ = std::thread::spawn(move || {
+            let mut g = m2.lock().unwrap();
+            *g = 20;
+            panic!("poison");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(*lock(&m), 20);
+    }
+
+    #[test]
+    fn plural_and_py_repr_format_strings() {
+        assert_eq!(plural(0), "s");
+        assert_eq!(plural(1), "");
+        assert_eq!(plural(2), "s");
+
+        assert_eq!(py_repr("hello"), "'hello'");
+        assert_eq!(py_repr("it's"), "\"it's\"");
+        assert_eq!(py_repr("a'b\"c"), "'a\\'b\"c'");
+        assert_eq!(py_repr("a\\b\nc\rd\te"), "'a\\\\b\\nc\\rd\\te'");
+        assert_eq!(py_repr("\x00\u{00a0}\u{2003}"), "'\\x00\\xa0\\u2003'");
+    }
 }

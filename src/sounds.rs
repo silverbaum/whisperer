@@ -104,4 +104,28 @@ mod tests {
         assert!((1..=17).contains(&peak(&bt[..lead])), "quiet but not digital silence");
         assert_eq!(bt[lead..], plain);
     }
+
+    #[test]
+    fn cached_chime_writes_reuses_and_separates_bluetooth_variant() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain_path = cached_chime(dir.path(), false).unwrap();
+        assert_eq!(plain_path, dir.path().join("sounds").join(format!("start-v{VERSION}.wav")));
+        let wav = std::fs::read(&plain_path).unwrap();
+        let (samples, rate) = crate::audio::decode_wav(&wav).unwrap();
+        assert_eq!(rate, RATE);
+        assert_eq!(samples, start_chime(0.0));
+
+        // Second call reuses the existing cached file without overwriting it.
+        std::fs::write(&plain_path, b"sentinel").unwrap();
+        assert_eq!(cached_chime(dir.path(), false).unwrap(), plain_path);
+        assert_eq!(std::fs::read(&plain_path).unwrap(), b"sentinel");
+
+        // Bluetooth variant uses a separate file with the lead-in.
+        let bt_path = cached_chime(dir.path(), true).unwrap();
+        assert_eq!(bt_path, dir.path().join("sounds").join(format!("start-v{VERSION}-bt.wav")));
+        assert_ne!(bt_path, plain_path);
+        let (bt_samples, bt_rate) = crate::audio::decode_wav(&std::fs::read(&bt_path).unwrap()).unwrap();
+        assert_eq!(bt_rate, RATE);
+        assert_eq!(bt_samples, start_chime(BT_LEAD_IN));
+    }
 }

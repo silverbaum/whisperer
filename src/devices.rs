@@ -6,10 +6,12 @@
 use std::ffi::c_void;
 use std::io::{self, BufRead, Write};
 use std::ptr::{NonNull, null};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use objc2_core_foundation::{CFRetained, CFString};
+
+use crate::util::lock;
 
 /// kAudioObjectSystemObject, the root HAL object for system-wide queries.
 pub const SYSTEM_OBJECT: u32 = 1;
@@ -116,12 +118,17 @@ fn property_string(obj: u32, selector: u32) -> Option<String> {
     Some(s.to_string())
 }
 
-/// Input channels over all streams. An AudioBufferList is a count, padding, then 16-byte buffers
+/// Input channels from raw `AudioBufferList` words: buffer count, padding, then 16-byte buffers
 /// that start with their channel count.
-fn input_channels(id: u32) -> u32 {
-    let words = property_words(id, PROP_STREAM_CONFIG, SCOPE_INPUT).unwrap_or_default();
+fn input_channels_from_words(words: &[u32]) -> u32 {
     let Some(&buffers) = words.first() else { return 0 };
     words[2.min(words.len())..].as_chunks::<4>().0.iter().take(buffers as usize).map(|b| b[0]).sum()
+}
+
+/// Input channels over all streams.
+fn input_channels(id: u32) -> u32 {
+    let words = property_words(id, PROP_STREAM_CONFIG, SCOPE_INPUT).unwrap_or_default();
+    input_channels_from_words(&words)
 }
 
 // ---------------------------------------------------------------- public API
@@ -143,7 +150,10 @@ pub fn list_inputs() -> Vec<InputDevice> {
 
 /// The device for a UID, a name (exact, then substring) or a device id.
 pub fn find<'a>(spec: &str, devices: &'a [InputDevice]) -> Option<&'a InputDevice> {
-    if !spec.is_empty() && spec.bytes().all(|b| b.is_ascii_digit()) {
+    if spec.is_empty() {
+        return None;
+    }
+    if spec.bytes().all(|b| b.is_ascii_digit()) {
         return devices.iter().find(|d| spec.parse() == Ok(d.id));
     }
     let s = spec.to_lowercase();
@@ -165,7 +175,7 @@ pub fn is_default_spec(spec: &str) -> bool {
 }
 
 pub fn format_list(devices: &[InputDevice], selected: Option<&str>) -> String {
-    let chosen = selected.filter(|s| !s.is_empty()).and_then(|s| find(s, devices)).map(|d| d.id);
+    let chosen = selected.filter(|s| !is_default_spec(s)).and_then(|s| find(s, devices)).map(|d| d.id);
     let line = |(n, d): (usize, &InputDevice)| {
         let is_chosen = chosen == Some(d.id);
         let tags: Vec<&str> = [(d.is_default, "system default"), (is_chosen, "whisperer default")]
@@ -211,7 +221,7 @@ pub fn choose_interactive(
 // ---------------------------------------------------------------- watching
 
 struct Watch {
-    on_change: Box<dyn Fn() + Send + Sync>,
+    on_change: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     stopped: AtomicBool,
 }
 
@@ -224,7 +234,7 @@ pub struct DeviceWatcher {
 /// `on_change` runs on CoreAudio's notification thread: keep it fast, and never call back into
 /// CoreAudio from inside it (hand over to your own thread first).
 pub fn watch_inputs(on_change: impl Fn() + Send + Sync + 'static) -> DeviceWatcher {
-    let watch = Arc::new(Watch { on_change: Box::new(on_change), stopped: AtomicBool::new(false) });
+    let watch = Arc::new(Watch { on_change: Mutex::new(Some(Box::new(on_change))), stopped: AtomicBool::new(false) });
     let global = |selector| Address { selector, scope: SCOPE_GLOBAL, element: 0 };
     // Notifications on HAL's own thread instead of the main run loop, which a CLI doesn't run.
     let no_loop: *const c_void = null();
@@ -238,22 +248,29 @@ pub fn watch_inputs(on_change: impl Fn() + Send + Sync + 'static) -> DeviceWatch
             (&raw const no_loop).cast(),
         );
     }
-    // The listeners' reference is never given back: a notification may still be in flight after
-    // they are removed.
+    // The listeners' reference is never given back once registered: a notification may still be in
+    // flight after they are removed. `on_change` is dropped on Drop so captured state is freed.
     let ctx = Arc::into_raw(watch.clone()) as *mut c_void;
-    let registered = [PROP_DEVICES, PROP_DEFAULT_IN]
+    let registered: Vec<Address> = [PROP_DEVICES, PROP_DEFAULT_IN]
         .map(global)
         .into_iter()
         .filter(|addr| unsafe { AudioObjectAddPropertyListener(SYSTEM_OBJECT, addr, changed, ctx) } == 0)
         .collect();
+    if registered.is_empty() {
+        drop(unsafe { Arc::from_raw(ctx.cast::<Watch>()) });
+    }
     DeviceWatcher { watch, registered }
 }
 
 unsafe extern "C" fn changed(_obj: u32, _n: u32, _addrs: *const Address, ctx: *mut c_void) -> i32 {
     let watch = unsafe { &*(ctx as *const Watch) };
-    if !watch.stopped.load(Ordering::Relaxed) {
+    if !watch.stopped.load(Ordering::Acquire) {
         // A panic must not unwind into CoreAudio.
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (watch.on_change)()));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(f) = lock(&watch.on_change).as_ref() {
+                f();
+            }
+        }));
     }
     0
 }
@@ -266,11 +283,12 @@ impl DeviceWatcher {
 
 impl Drop for DeviceWatcher {
     fn drop(&mut self) {
-        self.watch.stopped.store(true, Ordering::Relaxed);
+        self.watch.stopped.store(true, Ordering::Release);
         let ctx = Arc::as_ptr(&self.watch) as *mut c_void;
         for addr in &self.registered {
             unsafe { AudioObjectRemovePropertyListener(SYSTEM_OBJECT, addr, changed, ctx) };
         }
+        lock(&self.watch.on_change).take();
     }
 }
 
@@ -297,12 +315,70 @@ mod tests {
     fn a_device_is_found_by_uid_name_part_of_the_name_or_id() {
         let d = devices();
         let id = |spec: &str| find(spec, &d).map(|d| d.id);
+        assert_eq!(id(""), None, "empty spec never matches");
         assert_eq!(id("aa-bb:INPUT"), Some(81));
         assert_eq!(id("air"), Some(90), "an exact name wins over an earlier partial match");
         assert_eq!(id("airpods"), Some(81));
         assert_eq!(id("70"), Some(70));
         assert_eq!(id("7"), None);
         assert_eq!(id("usb"), None);
+    }
+
+    #[test]
+    fn default_spec_and_format_list_with_default_named_device() {
+        assert!(is_default_spec(""));
+        assert!(is_default_spec("default"));
+        assert!(is_default_spec("DEFAULT"));
+        assert!(!is_default_spec("Default Audio Device"));
+        assert!(!is_default_spec("BuiltIn"));
+
+        let devs = vec![
+            InputDevice { id: 1, name: "Built-in Mic".into(), channels: 1, is_default: true, uid: "b".into() },
+            InputDevice { id: 2, name: "Default Audio Device".into(), channels: 2, is_default: false, uid: "d".into() },
+        ];
+        let listed = format_list(&devs, Some("default"));
+        assert_eq!(listed, " * 1) Built-in Mic  (system default)\n   2) Default Audio Device");
+        assert_eq!(format_list(&devs, Some("DEFAULT")), listed);
+    }
+
+    #[test]
+    fn address_abi_layout_and_stream_config_channels() {
+        assert_eq!(std::mem::size_of::<Address>(), 12);
+        assert_eq!(std::mem::offset_of!(Address, selector), 0);
+        assert_eq!(std::mem::offset_of!(Address, scope), 4);
+        assert_eq!(std::mem::offset_of!(Address, element), 8);
+
+        assert_eq!(input_channels_from_words(&[]), 0);
+        assert_eq!(input_channels_from_words(&[1]), 0);
+        assert_eq!(input_channels_from_words(&[0, 0, 2, 0, 0, 0]), 0);
+        assert_eq!(input_channels_from_words(&[1, 0, 1, 0, 0, 0]), 1);
+        assert_eq!(input_channels_from_words(&[2, 0, 1, 0, 0, 0, 2, 0, 0, 0]), 3);
+        assert_eq!(input_channels_from_words(&[1, 0, 2, 0, 0, 0, 4, 0, 0, 0]), 2);
+        assert_eq!(input_channels_from_words(&[5, 0, 2, 0, 0, 0]), 2, "truncated buffer list");
+    }
+
+    #[test]
+    fn device_watcher_drop_releases_callback_and_stops_notifications() {
+        let token = Arc::new(());
+        let weak = Arc::downgrade(&token);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_cb = calls.clone();
+        let watch = Arc::new(Watch {
+            on_change: Mutex::new(Some(Box::new(move || {
+                let _keep = &token;
+                calls_cb.fetch_add(1, Ordering::Relaxed);
+            }))),
+            stopped: AtomicBool::new(false),
+        });
+        let watcher = DeviceWatcher { watch: watch.clone(), registered: vec![] };
+        assert!(!watcher.active());
+        unsafe { changed(0, 0, null(), Arc::as_ptr(&watch) as *mut c_void) };
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        drop(watcher);
+        assert!(weak.upgrade().is_none(), "callback captures must be dropped");
+        unsafe { changed(0, 0, null(), Arc::as_ptr(&watch) as *mut c_void) };
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "stopped watcher must not fire");
     }
 
     #[test]
