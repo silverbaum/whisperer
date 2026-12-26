@@ -1,7 +1,7 @@
 //! `whisperer meetings`: record (`start`), browse, re-run and delete meetings.
 
-use std::io::{self, IsTerminal, Read, Write};
-use std::os::fd::{AsRawFd, IntoRawFd};
+use std::io::{self, BufRead, BufReader, IsTerminal, PipeReader, PipeWriter, Read, Write};
+use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -198,9 +198,16 @@ impl Control {
     fn signal(&self, signal: i32) -> Act {
         let mut asked = lock(&self.asked);
         let act = match signal {
-            // At a prompt everything is already saved: only the question is given up.
+            // At a prompt everything is already saved: only the question is given up, after SIGTERM
+            // with those that would follow.
             libc::SIGINT if asked.prompting => {
                 asked.skip_prompt = true;
+                Act::Nothing
+            }
+            libc::SIGTERM if asked.prompting => {
+                asked.skip_prompt = true;
+                asked.terminated = true;
+                asked.stop = true;
                 Act::Nothing
             }
             libc::SIGINT if asked.stop => Act::Quit,
@@ -209,10 +216,7 @@ impl Control {
                 Act::SayFinishing
             }
             // Logout, shutdown, `kill`: finish; asked twice, quit now.
-            libc::SIGTERM if asked.terminated => {
-                asked.skip_prompt = asked.prompting;
-                if asked.prompting { Act::Nothing } else { Act::Quit }
-            }
+            libc::SIGTERM if asked.terminated => Act::Quit,
             libc::SIGTERM => {
                 asked.terminated = true;
                 asked.stop = true;
@@ -259,6 +263,10 @@ impl Control {
         self.gone.load(Ordering::SeqCst)
     }
 
+    fn terminated(&self) -> bool {
+        lock(&self.asked).terminated
+    }
+
     fn stopped(&self) -> bool {
         lock(&self.asked).stop
     }
@@ -272,7 +280,8 @@ impl Control {
     fn prompting(&self, on: bool) {
         let mut asked = lock(&self.asked);
         asked.prompting = on;
-        asked.skip_prompt = false;
+        // A signal that came just before the question counts too.
+        asked.skip_prompt = asked.terminated || self.gone();
     }
 
     fn skip_prompt(&self) -> bool {
@@ -318,9 +327,19 @@ extern "C" fn on_signal(signal: libc::c_int) {
     }
 }
 
+/// The write end never blocks: a signal handler that waits for a full pipe would hang the program.
+fn signal_pipe() -> io::Result<(PipeReader, PipeWriter)> {
+    let (reader, writer) = io::pipe()?;
+    // SAFETY: the descriptor is open.
+    if unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((reader, writer))
+}
+
 /// Have `handle` called, on a thread of its own, for every SIGINT, SIGTERM and SIGHUP.
 fn catch_signals(handle: impl Fn(i32) + Send + 'static) -> io::Result<()> {
-    let (mut reader, writer) = io::pipe()?;
+    let (mut reader, writer) = signal_pipe()?;
     std::thread::Builder::new().name("whisperer-meeting-signals".into()).spawn(move || {
         let mut byte = [0];
         while reader.read_exact(&mut byte).is_ok() {
@@ -353,21 +372,22 @@ fn detach_std() {
     }
 }
 
-/// "stop" on the lifeline ends the recording, "discard" also deletes it; its end means the front end is gone.
-fn follow_lifeline(mut input: impl Read, control: &Control) -> Act {
-    let mut data = [0; 64];
+/// A line "stop" on the lifeline ends the recording, "discard" also deletes it; its end means the
+/// front end is gone.
+fn follow_lifeline(input: impl Read, control: &Control) -> Act {
+    let mut input = BufReader::new(input);
+    let mut line = Vec::new();
     loop {
-        match input.read(&mut data) {
-            Ok(n) if n > 0 => {
-                let says = |word: &[u8]| data[..n].windows(word.len()).any(|w| w == word);
-                if says(b"discard") {
-                    control.discard();
-                } else if says(b"stop") {
-                    control.stop();
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            _ => return control.hang_up(),
+        // Retries by itself when interrupted. At the end the last line may lack its newline.
+        let more = matches!(input.read_until(b'\n', &mut line), Ok(n) if n > 0);
+        match line.trim_ascii() {
+            b"stop" => control.stop(),
+            b"discard" => control.discard(),
+            _ => {}
+        }
+        line.clear();
+        if !more {
+            return control.hang_up();
         }
     }
 }
@@ -468,29 +488,33 @@ impl Console {
 fn ask_terminal(control: &Control, question: &str) -> Option<String> {
     control.prompting(true);
     write_stdout(question);
-    let answer = read_line(control);
+    let answer = read_line_from(libc::STDIN_FILENO, control);
     control.prompting(false);
     answer
 }
 
 /// Not `stdin().read_line`, which carries on after a signal: poll, so that Ctrl-C can end it.
-fn read_line(control: &Control) -> Option<String> {
+/// One byte at a time: what follows the line is for the next question.
+fn read_line_from(fd: RawFd, control: &Control) -> Option<String> {
+    use io::ErrorKind::{Interrupted, WouldBlock};
+    let again = || matches!(io::Error::last_os_error().kind(), Interrupted | WouldBlock);
     let mut line = Vec::new();
     while !control.skip_prompt() {
-        let mut fd = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+        let mut ready = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         // SAFETY: one valid pollfd.
-        if unsafe { libc::poll(&mut fd, 1, 100) } <= 0 {
-            continue;
+        match unsafe { libc::poll(&mut ready, 1, 100) } {
+            0 => continue,
+            -1 if again() => continue,
+            -1 => return None,
+            _ => {}
         }
-        let mut data = [0u8; 256];
-        // SAFETY: the buffer is as long as said.
-        let n = unsafe { libc::read(libc::STDIN_FILENO, data.as_mut_ptr().cast(), data.len()) };
-        if n <= 0 {
-            return None;
-        }
-        line.extend_from_slice(&data[..n as usize]);
-        if let Some(end) = line.iter().position(|&b| b == b'\n') {
-            return Some(String::from_utf8_lossy(&line[..end]).into_owned());
+        let mut byte = 0u8;
+        // SAFETY: the buffer is one byte, as said.
+        match unsafe { libc::read(fd, (&raw mut byte).cast(), 1) } {
+            1 if byte == b'\n' => return Some(String::from_utf8_lossy(&line).into_owned()),
+            1 => line.push(byte),
+            -1 if again() => {}
+            _ => return None,
         }
     }
     None
@@ -1137,7 +1161,8 @@ fn show(
         out(&format!("{0} has no transcript.md yet; try `whisperer meetings finalize {0}`", meeting.id));
         return 1;
     };
-    let turns = query::parse_transcript(&String::from_utf8_lossy(&text));
+    let mut turns = query::parse_transcript(&String::from_utf8_lossy(&text));
+    turns.sort_by_key(|t| t.offset_s);
     let turns = query::select(turns, from, to, speaker, query::length_s(meeting));
     if turns.is_empty() {
         out(&format!("no turns in {} match", meeting.id));
@@ -1654,7 +1679,7 @@ impl<'a> Runner<'a> {
                     } else {
                         self.console.status(&status_line(elapsed, &st, stall, &health, skew_dropped));
                     }
-                    next_status += self.status_every;
+                    next_status = now + self.status_every; // not one for each that a stall made us miss
                 }
             }
         });
@@ -1690,6 +1715,8 @@ impl<'a> Runner<'a> {
             },
             &mut || save_end(&shared, started),
             &mut || {
+                // All is on disk: quitting during the wait must not move the end of the meeting.
+                lock(&self.control.salvage).take();
                 pipe.join();
                 Ok(())
             },
@@ -1701,7 +1728,6 @@ impl<'a> Runner<'a> {
                 Err(e) => self.say(&format!("warning: panic: {e}")),
             }
         }
-        lock(&self.control.salvage).take();
         play(Sound::Stop);
         if self.console.inplace() {
             self.say(""); // end the in-place status line
@@ -1732,13 +1758,17 @@ impl<'a> Runner<'a> {
             meeting = lock(&shared).clone();
             1
         });
+        // Finished: quitting during the questions has nothing to say about it.
+        *lock(&self.control.meeting) = None;
         (rc, Some(meeting))
     }
 
     /// Ask for a name (default: the list's automatic name); save it as the title if typed.
     fn name(&mut self, meeting: &Meeting, default: String) -> String {
         let answer = match &mut self.ask {
-            Some(ask) if !self.control.gone() => ask(&format!("Name [{default}]: ")).unwrap_or_default(),
+            Some(ask) if !self.control.gone() && !self.control.terminated() => {
+                ask(&format!("Name [{default}]: ")).unwrap_or_default()
+            }
             _ => String::new(),
         };
         let answer = answer.trim();
@@ -1763,7 +1793,8 @@ impl<'a> Runner<'a> {
     /// Never labelled by itself: only the user can say which voice is theirs.
     fn ask_you(&mut self, meeting: Meeting) {
         let choices = on_mic(&meeting);
-        if meeting.you.is_some() || choices.is_empty() || self.ask.is_none() || self.control.gone() {
+        let unanswerable = self.ask.is_none() || self.control.gone() || self.control.terminated();
+        if meeting.you.is_some() || choices.is_empty() || unanswerable {
             return;
         }
         for (who, quote) in choices {
@@ -1826,6 +1857,8 @@ mod tests {
         merge_reply: Option<String>,
         clean_reply: Option<String>,
         on_summary: Mutex<Option<Box<dyn FnMut() + Send>>>,
+        /// While a chunk is being transcribed.
+        on_chunk: Mutex<Option<Box<dyn FnMut() + Send>>>,
     }
 
     fn usage(cost: f64) -> Usage {
@@ -1848,6 +1881,9 @@ mod tests {
                 return Ok(Diarized { segments: vec![all], usage: usage(0.004), keyterms_dropped: false });
             }
             self.chunks.lock().unwrap().push(req.clone());
+            if let Some(hook) = self.on_chunk.lock().unwrap().as_mut() {
+                hook();
+            }
             Ok(Diarized {
                 segments: vec![segment(0.0, 1.0, 0, "hello there")],
                 usage: usage(0.01),
@@ -2284,6 +2320,56 @@ mod tests {
     }
 
     #[test]
+    fn quitting_during_the_last_transcription_keeps_the_end_of_the_meeting() {
+        let rig = Rig::new();
+        let fake = Arc::new(Fake::default());
+        let (control, paths) = (rig.control.clone(), rig.config.paths.clone());
+        let seen = Arc::new(Mutex::new(None));
+        let kept = seen.clone();
+        *lock(&fake.on_chunk) = Some(Box::new(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while lock(&control.salvage).is_some() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let cleared = lock(&control.salvage).is_none();
+            let meta = || store::list_meetings(&paths).remove(0);
+            let before = meta();
+            assert_eq!(control.signal(libc::SIGINT), Act::Quit);
+            let message = control.abandon(&paths);
+            *lock(&kept) = Some((cleared, message, before, meta()));
+        }));
+        assert_eq!(rig.runner(&fake).start(None, None), 0, "{}", rig.text());
+        let (cleared, message, before, after) = lock(&seen).take().expect("no panic in the hook");
+        assert!(cleared && before.ended.is_some());
+        assert_eq!(before, after);
+        assert!(message.starts_with("stopped; audio kept in "), "{message}");
+        // Once finished, there is nothing left to give up.
+        assert!(lock(&rig.control.meeting).is_none());
+        assert_eq!(rig.control.abandon(&rig.config.paths), "stopped");
+        assert_eq!(rig.only().summary_status.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn a_stall_is_not_followed_by_a_burst_of_status_lines() {
+        let rig = Rig::new();
+        let mut look = 0;
+        let script: Script = Box::new(move |control| {
+            look += 1;
+            match look {
+                1 => std::thread::sleep(Duration::from_millis(900)),
+                6 => control.stop(),
+                _ => {}
+            }
+            Health::default()
+        });
+        let mut runner = rig.runner_with(Arc::default(), false, script);
+        runner.status_every = Duration::from_millis(200);
+        assert_eq!(runner.start(None, None), 0);
+        let lines = rig.text().matches("recording 0:0").count();
+        assert!((1..=2).contains(&lines), "{}", rig.text());
+    }
+
+    #[test]
     fn the_open_chunk_is_saved_while_recording() {
         let rig = Rig::new();
         let paths = rig.config.paths.clone();
@@ -2474,6 +2560,64 @@ mod tests {
     }
 
     #[test]
+    fn sigterm_at_a_prompt_gives_up_every_question() {
+        let rig = Rig::new();
+        let m = labelled(&rig, None);
+        let mut runner = rig.runner(&Arc::default());
+        let (control, asked) = (rig.control.clone(), rig.asked.clone());
+        let (silent, _writer) = io::pipe().unwrap();
+        runner.ask = Some(Box::new(move |q| {
+            lock(&asked).push(q.to_string());
+            control.prompting(true);
+            assert_eq!(control.signal(libc::SIGTERM), Act::Nothing);
+            let answer = read_line_from(silent.as_raw_fd(), &control);
+            control.prompting(false);
+            answer
+        }));
+        assert_eq!(runner.name(&m, "Sync".into()), "Sync");
+        runner.ask_you(m);
+        assert_eq!(*lock(&rig.asked), ["Name [Sync]: "]);
+        assert!(!rig.text().contains("Speaker 1"), "{}", rig.text());
+    }
+
+    #[test]
+    fn a_question_that_follows_sigterm_or_a_hang_up_does_not_wait() {
+        for signal in [libc::SIGTERM, libc::SIGHUP] {
+            for at_prompt in [false, true] {
+                let control = Control::default();
+                control.prompting(at_prompt);
+                control.signal(signal);
+                control.prompting(false);
+                control.prompting(true);
+                assert!(control.skip_prompt(), "{signal} {at_prompt}");
+                let (silent, _writer) = io::pipe().unwrap();
+                assert_eq!(read_line_from(silent.as_raw_fd(), &control), None);
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_ends_at_its_newline_and_the_rest_is_for_the_next_question() {
+        let control = Control::default();
+        let (reader, mut writer) = io::pipe().unwrap();
+        writer.write_all("Päivä\n2\n\nleft".as_bytes()).unwrap();
+        drop(writer);
+        let read = || read_line_from(reader.as_raw_fd(), &control);
+        assert_eq!([read(), read(), read(), read()], [n("Päivä"), n("2"), n(""), None]);
+    }
+
+    #[test]
+    fn a_full_signal_pipe_does_not_block_the_handler() {
+        let (_reader, mut writer) = signal_pipe().unwrap();
+        let full = loop {
+            if let Err(e) = writer.write(&[0; 4096]) {
+                break e;
+            }
+        };
+        assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
     fn the_lifeline_stops_the_recording() {
         let control = Control::default();
         let (reader, mut writer) = io::pipe().unwrap();
@@ -2519,6 +2663,23 @@ mod tests {
         let control = Control::default();
         follow_lifeline(&b"discard\n"[..], &control);
         assert!(control.stopped() && control.discarded(), "also when the front end is gone right after");
+    }
+
+    #[test]
+    fn the_lifeline_is_read_by_lines_in_order() {
+        let after = |input: &mut dyn Read| {
+            let control = Control::default();
+            assert_eq!(follow_lifeline(input, &control), Act::Detach);
+            assert!(control.stopped());
+            control.discarded()
+        };
+        assert!(!after(&mut &b"stop\ndiscard\n"[..]), "arrived together");
+        assert!(after(&mut &b"discard\nstop\n"[..]));
+        assert!(after(&mut b"dis".chain(&b"card\n"[..])), "arrived in pieces");
+        assert!(!after(&mut b"stop\ndis".chain(&b"card\n"[..])));
+        assert!(after(&mut &b"\n discard \r\n"[..]));
+        assert!(after(&mut &b"discard"[..]), "without its newline");
+        assert!(!after(&mut &b"don't discard\n"[..]));
     }
 
     // ------------------------------------------------------------ finalize

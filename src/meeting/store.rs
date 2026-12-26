@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -534,11 +535,17 @@ pub fn delete_idle(meeting: &Meeting) -> Result<(), String> {
 // ---------------------------------------------------------------- locks
 
 /// Whether another process holds the lock file. A probe only reads: it must not create the file.
+/// Its lock is a shared one, so that two probes at once don't take each other for a holder.
 fn locked(path: &Path) -> bool {
-    match File::open(path).map(try_flock) {
-        Ok(Ok(None)) => true,
-        Ok(Err(_)) => true, // can't tell; assume someone is working
-        Ok(Ok(Some(_))) | Err(_) => false,
+    let Ok(file) = File::open(path) else { return false };
+    loop {
+        // SAFETY: the descriptor is open; closing the file releases the lock.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            return false;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return true; // held, or can't tell: assume someone is working
+        }
     }
 }
 
@@ -548,7 +555,7 @@ pub fn acquire(meeting: &Meeting) -> io::Result<Option<FileLock>> {
     let path = meeting.path.join(LOCK_NAME);
     for _ in 0..5 {
         let file = OpenOptions::new().read(true).append(true).create(true).open(&path)?;
-        if let Ok(Some(held)) = try_flock(file) {
+        if let Some(held) = try_flock(file)? {
             return Ok(Some(held));
         }
         std::thread::sleep(Duration::from_millis(20)); // it may only have been a `busy` probe
@@ -832,6 +839,76 @@ mod tests {
         assert!(recording_now(&p));
         drop(held);
         assert!(!recording_now(&p));
+    }
+
+    /// The lock a `busy` or `recording_now` probe holds for a moment.
+    fn probing(path: &Path) -> File {
+        let file = File::open(path).unwrap();
+        // SAFETY: the descriptor is open.
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) }, 0);
+        file
+    }
+
+    #[test]
+    fn probes_do_not_take_each_other_for_a_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(&dir);
+        let m = new(&p, when());
+        fs::create_dir_all(&p.cache_dir).unwrap();
+        drop(acquire(&m).unwrap().unwrap()); // leaves the lock file
+        let meeting_lock = p.cache_dir.join("meeting.lock");
+        File::create(&meeting_lock).unwrap();
+        let others = (probing(&m.path.join(LOCK_NAME)), probing(&meeting_lock));
+        assert!(!busy(&m) && !recording_now(&p));
+        drop(others);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| (0..200).for_each(|_| assert!(!busy(&m) && !recording_now(&p))));
+            }
+        });
+        // A real holder is still seen by all of them.
+        let _held = acquire(&m).unwrap().unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| assert!(busy(&m)));
+            }
+        });
+    }
+
+    #[test]
+    fn acquire_waits_out_a_probe_but_reports_a_real_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = new(&paths(&dir), when());
+        drop(acquire(&m).unwrap());
+        let lock_file = m.path.join(LOCK_NAME);
+        let probe = probing(&lock_file);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(10));
+                drop(probe);
+            });
+            assert!(acquire(&m).unwrap().is_some());
+        });
+        fs::remove_file(&lock_file).unwrap();
+        // A FIFO opens, but can't be locked.
+        let fifo = std::ffi::CString::new(lock_file.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(acquire(&m).unwrap_err().raw_os_error(), Some(libc::ENOTSUP));
+    }
+
+    #[test]
+    fn delete_idle_spares_a_meeting_in_use_and_accepts_one_that_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = new(&paths(&dir), when());
+        let held = acquire(&m).unwrap().unwrap();
+        assert_eq!(delete_idle(&m).unwrap_err(), "this meeting is still being recorded or written");
+        assert!(load_meta(&m.path).is_ok());
+        drop(held);
+        assert_eq!(delete_idle(&m), Ok(()));
+        assert!(!m.path.exists());
+        assert_eq!(delete_idle(&m), Ok(()));
+        assert!(!m.path.exists());
     }
 
     // Fixtures: np.save of np.stack([[-20, -127, 5], [-60, -6, 0]]) as int8, C and Fortran order.

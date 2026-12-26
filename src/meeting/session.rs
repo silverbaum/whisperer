@@ -67,6 +67,16 @@ struct Inner {
     state: State,
     level: f32,
     stdin: Option<ChildStdin>,
+    /// Asked for while the child was being started, before there was a stdin to write it to.
+    pending_end: Option<&'static [u8]>,
+    /// Let go of while the child was being started.
+    closed: bool,
+}
+
+impl Inner {
+    fn new(state: State) -> Self {
+        Inner { state, level: 0.0, stdin: None, pending_end: None, closed: false }
+    }
 }
 
 /// This very program.
@@ -129,7 +139,7 @@ fn run_to_end(command: Command) -> (bool, String) {
 impl MeetingSession {
     /// `on_event` is called on a reader thread.
     pub fn new(on_event: impl Fn(SessionEvent) + Send + Sync + 'static, command: MakeCommand) -> Self {
-        let inner = Mutex::new(Inner { state: State::Idle, level: 0.0, stdin: None });
+        let inner = Mutex::new(Inner::new(State::Idle));
         MeetingSession { shared: Arc::new(Shared { on_event: Box::new(on_event), inner }), command }
     }
 
@@ -140,10 +150,10 @@ impl MeetingSession {
             if inner.state != State::Idle {
                 return false;
             }
-            (inner.state, inner.level) = (State::Starting, 0.0);
+            *inner = Inner::new(State::Starting);
         }
         if let Err(e) = self.launch(device) {
-            lock(&self.shared.inner).state = State::Idle;
+            *lock(&self.shared.inner) = Inner::new(State::Idle);
             (self.shared.on_event)(SessionEvent::Exited { code: None, finished: false, detail: e.to_string() });
         }
         true
@@ -151,7 +161,15 @@ impl MeetingSession {
 
     fn launch(&self, device: Option<&str>) -> io::Result<()> {
         let (mut child, output) = spawn_detached((self.command)(device), Stdio::piped())?;
-        lock(&self.shared.inner).stdin = child.stdin.take();
+        {
+            let mut inner = lock(&self.shared.inner);
+            let mut stdin = child.stdin.take();
+            // What was asked for meanwhile. A discard counts even if we then let go of the child.
+            if let (Some(how), Some(stdin)) = (inner.pending_end.take(), &mut stdin) {
+                let _ = stdin.write_all(how); // as in `end`
+            }
+            inner.stdin = stdin.filter(|_| !inner.closed);
+        }
         let shared = self.shared.clone();
         let reader = std::thread::Builder::new().name("whisperer-meeting-events".into());
         // If this fails the closure is dropped, the lifeline closes and the child finishes alone.
@@ -168,20 +186,22 @@ impl MeetingSession {
         self.end(b"discard\n");
     }
 
-    fn end(&self, how: &[u8]) {
+    fn end(&self, how: &'static [u8]) {
         let mut inner = lock(&self.shared.inner);
         if matches!(inner.state, State::Starting | State::Recording) {
             inner.state = State::Finishing;
-            if let Some(stdin) = &mut inner.stdin {
+            match &mut inner.stdin {
                 // Fails if the child is already gone; "exited" is on its way.
-                let _ = stdin.write_all(how);
+                Some(stdin) => drop(stdin.write_all(how)),
+                None => inner.pending_end = Some(how), // `launch` sends it
             }
         }
     }
 
     /// Let go of the child: a recording ends, and the meeting is finished without us.
     pub fn close(&self) {
-        lock(&self.shared.inner).stdin = None;
+        let mut inner = lock(&self.shared.inner);
+        inner.closed |= inner.stdin.take().is_none(); // then `launch` lets go of it
     }
 
     pub fn state(&self) -> State {
@@ -258,10 +278,7 @@ impl Shared {
             }
         }
         let code = child.wait().ok().and_then(exit_code);
-        {
-            let mut inner = lock(&self.inner);
-            (inner.state, inner.level, inner.stdin) = (State::Idle, 0.0, None);
-        }
+        *lock(&self.inner) = Inner::new(State::Idle);
         if code == Some(0) {
             detail.clear();
         }
@@ -393,6 +410,61 @@ echo '{"event": "finished", "id": "x", "name": "Sync", "you_open": true}'
             }
             while !matches!(events.recv_timeout(Duration::from_secs(10)).unwrap(), SessionEvent::Exited { .. }) {}
             assert_eq!(std::fs::read_to_string(&how).unwrap(), "orphaned");
+        }
+    }
+
+    /// `act` on a session whose child is still being started; its stdin isn't there yet.
+    fn while_launching(script: &'static str, arg: &Path, act: impl Fn(&MeetingSession)) -> Rig {
+        let (launching, is_launching) = mpsc::channel();
+        let (go, may_go) = mpsc::channel::<()>();
+        let (may_go, arg) = (Mutex::new(may_go), arg.to_path_buf());
+        let rig = Rig::new(Arc::new(move |_| {
+            launching.send(()).unwrap();
+            let _ = lock(&may_go).recv_timeout(Duration::from_secs(10));
+            let mut c = Command::new("sh");
+            c.args(["-c", script, "sh"]).arg(&arg);
+            c
+        }));
+        let session = &rig.session;
+        std::thread::scope(|scope| {
+            scope.spawn(|| session.start(None));
+            is_launching.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(session.state(), State::Starting);
+            act(session);
+            go.send(()).unwrap();
+        });
+        rig
+    }
+
+    #[test]
+    fn a_stop_or_close_while_the_child_is_starting_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let how = dir.path().join("how");
+        let stop = |s: &MeetingSession| {
+            s.stop();
+            assert_eq!(s.state(), State::Finishing);
+            s.discard(); // too late
+        };
+        let rig = while_launching(RECORDER, &how, stop);
+        assert_eq!(rig.exited(), (Some(0), true, String::new()));
+        assert_eq!(std::fs::read_to_string(&how).unwrap(), "stopped");
+        let rig = while_launching(RECORDER, &how, MeetingSession::close);
+        assert_eq!(rig.exited(), (Some(0), true, String::new()));
+        assert_eq!(std::fs::read_to_string(&how).unwrap(), "orphaned");
+    }
+
+    #[test]
+    fn a_discard_while_the_child_is_starting_is_not_lost() {
+        let script = r#"read -r line; [ "$line" = discard ] && echo '{"event": "discarded"}'"#;
+        for then_close in [false, true] {
+            let rig = while_launching(script, Path::new(""), |s| {
+                s.discard();
+                if then_close {
+                    s.close();
+                }
+            });
+            rig.until(|e| *e == SessionEvent::Discarded);
+            assert_eq!(rig.exited(), (Some(0), true, String::new()));
         }
     }
 

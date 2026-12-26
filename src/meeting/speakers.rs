@@ -163,14 +163,34 @@ pub fn reconcile(chunks: &Chunks, sides: &Sides, model: &str, data_policy: &str,
     if !pairs.iter().any(|p| parsed.contains_key(p)) {
         return fallback(usage);
     }
-    let mut labels: HashMap<(String, bool), String> = HashMap::new();
+    // Within each group, mic and call speakers are always separate; an unsure-side speaker joins
+    // the call when both sides appear (several people share the call channel), or else whichever
+    // side is present, regardless of the order they appear. Labels follow first appearance.
+    let group_of = |p: Pair| parsed.get(&p).cloned().unwrap_or_else(|| format!("\0{}:{}", p.0, p.1));
+    let mut group_sides: HashMap<String, (bool, bool)> = HashMap::new();
+    for &p in &pairs {
+        let entry = group_sides.entry(group_of(p)).or_default();
+        match sides.get(&p).copied() {
+            Some(Side::Mic) => entry.0 = true,
+            Some(Side::Call) => entry.1 = true,
+            _ => {}
+        }
+    }
+    let mut labels: HashMap<(String, Option<Side>), String> = HashMap::new();
     let mut mapping = HashMap::new();
     for &p in &pairs {
-        // First appearance; a pair the model skipped gets its own speaker.
-        let group = parsed.get(&p).cloned().unwrap_or_else(|| format!("\0{}:{}", p.0, p.1));
+        let group = group_of(p);
+        let side = match sides.get(&p).copied().filter(|&s| s != Side::Unsure) {
+            Some(known) => Some(known),
+            None => match group_sides.get(&group).copied().unwrap_or_default() {
+                (_, true) => Some(Side::Call),
+                (true, false) => Some(Side::Mic),
+                (false, false) => None,
+            },
+        };
         let next = format!("Speaker {}", labels.len() + 1);
-        let label = labels.entry((group, sides.get(&p) == Some(&Side::Mic))).or_insert(next);
-        mapping.insert(p, label.clone());
+        let label = labels.entry((group, side)).or_insert(next).clone();
+        mapping.insert(p, label);
     }
     Reconciled { mapping, ok: true, usage }
 }
@@ -368,6 +388,33 @@ mod tests {
         );
         let user = &chat.requests()[0].user;
         assert!(user.contains("[c1 sp0 mic] x") && user.contains("[c1 sp1 call] x") && user.contains("[c2 sp1] x"));
+    }
+
+    #[test]
+    fn a_speaker_of_an_unsure_side_joins_either_side_but_never_links_the_two() {
+        let one = |s: &str| vec![seg(0.0, 10.0, 0, s)];
+        let c = chunks(vec![(1, one("a")), (2, one("b")), (3, one("c"))]);
+        let all = r#"{"mapping": {"c1:0": "G1", "c2:0": "G1", "c3:0": "G1"}}"#;
+        let (mic, call, unsure) = (Some(Side::Mic), Some(Side::Call), Some(Side::Unsure));
+        let cases = [
+            ([mic, unsure, mic], [1, 1, 1]),
+            ([unsure, mic, None], [1, 1, 1]),
+            ([call, unsure, None], [1, 1, 1]),
+            ([unsure, None, unsure], [1, 1, 1]),
+            // When both sides appear in a group, unsure always joins the call regardless of order.
+            ([mic, unsure, call], [1, 2, 2]),
+            ([unsure, mic, call], [1, 2, 1]),
+            ([None, call, mic], [1, 1, 2]),
+            ([mic, call, unsure], [1, 2, 2]),
+            ([call, mic, unsure], [1, 2, 1]),
+        ];
+        for (given, expected) in cases {
+            let sides: Sides = (1..).zip(given).filter_map(|(c, side)| Some(((c, 0), side?))).collect();
+            let r = reconcile_with(&c, &sides, &reply(all));
+            let expected: HashMap<Pair, String> =
+                (1..).zip(expected).map(|(c, n)| ((c, 0), format!("Speaker {n}"))).collect();
+            assert_eq!(r.mapping, expected, "{given:?}");
+        }
     }
 
     #[test]

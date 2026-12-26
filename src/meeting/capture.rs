@@ -26,6 +26,7 @@ use objc2_screen_capture_kit::{
 };
 
 use super::chunker::Channel;
+use crate::devices::fourcc;
 use crate::util::{guarded, lock};
 
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -64,20 +65,53 @@ pub fn available() -> bool {
 
 #[derive(Clone, Copy, Debug)]
 struct Format {
+    is_lpcm: bool,
     is_float: bool,
+    is_big_endian: bool,
+    bits_per_channel: u32,
     channels: usize,
     interleaved: bool,
     rate: f64,
 }
 
-/// One buffer's bytes (float32 or int16) as mono in [-1, 1].
+/// Convert a CoreMedia `CMTime` to seconds; `None` if invalid, non-finite, or timescale <= 0.
+fn pts_seconds(value: i64, timescale: i32, flags: u32) -> Option<f64> {
+    const VALID: u32 = 1 << 0; // kCMTimeFlags_Valid
+    const NON_FINITE: u32 = (1 << 2) | (1 << 3) | (1 << 4); // PositiveInfinity | NegativeInfinity | Indefinite
+    if flags & VALID == 0 || flags & NON_FINITE != 0 || timescale <= 0 {
+        return None;
+    }
+    let pts = value as f64 / f64::from(timescale);
+    pts.is_finite().then_some(pts)
+}
+
+/// Whether `to_mono` can decode `f`.
+fn format_supported(f: Format) -> bool {
+    f.is_lpcm
+        && !f.is_big_endian
+        && f.channels > 0
+        && matches!((f.is_float, f.bits_per_channel), (true, 32) | (false, 16 | 32))
+}
+
+/// Whether `Resampler` can process audio at `rate` Hz.
+fn rate_supported(rate: f64) -> bool {
+    rate.is_finite() && rate > 0.0 && rate / f64::from(SAMPLE_RATE) >= 1e-4
+}
+
+/// One buffer's bytes (little-endian LPCM float32, int16 or int32) as mono in [-1, 1].
 fn to_mono(raw: &[u8], f: Format) -> Vec<f32> {
-    let data: Vec<f32> = if f.is_float {
-        raw.as_chunks().0.iter().map(|b| f32::from_ne_bytes(*b)).collect()
-    } else {
-        raw.as_chunks().0.iter().map(|b| f32::from(i16::from_ne_bytes(*b)) / 32768.0).collect()
+    if !format_supported(f) {
+        return Vec::new();
+    }
+    let data: Vec<f32> = match (f.is_float, f.bits_per_channel) {
+        (true, 32) => raw.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b)).collect(),
+        (false, 16) => raw.as_chunks().0.iter().map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0).collect(),
+        (false, 32) => {
+            raw.as_chunks().0.iter().map(|b| (f64::from(i32::from_le_bytes(*b)) / 2_147_483_648.0) as f32).collect()
+        }
+        _ => return Vec::new(),
     };
-    let n = f.channels.max(1);
+    let n = f.channels;
     if n == 1 {
         return data;
     }
@@ -105,13 +139,17 @@ struct Resampler {
 
 impl Resampler {
     fn process(&mut self, samples: Vec<f32>, rate: f64) -> Vec<f32> {
+        if !rate_supported(rate) {
+            return Vec::new();
+        }
+        let target = f64::from(SAMPLE_RATE);
+        let ratio = rate / target;
         if self.rate.is_some_and(|r| (rate - r).abs() >= 1.0) {
             // What was carried over was measured at the old rate.
             self.carry.clear();
             self.phase = 0.0;
         }
         self.rate = Some(rate);
-        let target = f64::from(SAMPLE_RATE);
         if (rate - target).abs() < 1.0 {
             return samples;
         }
@@ -120,7 +158,6 @@ impl Resampler {
         if input.is_empty() {
             return input;
         }
-        let ratio = rate / target;
         if (ratio - ratio.round()).abs() < 1e-6 && ratio > 1.0 {
             // e.g. 48k: average whole groups
             let (groups, rest) = input.split_at(input.len() - input.len() % ratio.round() as usize);
@@ -149,9 +186,20 @@ fn describe(buffer: &CMSampleBuffer) -> Format {
     let asbd = unsafe { buffer.format_description() }
         .and_then(|d| unsafe { CMAudioFormatDescriptionGetStreamBasicDescription(&d).as_ref() }.copied());
     match asbd {
-        None => Format { is_float: true, channels: 1, interleaved: true, rate: f64::from(SAMPLE_RATE) },
+        None => Format {
+            is_lpcm: true,
+            is_float: true,
+            is_big_endian: false,
+            bits_per_channel: 32,
+            channels: 1,
+            interleaved: true,
+            rate: f64::from(SAMPLE_RATE),
+        },
         Some(d) => Format {
+            is_lpcm: d.mFormatID == fourcc(b"lpcm"),
             is_float: d.mFormatFlags & 0x1 != 0,
+            is_big_endian: d.mFormatFlags & 0x2 != 0,
+            bits_per_channel: d.mBitsPerChannel,
             channels: d.mChannelsPerFrame as usize,
             interleaved: d.mFormatFlags & 0x20 == 0,
             rate: d.mSampleRate,
@@ -210,21 +258,49 @@ define_class!(
     unsafe impl SCStreamDelegate for Output {
         #[unsafe(method(stream:didStopWithError:))]
         fn stopped(&self, _stream: &SCStream, error: &NSError) {
-            lock(&self.ivars().health).error = Some(describe_error(error));
+            let _ = guarded(|| {
+                autoreleasepool(|_| {
+                    lock(&self.ivars().health).error = Some(describe_error(error));
+                });
+            });
         }
     }
 );
 
 impl Shared {
+    fn record_drop(&self, reason: impl Into<String>) {
+        let mut health = lock(&self.health);
+        health.callback_errors += 1;
+        health.callback_error = reason.into();
+    }
+
     fn receive(&self, channel: Channel, buffer: &CMSampleBuffer) {
-        lock(&self.health).last_buffer = Some(Instant::now());
         let Some(raw) = bytes_of(buffer) else { return };
         let format = describe(buffer);
         let time = unsafe { buffer.presentation_time_stamp() };
-        let pts = if time.timescale == 0 { 0.0 } else { time.value as f64 / f64::from(time.timescale) };
+        self.deliver(channel, &raw, format, pts_seconds(time.value, time.timescale, time.flags.0));
+    }
+
+    fn deliver(&self, channel: Channel, raw: &[u8], format: Format, pts: Option<f64>) {
+        let Some(pts) = pts else {
+            self.record_drop("audio buffer had an invalid timestamp");
+            return;
+        };
+        if !format_supported(format) {
+            self.record_drop(format!(
+                "unsupported audio format (lpcm={}, float={}, be={}, {} bits, {} ch)",
+                format.is_lpcm, format.is_float, format.is_big_endian, format.bits_per_channel, format.channels
+            ));
+            return;
+        }
+        if !rate_supported(format.rate) {
+            self.record_drop(format!("invalid audio sample rate ({})", format.rate));
+            return;
+        }
+        lock(&self.health).last_buffer = Some(Instant::now());
         let sink = &mut *lock(&self.sink);
         let resampler = if channel == Channel::Mic { &mut sink.mic } else { &mut sink.system };
-        let samples = resampler.process(to_mono(&raw, format), format.rate);
+        let samples = resampler.process(to_mono(raw, format), format.rate);
         if !samples.is_empty() {
             (sink.on_buffer)(channel, &samples, pts);
         }
@@ -260,6 +336,9 @@ impl SckCapture {
     }
 
     fn open(&self) -> Result<(Retained<SCStream>, Retained<Output>), String> {
+        if !available() {
+            return Err("meetings need macOS 15 or newer".into());
+        }
         if !audio_powered(system_capabilities()) {
             return Err("the Mac is asleep apart from background work, so its audio is off; wake it first".into());
         }
@@ -351,8 +430,17 @@ fn system_capabilities() -> Option<i64> {
     }
 }
 
+impl Drop for SckCapture {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 impl Capture for SckCapture {
     fn start(&mut self) -> Result<(), String> {
+        if self.running.is_some() {
+            self.stop();
+        }
         self.running = Some(autoreleasepool(|_| self.open())?);
         Ok(())
     }
@@ -400,6 +488,9 @@ fn listed_display(main: u32) -> Result<Option<Retained<SCDisplay>>, String> {
 /// The main display while it is asleep: macOS doesn't list it then, but its audio can be captured
 /// all the same. There is no public way to name it, hence the private initializer.
 fn sleeping_display(id: u32) -> Option<Retained<SCDisplay>> {
+    if id == 0 {
+        return None;
+    }
     let bounds = CGDisplayBounds(id);
     let keys = ["SCDisplayID", "SCDisplayWidth", "SCDisplayHeight", "_frame"].map(NSString::from_str);
     let number = |n: u32| Retained::into_super(Retained::into_super(NSNumber::new_u32(n)));
@@ -424,14 +515,120 @@ mod tests {
 
     #[test]
     fn every_sample_layout_becomes_mono() {
-        let format = |is_float, channels, interleaved| Format { is_float, channels, interleaved, rate: 16000.0 };
-        let ints = bytes(&[16384i16, -32768], |s| s.to_ne_bytes());
-        assert_eq!(to_mono(&ints, format(false, 1, true)), [0.5, -1.0]);
-        let floats = bytes(&[0.0f32, 1.0, 0.5, -0.5, 0.25], |s| s.to_ne_bytes());
-        assert_eq!(to_mono(&floats[..16], format(true, 2, true)), [0.5, 0.0]);
-        assert_eq!(to_mono(&floats[..16], format(true, 2, false)), [0.25, 0.25]);
-        assert_eq!(to_mono(&floats, format(true, 2, true)).len(), 2, "an incomplete frame is dropped");
-        assert_eq!(to_mono(&floats[..7], format(true, 1, true)), [0.0], "so is an incomplete sample");
+        let format = |is_float, bits_per_channel, channels, interleaved| Format {
+            is_lpcm: true,
+            is_float,
+            is_big_endian: false,
+            bits_per_channel,
+            channels,
+            interleaved,
+            rate: 16000.0,
+        };
+        let ints = bytes(&[16384i16, -32768], |s| s.to_le_bytes());
+        assert_eq!(to_mono(&ints, format(false, 16, 1, true)), [0.5, -1.0]);
+        let ints32 = bytes(&[1_073_741_824i32, i32::MIN, 0, 1_073_741_824], |s| s.to_le_bytes());
+        assert_eq!(to_mono(&ints32[..8], format(false, 32, 1, true)), [0.5, -1.0]);
+        assert_eq!(to_mono(&ints32, format(false, 32, 2, true)), [-0.25, 0.25]);
+        assert_eq!(to_mono(&ints32, format(false, 32, 2, false)), [0.25, -0.25]);
+        let floats = bytes(&[0.0f32, 1.0, 0.5, -0.5, 0.25], |s| s.to_le_bytes());
+        assert_eq!(to_mono(&floats[..16], format(true, 32, 2, true)), [0.5, 0.0]);
+        assert_eq!(to_mono(&floats[..16], format(true, 32, 2, false)), [0.25, 0.25]);
+        assert_eq!(to_mono(&floats, format(true, 32, 2, true)).len(), 2, "an incomplete frame is dropped");
+        assert_eq!(to_mono(&floats[..7], format(true, 32, 1, true)), [0.0], "so is an incomplete sample");
+    }
+
+    #[test]
+    fn unsupported_formats_produce_no_samples() {
+        let valid = Format {
+            is_lpcm: true,
+            is_float: true,
+            is_big_endian: false,
+            bits_per_channel: 32,
+            channels: 1,
+            interleaved: true,
+            rate: 16000.0,
+        };
+        let raw = bytes(&[0.5f32, -0.5], |s| s.to_le_bytes());
+        assert!(to_mono(&raw, Format { is_lpcm: false, ..valid }).is_empty());
+        assert!(to_mono(&raw, Format { is_big_endian: true, ..valid }).is_empty());
+        assert!(to_mono(&raw, Format { channels: 0, ..valid }).is_empty());
+        assert!(to_mono(&raw, Format { is_float: true, bits_per_channel: 64, ..valid }).is_empty());
+        assert!(to_mono(&raw, Format { is_float: false, bits_per_channel: 24, ..valid }).is_empty());
+        assert!(to_mono(&raw, Format { is_float: false, bits_per_channel: 8, ..valid }).is_empty());
+    }
+
+    #[test]
+    fn pts_seconds_rejects_invalid_and_non_finite_timestamps() {
+        const VALID: u32 = 1 << 0;
+        const POS_INF: u32 = 1 << 2;
+        const NEG_INF: u32 = 1 << 3;
+        const INDEFINITE: u32 = 1 << 4;
+        assert_eq!(pts_seconds(48_000, 16_000, VALID), Some(3.0));
+        assert_eq!(pts_seconds(0, 48_000, VALID), Some(0.0));
+        assert_eq!(pts_seconds(-16_000, 16_000, VALID), Some(-1.0));
+        assert_eq!(pts_seconds(100, 1000, 0), None, "missing Valid flag");
+        assert_eq!(pts_seconds(100, 1000, VALID | INDEFINITE), None);
+        assert_eq!(pts_seconds(100, 1000, VALID | POS_INF), None);
+        assert_eq!(pts_seconds(100, 1000, VALID | NEG_INF), None);
+        assert_eq!(pts_seconds(100, 0, VALID), None, "zero timescale");
+        assert_eq!(pts_seconds(100, -1000, VALID), None, "negative timescale");
+    }
+
+    #[test]
+    fn resampler_ignores_invalid_or_tiny_rates_without_corrupting_state() {
+        let mut r = Resampler::default();
+        // Prime carry at 48 kHz (2 of 3 samples for a group)
+        assert!(r.process(vec![0.3, 0.6], 48_000.0).is_empty());
+        for bad in [0.0, -1.0, -48_000.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e-9, 1.0] {
+            assert!(r.process(vec![1.0, 2.0, 3.0], bad).is_empty(), "bad rate {bad}");
+        }
+        // State from the earlier 48 kHz call must still be intact.
+        let out = r.process(vec![0.9], 48_000.0);
+        assert!(close(&out, &[0.6]), "carry corrupted: {out:?}");
+    }
+
+    #[test]
+    fn sleeping_display_rejects_zero_id() {
+        assert!(sleeping_display(0).is_none());
+    }
+
+    #[test]
+    fn unusable_buffers_are_counted_in_health_without_updating_last_buffer() {
+        let seen = Arc::new(Mutex::new(Vec::<(Channel, usize, f64)>::new()));
+        let sink = seen.clone();
+        let shared = Shared {
+            sink: Mutex::new(Sink {
+                on_buffer: Box::new(move |ch, samples, pts| lock(&sink).push((ch, samples.len(), pts))),
+                mic: Resampler::default(),
+                system: Resampler::default(),
+            }),
+            health: Mutex::new(Health::default()),
+        };
+        let valid = Format {
+            is_lpcm: true,
+            is_float: true,
+            is_big_endian: false,
+            bits_per_channel: 32,
+            channels: 1,
+            interleaved: true,
+            rate: 16_000.0,
+        };
+        let raw = bytes(&[0.5f32, -0.5], |s| s.to_le_bytes());
+
+        shared.deliver(Channel::Mic, &raw, valid, None);
+        shared.deliver(Channel::System, &raw, Format { is_big_endian: true, ..valid }, Some(1.0));
+        shared.deliver(Channel::System, &raw, Format { rate: 0.0, ..valid }, Some(2.0));
+        {
+            let h = lock(&shared.health);
+            assert_eq!(h.callback_errors, 3);
+            assert!(h.last_buffer.is_none());
+            assert!(h.callback_error.contains("sample rate"), "{}", h.callback_error);
+        }
+        assert!(lock(&seen).is_empty());
+
+        shared.deliver(Channel::Mic, &raw, valid, Some(3.0));
+        assert!(lock(&shared.health).last_buffer.is_some());
+        assert_eq!(*lock(&seen), [(Channel::Mic, 2, 3.0)]);
     }
 
     #[test]

@@ -219,11 +219,16 @@ fn cluster(pairs: &[Pair], talk: &HashMap<Pair, f64>, sides: &Sides, calls: &[Ca
             .filter(|&(&k, gk)| k != i && gk.iter().all(|p| p.0 != pair.0) && !apart[i][k] && gk.iter().any(heard_any))
             .map(|(&k, _)| k)
             .collect();
-        if left.len() == 1
-            && let Some(gi) = groups.remove(&i)
-            && let Some(target) = groups.get_mut(&left[0])
+        let [target] = left[..] else { continue };
+        if let Some(gi) = groups.remove(&i)
+            && let Some(gt) = groups.get_mut(&target)
         {
-            target.extend(gi);
+            gt.extend(gi);
+        }
+        // Whoever can't be this speaker can't be the person they joined either.
+        for k in 0..n {
+            apart[target][k] |= apart[i][k];
+            apart[k][target] |= apart[k][i];
         }
     }
 
@@ -496,6 +501,19 @@ mod tests {
             match_voices(&segs, &|c| sound.get(&c).cloned(), &Sides::new(), &deaf, &DiarizeRequest::new("m", "zdr"))
                 .unwrap();
         assert_eq!(groups(&found), vec![vec![(1, 0), (2, 1)], vec![(1, 1), (2, 0)]]);
+    }
+
+    #[test]
+    fn unheard_voices_of_both_sides_do_not_join_the_same_person() {
+        let (segs, sound) = meeting(&[&[(0, A, 9.0)], &[(0, A, 0.3)], &[(0, A, 0.3)]]);
+        for (second, third) in [(Side::Mic, Side::Call), (Side::Call, Side::Mic)] {
+            let sides = Sides::from([((1, 0), Side::Unsure), ((2, 0), second), ((3, 0), third)]);
+            let mut deaf = FakeDiarizer::new(default_name);
+            deaf.min_dur_s = 0.5;
+            let req = DiarizeRequest::new("m", "zdr");
+            let (found, _) = match_voices(&segs, &|c| sound.get(&c).cloned(), &sides, &deaf, &req).unwrap();
+            assert_eq!(groups(&found), vec![vec![(1, 0), (2, 0)], vec![(3, 0)]]);
+        }
     }
 
     #[test]

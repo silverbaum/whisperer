@@ -84,31 +84,33 @@ impl Shared {
                 return;
             }
             // Never let one chunk kill the worker.
-            let failure = match guarded(|| self.process(index)) {
+            let outcome =
+                guarded(|| self.process(index)).unwrap_or_else(|panic| Outcome::Failed(format!("panic: {panic}")));
+            // Only once: when the bookkeeping fails (disk full, folder gone) the result, which is
+            // paid for, is still in memory, and the next save writes it.
+            let error = match guarded(|| self.finish(index, outcome)) {
                 Ok(Ok(())) => continue,
                 Ok(Err(e)) => format!("I/O error: {e}"),
                 Err(panic) => format!("panic: {panic}"),
             };
-            if let Err(e) = self.finish(index, Outcome::Failed(failure)) {
-                // Even the bookkeeping failed (disk full, folder gone).
-                lock(&self.state).error = Some(format!("I/O error: {e}"));
-            }
+            lock(&self.state).error = Some(error);
         }
     }
 
-    fn process(&self, index: i64) -> io::Result<()> {
+    /// Transcribe the chunk's part; `finish` records what came of it.
+    fn process(&self, index: i64) -> Outcome {
         // The files are read without the lock: capture threads need it for `submit`.
         let (audio, levels) = {
             let meeting = lock(&self.meeting);
             (meeting.chunk_path(index), meeting.levels_path(index))
         };
         let Some(audio) = store::read_audio(&audio) else {
-            return self.finish(index, Outcome::Failed("chunk audio missing or unreadable".into()));
+            return Outcome::Failed("chunk audio missing or unreadable".into());
         };
         let request = lock(&self.state).request.clone();
         let result = match self.remote.transcribe_diarized(&audio, &request) {
             Ok(result) => result,
-            Err(e) => return self.finish(index, Outcome::Failed(e.to_string())),
+            Err(e) => return Outcome::Failed(e.to_string()),
         };
         if result.keyterms_dropped {
             // Don't pay for a refused request with every chunk.
@@ -118,7 +120,7 @@ impl Shared {
         }
         let levels = store::read_levels(&levels);
         let (segments, sides) = channels::attribute(result.segments, levels.as_ref());
-        self.finish(index, Outcome::Done { segments, usage: result.usage, sides })
+        Outcome::Done { segments, usage: result.usage, sides }
     }
 
     /// Record the result in the meeting (and its raw transcript), then in meta.json.
@@ -519,6 +521,35 @@ mod tests {
         p.join();
         assert!(p.status().error.is_some_and(|e| e.contains("I/O error")));
         assert_eq!(p.status().failed, 2); // the in-memory state still moved on
+    }
+
+    #[test]
+    fn a_transcription_is_kept_when_meta_json_cannot_be_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let meeting = shared(&dir);
+        put_part(&meeting, 1, Some(b"fLaC"));
+        let meta = lock(&meeting).path.join("meta.json");
+        let theirs = meta.clone();
+        let remote = stt(move |_, _| {
+            // The disk fails while the request is under way.
+            fs::remove_file(&theirs).unwrap();
+            fs::create_dir_all(theirs.join("not empty")).unwrap();
+            let usage = Usage::from_iter([("cost".to_string(), 0.5.into())]);
+            Ok(Diarized { segments: vec![seg(0.0, 1.0, 0, "paid for")], usage, keyterms_dropped: false })
+        });
+        let p = Pipeline::new(meeting.clone(), remote, request());
+        p.retry(1);
+        p.join();
+        let s = p.status();
+        assert!(s.error.is_some_and(|e| e.starts_with("I/O error: ")));
+        assert_eq!((s.done, s.failed), (1, 0));
+        assert_eq!(raw(&meeting), "[c1 sp0] paid for\n"); // and no GAP line
+        // The next save that works has it.
+        fs::remove_dir_all(&meta).unwrap();
+        store::save_meta(&lock(&meeting)).unwrap();
+        let saved = reload(&meeting);
+        assert_eq!((saved.chunks[0].status, saved.chunks[0].error.as_deref()), (ChunkStatus::Done, None));
+        assert_eq!((&saved.chunks[0].segments[..], saved.cost_stt), (&[seg(0.0, 1.0, 0, "paid for")][..], 0.5));
     }
 
     // Everything below goes through the encoder and `channels::attribute`.

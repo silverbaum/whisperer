@@ -107,22 +107,29 @@ pub fn clean_name(name: &str) -> String {
 
 /// Store who is who and put it in transcript.md, whose cleaned text stays. Ok(false) if that was
 /// edited by hand, so its speaker lines no longer match and were left alone. The caller holds the
-/// meeting's lock.
+/// meeting's lock. After an error `meeting` is as it was.
 pub fn assign(meeting: &mut Meeting, you: Option<Vec<String>>, names: &BTreeMap<String, String>) -> io::Result<bool> {
-    meeting.you = you;
-    meeting.names = names
+    let mut changed = meeting.clone();
+    changed.you = you;
+    changed.names = names
         .iter()
         .filter_map(|(k, v)| Some((k.clone(), clean_name(v))).filter(|(k, n)| !n.is_empty() && n != k))
         .collect();
-    let headers: Vec<String> = HEADER.find_iter(&render(meeting)).map(|m| m.as_str().to_owned()).collect();
-    let text = std::fs::read_to_string(meeting.transcript_path())?;
+    let headers: Vec<String> = HEADER.find_iter(&render(&changed)).map(|m| m.as_str().to_owned()).collect();
+    let text = std::fs::read_to_string(changed.transcript_path())?;
     let matches = HEADER.find_iter(&text).count() == headers.len();
     if matches {
         let mut headers = headers.into_iter();
         let swapped = HEADER.replace_all(&text, |_: &Captures| headers.next().unwrap_or_default());
-        write_atomic(&meeting.transcript_path(), swapped.as_bytes())?;
+        write_atomic(&changed.transcript_path(), swapped.as_bytes())?;
     }
-    save_meta(meeting)?;
+    if let Err(e) = save_meta(&changed) {
+        if matches {
+            let _ = write_atomic(&changed.transcript_path(), text.as_bytes());
+        }
+        return Err(e);
+    }
+    *meeting = changed;
     Ok(matches)
 }
 
@@ -314,10 +321,23 @@ mod tests {
     }
 
     #[test]
-    fn assign_reports_a_missing_transcript() {
+    fn assign_that_fails_changes_nothing_in_the_meeting() {
         let dir = tempfile::tempdir().unwrap();
         let mut m = two_speakers(&dir);
-        assert!(assign(&mut m, None, &BTreeMap::new()).is_err());
+        m.you = Some(vec!["Speaker 2".into()]);
+        m.names = BTreeMap::from([("Speaker 1".to_string(), "Anna".to_string())]);
+        let before = m.clone();
+        let names = BTreeMap::from([("Speaker 2".to_string(), "Ben".to_string())]);
+        // No transcript.md.
+        assert!(assign(&mut m, Some(vec!["Speaker 1".into()]), &names).is_err());
+        assert_eq!(m, before);
+        // A meta.json that can't be replaced.
+        fs::write(m.transcript_path(), CLEANED).unwrap();
+        fs::remove_file(m.path.join("meta.json")).unwrap();
+        fs::create_dir_all(m.path.join("meta.json").join("not empty")).unwrap();
+        assert!(assign(&mut m, Some(vec!["Speaker 1".into()]), &names).is_err());
+        assert_eq!(m, before);
+        assert_eq!(fs::read_to_string(m.transcript_path()).unwrap(), CLEANED);
     }
 
     #[test]

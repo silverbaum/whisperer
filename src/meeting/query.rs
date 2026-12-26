@@ -344,7 +344,9 @@ pub fn parse_transcript(text: &str) -> Vec<Turn> {
         }
         if let Some(c) = GAP_RE.captures(line) {
             let inner = &c[1];
-            let s = STAMP_RE.captures(inner).map_or(0, |st| seconds(&st[1], &st[2], st.get(3).map(|m| m.as_str())));
+            let fallback = turns.last().map_or(0, |t| t.offset_s);
+            let s =
+                STAMP_RE.captures(inner).map_or(fallback, |st| seconds(&st[1], &st[2], st.get(3).map(|m| m.as_str())));
             turns.push(Turn { offset: offset_mmss(s), offset_s: s, speaker: None, text: inner.to_string() });
             continue;
         }
@@ -404,7 +406,10 @@ fn transcript_of(
     end_s: Option<f64>,
     speaker: Option<&str>,
 ) -> TranscriptPage {
-    let turns = select(parse_transcript(text), start_s, end_s, speaker, length_s(m));
+    let mut turns = parse_transcript(text);
+    // Pages are cut by time, so turns that start out of order would be repeated or left out.
+    turns.sort_by_key(|t| t.offset_s);
+    let turns = select(turns, start_s, end_s, speaker, length_s(m));
     let total_turns = turns.len();
     let mut kept: Vec<Turn> = Vec::new();
     let mut next_start: Option<i64> = None;
@@ -414,12 +419,17 @@ fn transcript_of(
         if json_len <= MAX_JSON {
             continue;
         }
-        if kept.len() == 1 {
-            // One huge monologue: keep it so paging moves on.
-            next_start = turns.get(i + 1).map(|next| next.offset_s);
-        } else {
-            kept.pop();
+        // The next page starts at a second, so all turns of one second must be on the same page.
+        let first = kept[0].offset_s;
+        if first < t.offset_s {
+            kept.retain(|k| k.offset_s < t.offset_s);
             next_start = Some(t.offset_s);
+        } else {
+            // One huge monologue or a burst within a second: keep it whole so paging moves on.
+            let rest = &turns[i + 1..];
+            let same = rest.iter().take_while(|r| r.offset_s == first).count();
+            kept.extend_from_slice(&rest[..same]);
+            next_start = rest.get(same).map(|next| next.offset_s);
         }
         break;
     }
@@ -1091,6 +1101,41 @@ Second line.
             .unwrap_err();
         assert!(err.0.contains("no transcript"));
         assert!(err.0.contains("state: done, summary_status: None"), "{}", err.0);
+    }
+
+    #[test]
+    fn paging_ends_and_shows_every_turn_once_when_many_share_a_second() {
+        let tmp = tempfile::tempdir().unwrap();
+        let m = make_meeting(tmp.path(), d1(), "", Some("Burst"), None, None, true);
+        let turn = |s: i64, i: usize| format!("**Speaker 1** ({:02}:{:02}) {i} {}\n", s / 60, s % 60, "x".repeat(90));
+        let text = |seconds: &[i64]| -> String { seconds.iter().enumerate().map(|(i, &s)| turn(s, i)).collect() };
+        let burst = |s| vec![s; 300]; // about 40 kB of JSON
+        let cases: [(Vec<i64>, usize); 5] = [
+            (burst(5), 1),
+            ([burst(5), vec![6, 7]].concat(), 2),
+            ([vec![1, 2], burst(5)].concat(), 2),
+            ([vec![1, 2], burst(5), vec![9]].concat(), 3),
+            ([vec![1, 4], burst(5), vec![3, 9], burst(8)].concat(), 4), // out of order
+        ];
+        for (seconds, pages) in cases {
+            let text = text(&seconds);
+            let mut seen: Vec<String> = vec![];
+            let mut start = None;
+            let mut count = 0;
+            loop {
+                let page = transcript_of(&m, &text, start, None, None);
+                count += 1;
+                assert!(count <= pages, "paging goes on: {start:?}");
+                seen.extend(page.turns.into_iter().map(|t| t.text));
+                let Some(next) = page.next_start_s else { break };
+                assert!(start.is_none_or(|s| next as f64 > s));
+                start = Some(next as f64);
+            }
+            assert_eq!(count, pages);
+            let mut numbers: Vec<usize> = seen.iter().map(|t| t.split(' ').next().unwrap().parse().unwrap()).collect();
+            numbers.sort_unstable();
+            assert_eq!(numbers, (0..seconds.len()).collect::<Vec<_>>());
+        }
     }
 
     #[test]
