@@ -587,6 +587,12 @@ mod tests {
         let x = noise(2.0, 30.0);
         assert_eq!(trim_silence(&x, RATE), x);
         assert!(trim_silence(&[], RATE).is_empty());
+        // Shorter than a single 20 ms frame (320 samples at 16 kHz): returned unchanged.
+        let subframe = vec![8000i16; 10];
+        assert_eq!(trim_silence(&subframe, RATE), subframe);
+        // Pure digital silence (all zeros): no real noise floor, returned unchanged.
+        let zeros = vec![0i16; RATE as usize];
+        assert_eq!(trim_silence(&zeros, RATE), zeros);
         // Full-scale i16::MIN must not overflow when squared.
         let extreme = clip(&[noise(1.0, 30.0), vec![i16::MIN; RATE as usize], noise(1.0, 30.0)]);
         assert_approx(secs(&trim_silence(&extreme, RATE)), 1.6, 0.1);
@@ -662,6 +668,42 @@ mod tests {
         let mut stereo = encode_wav(&[0i16; 100], 44_100);
         stereo[22..24].copy_from_slice(&2u16.to_le_bytes());
         assert!(matches!(decode_wav(&stereo), Err(AudioError::NotARecording(_))));
+
+        // `data` chunk before `fmt ` chunk.
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&WAVE_FORMAT_PCM.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&RATE.to_le_bytes());
+        fmt.extend_from_slice(&(RATE * 2).to_le_bytes());
+        fmt.extend_from_slice(&2u16.to_le_bytes());
+        fmt.extend_from_slice(&16u16.to_le_bytes());
+        let mut body = b"WAVE".to_vec();
+        body.extend(make_chunk(b"data", &[0, 0, 1, 0]));
+        body.extend(make_chunk(b"fmt ", &fmt));
+        let mut data_first = b"RIFF".to_vec();
+        data_first.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        data_first.extend(&body);
+        assert_eq!(decode_wav(&data_first), Err(AudioError::NotARecording("data chunk before fmt chunk".into())));
+
+        // Zero sample rate.
+        let zero_rate = encode_wav(&[1, 2, 3], 0);
+        assert_eq!(decode_wav(&zero_rate), Err(AudioError::NotARecording("bad sample rate".into())));
+
+        // 32-bit IEEE float WAV (format tag 3).
+        let mut float_fmt = Vec::new();
+        float_fmt.extend_from_slice(&3u16.to_le_bytes()); // WAVE_FORMAT_IEEE_FLOAT
+        float_fmt.extend_from_slice(&1u16.to_le_bytes());
+        float_fmt.extend_from_slice(&RATE.to_le_bytes());
+        float_fmt.extend_from_slice(&(RATE * 4).to_le_bytes());
+        float_fmt.extend_from_slice(&4u16.to_le_bytes());
+        float_fmt.extend_from_slice(&32u16.to_le_bytes());
+        let mut float_body = b"WAVE".to_vec();
+        float_body.extend(make_chunk(b"fmt ", &float_fmt));
+        float_body.extend(make_chunk(b"data", &[0; 16]));
+        let mut float_wav = b"RIFF".to_vec();
+        float_wav.extend_from_slice(&(float_body.len() as u32).to_le_bytes());
+        float_wav.extend(&float_body);
+        assert_eq!(decode_wav(&float_wav), Err(AudioError::NotARecording("unknown format: 3".into())));
     }
 
     #[test]
@@ -816,6 +858,77 @@ mod tests {
             }
         }
         assert!(encode(&[0i16; 100], 44_100, "opus").is_err());
+    }
+
+    struct OpusDecoderGuard(*mut unsafe_libopus::OpusDecoder);
+
+    impl Drop for OpusDecoderGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { unsafe_libopus::opus_decoder_destroy(self.0) };
+            }
+        }
+    }
+
+    #[test]
+    fn opus_round_trips_through_decoder() {
+        use unsafe_libopus::{OPUS_OK, opus_decode, opus_decoder_create};
+
+        for (rate, len) in [(RATE, RATE as usize), (RATE, RATE as usize + 137), (48_000, 24_000 + 53)] {
+            let x: Vec<i16> =
+                (0..len).map(|i| (12000.0 * (2.0 * PI * 220.0 * i as f64 / f64::from(rate)).sin()) as i16).collect();
+            let data = encode(&x, rate, "opus").unwrap();
+            let mut rdr = ogg::PacketReader::new(Cursor::new(&data));
+            let head = rdr.read_packet_expected().unwrap();
+            assert_eq!(&head.data[..8], b"OpusHead");
+            let pre_skip_48k = u16::from_le_bytes([head.data[10], head.data[11]]) as usize;
+            let input_rate = u32::from_le_bytes(head.data[12..16].try_into().unwrap());
+            assert_eq!(input_rate, rate);
+            let tags = rdr.read_packet_expected().unwrap();
+            assert_eq!(&tags.data[..8], b"OpusTags");
+
+            let mut err = 0i32;
+            let raw_dec = unsafe { opus_decoder_create(rate as i32, 1, &mut err) };
+            assert_eq!(err, OPUS_OK);
+            assert!(!raw_dec.is_null());
+            let dec = OpusDecoderGuard(raw_dec);
+
+            let max_frame = (rate as usize * 120) / 1000; // 120 ms max Opus packet
+            let mut frame = vec![0i16; max_frame];
+            let mut pcm = Vec::new();
+            let mut last_gp = 0u64;
+            while let Some(pkt) = rdr.read_packet().unwrap() {
+                last_gp = pkt.absgp_page();
+                let n = unsafe {
+                    opus_decode(
+                        dec.0,
+                        pkt.data.as_ptr(),
+                        pkt.data.len() as i32,
+                        frame.as_mut_ptr(),
+                        max_frame as i32,
+                        0,
+                    )
+                };
+                assert!(n > 0, "opus_decode failed: {n}");
+                pcm.extend_from_slice(&frame[..n as usize]);
+            }
+
+            let scale48 = (48_000 / rate) as usize;
+            let pre_skip = pre_skip_48k / scale48;
+            let expected_len = (last_gp as usize - pre_skip_48k) / scale48;
+            assert!(pcm.len() >= pre_skip + expected_len);
+            let decoded = &pcm[pre_skip..pre_skip + expected_len];
+            assert_eq!(decoded.len(), x.len(), "rate={rate} len={len}");
+
+            let skip = (rate as usize / 50).min(x.len() / 4);
+            let a = &x[skip..];
+            let b = &decoded[skip..];
+            let dot: f64 = a.iter().zip(b).map(|(&u, &v)| f64::from(u) * f64::from(v)).sum();
+            let norm_a: f64 = a.iter().map(|&u| f64::from(u) * f64::from(u)).sum::<f64>().sqrt();
+            let norm_b: f64 = b.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt();
+            let corr = dot / (norm_a * norm_b);
+            assert!(corr > 0.9, "rate={rate} len={len}: weak correlation {corr:.4}");
+        }
     }
 
     #[test]

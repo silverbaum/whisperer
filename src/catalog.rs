@@ -118,11 +118,14 @@ enum Price {
 }
 
 fn price_field(pricing: &Value, key: &str) -> Price {
+    let valid = |n: f64| {
+        if n.is_finite() && n >= 0.0 { Price::Number(if n == 0.0 { 0.0 } else { n }) } else { Price::Garbage }
+    };
     match &pricing[key] {
         Value::Null => Price::Absent,
         Value::String(s) if s.is_empty() => Price::Absent,
-        Value::String(s) => s.trim().parse().map_or(Price::Garbage, Price::Number),
-        Value::Number(n) => n.as_f64().map_or(Price::Garbage, Price::Number),
+        Value::String(s) => s.trim().parse().map_or(Price::Garbage, valid),
+        Value::Number(n) => n.as_f64().map_or(Price::Garbage, valid),
         _ => Price::Garbage,
     }
 }
@@ -391,6 +394,31 @@ mod tests {
         assert_eq!(chat_price(&json!({"prompt": "n/a", "completion": "0.1"})).0, "?");
         assert_eq!(chat_price(&json!({"prompt": "0", "completion": "0"})).0, "free");
         assert_eq!(chat_price(&json!({"prompt": "0.000001"})).0, "$1.00 in / $0.00 out per M");
+    }
+
+    #[test]
+    fn negative_and_non_finite_prices_are_unknown() {
+        for bad in [
+            json!({"prompt": "-1", "completion": "-1"}),
+            json!({"prompt": -1, "completion": 0}),
+            json!({"prompt": "0.1", "completion": -0.5}),
+            json!({"prompt": "NaN", "completion": "0"}),
+            json!({"prompt": "inf", "completion": "0"}),
+            json!({"prompt": "0", "completion": "-inf"}),
+        ] {
+            assert_eq!(chat_price(&bad), ("?".into(), f64::INFINITY), "{bad}");
+            assert_eq!(stt_price(&bad), ("?".into(), f64::INFINITY), "{bad}");
+        }
+        // A router with "-1" pricing must sort behind free and paid models, not ahead of free.
+        let models = parse(
+            Kind::Cleanup,
+            &[
+                json!({"id": "openrouter/auto", "pricing": {"prompt": "-1", "completion": "-1"}}),
+                json!({"id": "acme/free", "pricing": {"prompt": "0", "completion": "0"}}),
+                json!({"id": "acme/paid", "pricing": {"prompt": "0.000001", "completion": "0.000002"}}),
+            ],
+        );
+        assert_eq!(ids(&shortlist_first(Kind::Cleanup, models, None)), ["acme/free", "acme/paid", "openrouter/auto"]);
     }
 
     #[test]

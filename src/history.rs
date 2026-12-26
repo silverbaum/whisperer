@@ -268,7 +268,7 @@ impl History {
 
     pub fn clear(&mut self) -> io::Result<()> {
         self.known = None;
-        match fs::remove_file(&self.path) {
+        match fs::remove_file(resolve_links(&self.path)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
@@ -290,11 +290,7 @@ impl History {
 
     fn write_lines(&mut self, lines: Vec<&[u8]>) -> io::Result<()> {
         if lines.is_empty() {
-            self.known = None;
-            return match fs::remove_file(resolve_links(&self.path)) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            };
+            return self.clear();
         }
         let mut data = lines.join(&b'\n');
         data.push(b'\n');
@@ -724,6 +720,29 @@ mod tests {
         h.clear().unwrap();
         h.add(&dict("b"), at(1, 1)).unwrap();
         assert_eq!(texts(&h), ["b"]);
+    }
+
+    #[test]
+    fn clear_and_resize_zero_delete_symlink_target_and_keep_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("elsewhere.jsonl");
+        let link = dir.path().join("history.jsonl");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let mut h = History::new(link.clone(), 5);
+        h.add(&dict("secret"), at(1, 0)).unwrap();
+        assert!(real.exists());
+        h.clear().unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(!real.exists(), "target file must be deleted");
+        h.clear().unwrap(); // calling again on dangling symlink is ok
+
+        // Re-adding recreates the target through the preserved symlink; resize(0) removes it too.
+        h.add(&dict("secret2"), at(1, 1)).unwrap();
+        assert!(real.exists());
+        h.resize(0).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(!real.exists(), "resize(0) must delete target file");
     }
 
     fn timed(text: &str, total: f64, stt: f64, cleanup: Option<f64>, outcome: Option<&str>) -> Entry {

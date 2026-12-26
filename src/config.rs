@@ -14,8 +14,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use regex::{NoExpand, Regex};
-
 use crate::cleanup::{DEFAULT_CLEANUP_MODEL, DEFAULT_CLEANUP_REASONING, DEFAULT_CLEANUP_ROUTING};
 use crate::openrouter::{DATA_POLICIES, DEFAULT_DATA_POLICY};
 use crate::util::{lock, py_repr, write_atomic};
@@ -476,7 +474,8 @@ impl Config {
         Ok(path)
     }
 
-    /// Set (or with None, comment out) a key, keeping the rest of the file and its comments intact.
+    /// Set (or with None, comment out) a key in the root table, keeping the rest of the file,
+    /// its comments and any `[table]` sections intact.
     pub fn set_value(&self, key: &str, value: Option<&Value>) -> Result<(), ConfigError> {
         let opt = known(key)?;
         if let Some(why) = value.and_then(|v| problem(opt, &v.into())) {
@@ -485,18 +484,27 @@ impl Config {
         let path = self.ensure_config_file().map_err(|e| io_error("create", &self.paths.config_file(), e))?;
         let text = fs::read_to_string(&path).map_err(|e| io_error("read", &path, e))?;
         let mut text = text.replace("\r\n", "\n");
-        let key = regex::escape(key);
-        let (active, commented) = (line_pattern(&key, ""), line_pattern(&key, "#\\s*"));
+        parse_toml(&path, &text)?; // refuse to touch an already broken file
+        let scan = scan_root(&text, opt.key);
         match value {
-            None => text = active.replace_all(&text, |m: &regex::Captures| format!("# {}", &m[0])).into_owned(),
+            None => {
+                for (line_start, _, last_line_end) in scan.active.into_iter().rev() {
+                    let commented = text[line_start..last_line_end]
+                        .split('\n')
+                        .map(|l| format!("# {l}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    text.replace_range(line_start..last_line_end, &commented);
+                }
+            }
             Some(v) => {
                 let line = format!("{} = {v}", opt.key);
-                if active.is_match(&text) {
-                    text = active.replace(&text, NoExpand(&line)).into_owned();
-                } else if commented.is_match(&text) {
-                    text = commented.replace(&text, NoExpand(&line)).into_owned();
+                if let Some(&(line_start, val_end, _)) = scan.active.first() {
+                    text.replace_range(line_start..val_end, &line);
+                } else if let Some((line_start, line_end)) = scan.commented {
+                    text.replace_range(line_start..line_end, &line);
                 } else {
-                    text = format!("{}\n{line}\n", text.trim_end_matches('\n'));
+                    text = insert_in_root(&text, scan.root_end, &line);
                 }
             }
         }
@@ -551,10 +559,314 @@ impl Config {
     }
 }
 
-/// `^KEY = ...` (with `lead` in front of the key) up to the end of the line.
-fn line_pattern(key: &str, lead: &str) -> Regex {
-    // The key was escaped by the caller and is a plain identifier, so this can't fail.
-    Regex::new(&format!(r"(?m)^{lead}{key}\s*=.*$")).unwrap_or_else(|e| unreachable!("{e}"))
+struct RootScan {
+    /// Byte offset where the first `[table]` / `[[array]]` header line starts, or `text.len()`.
+    root_end: usize,
+    /// `(line_start, value_end, last_line_end)` for active root-table definitions of the key.
+    active: Vec<(usize, usize, usize)>,
+    /// `(line_start, line_end)` of the first commented `# key = ...` line in the root table.
+    commented: Option<(usize, usize)>,
+}
+
+fn is_bare_key_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn skip_hspace(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    pos
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b' ' | b'\t' | b'\n' | b'\r' => pos += 1,
+            b'#' => {
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    pos
+}
+
+fn line_end(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && bytes[pos] != b'\n' {
+        pos += 1;
+    }
+    pos
+}
+
+fn scan_basic_string(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'"') {
+        return None;
+    }
+    pos += 1;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\\' => {
+                if pos + 1 >= bytes.len() || bytes[pos + 1] == b'\n' {
+                    return None;
+                }
+                pos += 2;
+            }
+            b'"' => return Some(pos + 1),
+            b'\n' => return None,
+            _ => pos += 1,
+        }
+    }
+    None
+}
+
+fn scan_literal_string(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    if bytes.get(pos) != Some(&b'\'') {
+        return None;
+    }
+    pos += 1;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\'' => return Some(pos + 1),
+            b'\n' => return None,
+            _ => pos += 1,
+        }
+    }
+    None
+}
+
+fn scan_multiline_string(bytes: &[u8], mut pos: usize, quote: u8, escapes: bool) -> Option<usize> {
+    if bytes.get(pos..pos + 3) != Some(&[quote, quote, quote]) {
+        return None;
+    }
+    pos += 3;
+    while pos < bytes.len() {
+        if escapes && bytes[pos] == b'\\' {
+            if pos + 1 >= bytes.len() {
+                return None;
+            }
+            pos += 2;
+            continue;
+        }
+        if bytes[pos] == quote {
+            let mut run = 1;
+            while pos + run < bytes.len() && bytes[pos + run] == quote {
+                run += 1;
+            }
+            if run >= 3 {
+                return (run <= 5).then_some(pos + run);
+            }
+            pos += run;
+            continue;
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn scan_key(text: &str, mut pos: usize) -> Option<(usize, Option<&str>)> {
+    let bytes = text.as_bytes();
+    let mut parts = 0usize;
+    let mut first = None;
+    loop {
+        let start = pos;
+        let part = match *bytes.get(pos)? {
+            b'"' => {
+                let end = scan_basic_string(bytes, pos)?;
+                let inner = &text[start + 1..end - 1];
+                pos = end;
+                (!inner.contains('\\')).then_some(inner)
+            }
+            b'\'' => {
+                let end = scan_literal_string(bytes, pos)?;
+                let inner = &text[start + 1..end - 1];
+                pos = end;
+                Some(inner)
+            }
+            b if is_bare_key_byte(b) => {
+                while pos < bytes.len() && is_bare_key_byte(bytes[pos]) {
+                    pos += 1;
+                }
+                Some(&text[start..pos])
+            }
+            _ => return None,
+        };
+        parts += 1;
+        if parts == 1 {
+            first = part;
+        }
+        let next = skip_hspace(bytes, pos);
+        if bytes.get(next) == Some(&b'.') {
+            pos = skip_hspace(bytes, next + 1);
+            continue;
+        }
+        return Some((pos, (parts == 1).then_some(first).flatten()));
+    }
+}
+
+fn scan_value(text: &str, pos: usize, nested: bool) -> Option<usize> {
+    let bytes = text.as_bytes();
+    match *bytes.get(pos)? {
+        b'"' => {
+            if bytes.get(pos..pos + 3) == Some(b"\"\"\"") {
+                scan_multiline_string(bytes, pos, b'"', true)
+            } else {
+                scan_basic_string(bytes, pos)
+            }
+        }
+        b'\'' => {
+            if bytes.get(pos..pos + 3) == Some(b"'''") {
+                scan_multiline_string(bytes, pos, b'\'', false)
+            } else {
+                scan_literal_string(bytes, pos)
+            }
+        }
+        b'[' => {
+            let mut p = pos + 1;
+            loop {
+                p = skip_ws_and_comments(bytes, p);
+                match *bytes.get(p)? {
+                    b']' => return Some(p + 1),
+                    _ => {
+                        p = scan_value(text, p, true)?;
+                        p = skip_ws_and_comments(bytes, p);
+                        match *bytes.get(p)? {
+                            b',' => p += 1,
+                            b']' => return Some(p + 1),
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+        }
+        b'{' => {
+            let mut p = pos + 1;
+            loop {
+                p = skip_ws_and_comments(bytes, p);
+                match *bytes.get(p)? {
+                    b'}' => return Some(p + 1),
+                    _ => {
+                        let (after_key, _) = scan_key(text, p)?;
+                        p = skip_hspace(bytes, after_key);
+                        if bytes.get(p) != Some(&b'=') {
+                            return None;
+                        }
+                        p = skip_hspace(bytes, p + 1);
+                        p = scan_value(text, p, true)?;
+                        p = skip_ws_and_comments(bytes, p);
+                        match *bytes.get(p)? {
+                            b',' => p += 1,
+                            b'}' => return Some(p + 1),
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            let mut p = pos;
+            while p < bytes.len() {
+                match bytes[p] {
+                    b'\n' | b'#' => break,
+                    b',' | b']' | b'}' if nested => break,
+                    _ => p += 1,
+                }
+            }
+            while p > pos && matches!(bytes[p - 1], b' ' | b'\t') {
+                p -= 1;
+            }
+            (p > pos).then_some(p)
+        }
+    }
+}
+
+/// Scan only the root table of a TOML document (stopping at the first `[table]` / `[[array]]`
+/// header outside strings and comments).
+fn scan_root(text: &str, target: &str) -> RootScan {
+    let bytes = text.as_bytes();
+    let mut pos = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let mut active = Vec::new();
+    let mut commented = None;
+    let mut root_end = bytes.len();
+
+    while pos < bytes.len() {
+        let stmt_line_start = pos;
+        pos = skip_hspace(bytes, pos);
+        if pos >= bytes.len() {
+            break;
+        }
+        match bytes[pos] {
+            b'\n' => pos += 1,
+            b'#' => {
+                let end = line_end(bytes, pos);
+                if commented.is_none() {
+                    let after_hash = text[pos + 1..end].trim_start_matches([' ', '\t']);
+                    if let Some(rest) = after_hash.strip_prefix(target)
+                        && rest.trim_start_matches([' ', '\t']).starts_with('=')
+                    {
+                        commented = Some((stmt_line_start, end));
+                    }
+                }
+                pos = (end + 1).min(bytes.len());
+            }
+            b'[' => {
+                root_end = stmt_line_start;
+                break;
+            }
+            _ => {
+                let Some((after_key, single_key)) = scan_key(text, pos) else {
+                    break;
+                };
+                let eq = skip_hspace(bytes, after_key);
+                if bytes.get(eq) != Some(&b'=') {
+                    break;
+                }
+                let val_start = skip_hspace(bytes, eq + 1);
+                let Some(val_end) = scan_value(text, val_start, false) else {
+                    break;
+                };
+                let end = line_end(bytes, val_end);
+                if single_key == Some(target) {
+                    active.push((stmt_line_start, val_end, end));
+                }
+                pos = (end + 1).min(bytes.len());
+            }
+        }
+    }
+
+    RootScan { root_end, active, commented }
+}
+
+/// Insert `line` at the end of the root table, right before any blank lines preceding `[table]`.
+fn insert_in_root(text: &str, root_end: usize, line: &str) -> String {
+    let root = &text[..root_end];
+    let rest = &text[root_end..];
+    let mut split = root.len();
+    while split > 0 {
+        let without_nl = root[..split].strip_suffix('\n').unwrap_or(&root[..split]);
+        let line_start = without_nl.rfind('\n').map_or(0, |i| i + 1);
+        if without_nl[line_start..].bytes().all(|b| b == b' ' || b == b'\t') {
+            split = line_start;
+        } else {
+            break;
+        }
+    }
+    let head = &root[..split];
+    let gap = &root[split..];
+    let mut out = String::with_capacity(text.len() + line.len() + 2);
+    out.push_str(head);
+    if !head.strip_prefix('\u{feff}').unwrap_or(head).is_empty() && !head.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(line);
+    out.push('\n');
+    if !rest.is_empty() {
+        out.push_str(gap);
+        out.push_str(rest);
+    }
+    out
 }
 
 fn legacy_value(opt: &Opt, v: &serde_json::Value) -> Option<Value> {
@@ -834,8 +1146,101 @@ mod tests {
         c.set_value("model", None).unwrap();
         assert_eq!(
             fs::read_to_string(c.paths.config_file()).unwrap(),
-            "# mine\nfuture_option = 1\n# model = \"c/d\"\n  \n[extra]\nx = 2\nlanguage = \"fi\"\n"
+            "# mine\nfuture_option = 1\n# model = \"c/d\"\nlanguage = \"fi\"\n  \n[extra]\nx = 2\n"
         );
+        assert_eq!(c.str("language").unwrap().as_deref(), Some("fi"));
+        assert_eq!(c.load().unwrap()["extra"]["x"].as_integer(), Some(2));
+    }
+
+    #[test]
+    fn set_value_handles_multiline_indented_and_table_scoped_keys() {
+        let (_d, c) = cfg();
+        // Multi-line array: update replaces entire span, unset comments every line.
+        write_config(&c, "keyterms = [\n  \"A\",\n  \"B\",\n]\nmodel = \"a/b\"\n");
+        c.set_value("keyterms", Some(&Value::List(vec!["C".into()]))).unwrap();
+        assert_eq!(c.list("keyterms").unwrap(), ["C"]);
+        assert_eq!(fs::read_to_string(c.paths.config_file()).unwrap(), "keyterms = [\"C\"]\nmodel = \"a/b\"\n");
+
+        write_config(&c, "keyterms = [\n  \"A\",\n  \"B\",\n]\nmodel = \"a/b\"\n");
+        c.set_value("keyterms", None).unwrap();
+        assert_eq!(
+            fs::read_to_string(c.paths.config_file()).unwrap(),
+            "# keyterms = [\n#   \"A\",\n#   \"B\",\n# ]\nmodel = \"a/b\"\n"
+        );
+        assert!(c.list("keyterms").unwrap().is_empty());
+
+        // Multi-line basic and literal strings containing fake keys and fake table headers.
+        write_config(
+            &c,
+            "cleanup_guide_text = \"\"\"\nmodel = \"fake\"\n[extra]\nlanguage = \"fake\"\n\"\"\"\n  model = \"a/b\"\n",
+        );
+        // Setting indented `model` must not touch the fake `model` inside the triple-quoted string.
+        c.set_value("model", Some(&s("c/d"))).unwrap();
+        assert_eq!(c.str("model").unwrap().as_deref(), Some("c/d"));
+        assert_eq!(
+            c.str("cleanup_guide_text").unwrap().as_deref(),
+            Some("model = \"fake\"\n[extra]\nlanguage = \"fake\"\n")
+        );
+        // Updating the multi-line string replaces its entire span cleanly.
+        c.set_value("cleanup_guide_text", Some(&s("short"))).unwrap();
+        assert_eq!(c.str("cleanup_guide_text").unwrap().as_deref(), Some("short"));
+        assert_eq!(c.str("model").unwrap().as_deref(), Some("c/d"));
+
+        // Unsetting a multi-line literal string comments out every line of it.
+        write_config(&c, "cleanup_guide_text = '''\nline 1\nline 2\n'''\nmodel = \"a/b\"\n");
+        c.set_value("cleanup_guide_text", None).unwrap();
+        assert_eq!(
+            fs::read_to_string(c.paths.config_file()).unwrap(),
+            "# cleanup_guide_text = '''\n# line 1\n# line 2\n# '''\nmodel = \"a/b\"\n"
+        );
+        assert_eq!(c.str("cleanup_guide_text").unwrap(), None);
+
+        // Same-named keys inside `[extra]` are never touched by root set/unset, and new root
+        // keys land before `[extra]`.
+        write_config(&c, "  model = \"root/m\"\n\n[extra]\nmodel = \"extra/m\"\nlanguage = \"sv\"\n");
+        c.set_value("language", Some(&s("fi"))).unwrap();
+        c.set_value("model", Some(&s("root/m2"))).unwrap();
+        let table = c.load().unwrap();
+        assert_eq!(table["model"].as_str(), Some("root/m2"));
+        assert_eq!(table["language"].as_str(), Some("fi"));
+        assert_eq!(table["extra"]["model"].as_str(), Some("extra/m"));
+        assert_eq!(table["extra"]["language"].as_str(), Some("sv"));
+        c.set_value("model", None).unwrap();
+        c.set_value("language", None).unwrap();
+        let table = c.load().unwrap();
+        assert!(!table.contains_key("model") && !table.contains_key("language"));
+        assert_eq!(table["extra"]["model"].as_str(), Some("extra/m"));
+        assert_eq!(table["extra"]["language"].as_str(), Some("sv"));
+        // Unsetting a key that only exists in `[extra]` leaves `[extra]` intact.
+        c.set_value("language", None).unwrap();
+        assert_eq!(c.load().unwrap()["extra"]["language"].as_str(), Some("sv"));
+
+        // A file starting with `[extra]` (and containing a commented `# language = ...` inside
+        // `[extra]`) still inserts the root key before `[extra]`.
+        write_config(&c, "[extra]\n# language = \"en\"\nx = 2\n");
+        c.set_value("language", Some(&s("fi"))).unwrap();
+        assert_eq!(
+            fs::read_to_string(c.paths.config_file()).unwrap(),
+            "language = \"fi\"\n[extra]\n# language = \"en\"\nx = 2\n"
+        );
+        assert_eq!(c.str("language").unwrap().as_deref(), Some("fi"));
+
+        // Leading UTF-8 BOM: existing root keys update/unset in place and new keys stay in root.
+        write_config(&c, "\u{feff}model = \"a/b\"\n\n[extra]\nx = 2\n");
+        c.set_value("model", Some(&s("c/d"))).unwrap();
+        c.set_value("language", Some(&s("fi"))).unwrap();
+        assert_eq!(c.str("model").unwrap().as_deref(), Some("c/d"));
+        assert_eq!(c.str("language").unwrap().as_deref(), Some("fi"));
+        assert_eq!(c.load().unwrap()["extra"]["x"].as_integer(), Some(2));
+        c.set_value("model", None).unwrap();
+        assert!(!c.load().unwrap().contains_key("model"));
+        assert_eq!(c.str("model").unwrap().as_deref(), Some(crate::DEFAULT_MODEL));
+
+        // Leading UTF-8 BOM immediately before `[extra]`: new root key lands right after BOM.
+        write_config(&c, "\u{feff}[extra]\nx = 2\n");
+        c.set_value("language", Some(&s("fi"))).unwrap();
+        assert_eq!(fs::read_to_string(c.paths.config_file()).unwrap(), "\u{feff}language = \"fi\"\n[extra]\nx = 2\n");
+        assert_eq!(c.str("language").unwrap().as_deref(), Some("fi"));
     }
 
     #[test]

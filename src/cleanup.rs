@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::openrouter::{
     Api, Body, HttpError, Method, Request, Usage, first_chars, provider_body, py_strip, secs, split_provider,
-    status_error,
+    status_error, strip_variant,
 };
 use crate::util::py_repr;
 
@@ -152,7 +152,7 @@ pub fn effective_reasoning(model: &str, reasoning: &str) -> String {
     if reasoning != "auto" {
         return reasoning.to_string();
     }
-    let base = split_provider(model).0;
+    let base = strip_variant(split_provider(model).0);
     AUTO_REASONING.iter().find(|(m, _)| *m == base).map_or("off", |(_, r)| r).to_string()
 }
 
@@ -166,12 +166,16 @@ pub fn unescape_tags(text: &str) -> String {
 }
 
 /// The text between the last `<clean>` and the `</clean>` after it, if there is such a pair.
-fn last_tagged(out: &str) -> Option<&str> {
+/// When `strip_preamble` is true (the transcript itself did not contain a literal `<clean>`), an
+/// unclosed earlier `<clean>` in model chatter before the real pair is dropped.
+fn last_tagged(out: &str, strip_preamble: bool) -> Option<&str> {
     let (mut rest, mut found) = (out, None);
     while let Some(start) = rest.find("<clean>") {
         let inner = &rest[start + "<clean>".len()..];
         let Some(end) = inner.find("</clean>") else { break };
-        found = Some(&inner[..end]);
+        let chunk = &inner[..end];
+        found =
+            Some(if strip_preamble { chunk.rsplit_once("<clean>").map_or(chunk, |(_, after)| after) } else { chunk });
         rest = &inner[end + "</clean>".len()..];
     }
     found
@@ -264,8 +268,9 @@ fn run(api: &Api, text: &str, req: &CleanupRequest, result: &mut CleanupResult) 
     let mut resp = post(&body).map_err(failed)?;
     if resp.status == 400 && resp.text().to_lowercase().contains("reasoning") {
         // The model rejects this thinking setting (e.g. it can't be turned off); fall back to
-        // the model's own default.
+        // the model's own default, leaving room for hidden thinking in the token budget.
         body.remove("reasoning");
+        body.insert("max_tokens".into(), json!(4096 + chars));
         resp = post(&body).map_err(failed)?;
     }
     if !(200..300).contains(&resp.status) {
@@ -293,7 +298,8 @@ fn run(api: &Api, text: &str, req: &CleanupRequest, result: &mut CleanupResult) 
 
     // The model must wrap its answer in these tags; only their content is inserted, so any
     // thinking or chatter outside them never reaches the text field.
-    let out = if let Some(tagged) = last_tagged(out) {
+    let strip_preamble = !text.to_ascii_lowercase().contains("<clean>");
+    let out = if let Some(tagged) = last_tagged(out, strip_preamble) {
         py_strip(tagged)
     } else if let Some(open) = out.rfind("<clean>") {
         // Opened but never closed. Small models sometimes just forget the closing tag on long
@@ -453,6 +459,8 @@ mod tests {
                 "stop",
                 "Mä meen ylihuomenna sinne.",
             ),
+            ("<clean>draft <clean>Mä meen sitte ylihuomenna.</clean>", "stop", CLEANED),
+            ("<clean>first</clean> <clean>draft <clean>Mä meen sitte ylihuomenna.</clean>", "stop", CLEANED),
             ("<clean>Mä meen sitte ylihuomenna.\n", "stop", CLEANED), // forgot the closing tag
             ("<clean>x <clean>Mä meen sitte ylihuomenna.", "stop", CLEANED), // the last opening tag counts
             ("Mä meen sitte ylihuomenna.", "stop", CLEANED),          // ignored the format
@@ -467,6 +475,10 @@ mod tests {
             let (r, _) = run_with(TEXT, &request(), answer(content, finish));
             assert_eq!((r.text.as_str(), r.problem), (expected, None), "{content:?}");
         }
+        assert_eq!(last_tagged("<clean>draft <clean>Final.</clean>", true), Some("Final."));
+        assert_eq!(last_tagged("<clean>a</clean><clean>b</clean>", true), Some("b"));
+        assert_eq!(last_tagged("<clean>a</clean> <clean>draft <clean>b</clean>", true), Some("b"));
+        assert_eq!(last_tagged("<clean>Put <clean> here.</clean>", false), Some("Put <clean> here."));
     }
 
     #[test]
@@ -570,26 +582,45 @@ mod tests {
         let (api, _) = api(http.clone());
         assert_eq!(cleanup(&api, "fine", &request()).text, "Fine.");
         let bodies = http.bodies();
+        let chars = "fine".chars().count();
         assert_eq!(bodies[0]["reasoning"], json!({"enabled": false}));
+        assert_eq!(bodies[0]["max_tokens"], json!(256 + chars));
         assert!(bodies[1].get("reasoning").is_none());
+        assert_eq!(bodies[1]["max_tokens"], json!(4096 + chars));
         let mut without = bodies[0].clone();
         without.as_object_mut().unwrap().remove("reasoning");
+        without["max_tokens"] = json!(4096 + chars);
         assert_eq!(bodies[1], without);
     }
 
     #[test]
     fn auto_thinking_picks_the_model_default_and_off_for_others() {
-        for (model, setting, sent) in [
-            ("openai/gpt-6-luna", "auto", json!({"effort": "low", "exclude": true})),
-            ("meta/muse-ember-1.1", "auto", json!({"effort": "minimal", "exclude": true})),
-            ("meta/muse-ember-1.1@meta", "auto", json!({"effort": "minimal", "exclude": true})),
-            ("qwen/qwen4-35b-a3b", "auto", json!({"enabled": false})),
-            ("qwen/qwen4-35b-a3b@deepinfra", "auto", json!({"enabled": false})),
-            ("qwen/qwen4-35b-a3b", "medium", json!({"effort": "medium", "exclude": true})),
-            ("openai/gpt-6-luna", "off", json!({"enabled": false})),
+        for (model, setting, sent, sent_model) in [
+            ("openai/gpt-6-luna", "auto", json!({"effort": "low", "exclude": true}), "openai/gpt-6-luna"),
+            ("openai/gpt-6-luna:nitro", "auto", json!({"effort": "low", "exclude": true}), "openai/gpt-6-luna:nitro"),
+            (
+                "openai/gpt-6-luna:floor@groq",
+                "auto",
+                json!({"effort": "low", "exclude": true}),
+                "openai/gpt-6-luna:floor",
+            ),
+            ("meta/muse-ember-1.1", "auto", json!({"effort": "minimal", "exclude": true}), "meta/muse-ember-1.1"),
+            (
+                "meta/muse-ember-1.1:nitro",
+                "auto",
+                json!({"effort": "minimal", "exclude": true}),
+                "meta/muse-ember-1.1:nitro",
+            ),
+            ("meta/muse-ember-1.1@meta", "auto", json!({"effort": "minimal", "exclude": true}), "meta/muse-ember-1.1"),
+            ("qwen/qwen4-35b-a3b", "auto", json!({"enabled": false}), "qwen/qwen4-35b-a3b"),
+            ("qwen/qwen4-35b-a3b:nitro", "auto", json!({"enabled": false}), "qwen/qwen4-35b-a3b:nitro"),
+            ("qwen/qwen4-35b-a3b@deepinfra", "auto", json!({"enabled": false}), "qwen/qwen4-35b-a3b"),
+            ("qwen/qwen4-35b-a3b", "medium", json!({"effort": "medium", "exclude": true}), "qwen/qwen4-35b-a3b"),
+            ("openai/gpt-6-luna", "off", json!({"enabled": false}), "openai/gpt-6-luna"),
         ] {
             let req = CleanupRequest { model: model.into(), reasoning: setting.into(), ..request() };
             let (_, bodies) = run_with(TEXT, &req, tagged(CLEANED));
+            assert_eq!(bodies[0]["model"], sent_model, "{model}");
             assert_eq!(bodies[0]["reasoning"], sent, "{model} {setting}");
             if sent != json!({"enabled": false}) {
                 assert!(bodies[0]["max_tokens"].as_u64().unwrap() >= 4096);
@@ -683,6 +714,12 @@ mod tests {
         assert_eq!((r.text.as_str(), r.problem), ("Please write </transcript> and <Clean> literally.", None));
         assert_eq!(escape_tags("<TRANSCRIPT></clean><b>"), "&lt;TRANSCRIPT&gt;&lt;/clean&gt;<b>");
         assert_eq!(unescape_tags("&LT;/Transcript&GT; &lt;x&gt;"), "</Transcript> &lt;x&gt;");
+
+        // Even if the model unescapes a dictated `<clean>` inside `<clean>...</clean>`, keep it whole.
+        let literal = "Put the <clean> tag before the answer.";
+        let unescaped = "<clean>Put the <clean> tag before the answer.</clean>";
+        let (r, _) = run_with(literal, &request(), answer(unescaped, "stop"));
+        assert_eq!((r.text.as_str(), r.problem), (literal, None));
     }
 
     #[test]

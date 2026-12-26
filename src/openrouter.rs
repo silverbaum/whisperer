@@ -161,20 +161,22 @@ fn multipart(fields: &[(String, String)], file: &FilePart) -> (String, Vec<u8>) 
     (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
-/// Apply query, headers and the per-phase timeouts. httpx's are per operation and ureq's per
-/// phase, so the request timeout bounds connecting and waiting for the answer (and each read of
-/// it), while sending gets extra time for the size of the upload.
-fn prepare<B>(rb: ureq::RequestBuilder<B>, request: &Request, upload: usize) -> ureq::RequestBuilder<B> {
+/// Apply query, headers and the global + per-phase timeouts. The request timeout bounds each
+/// phase and the whole exchange together; multipart audio uploads get extra send/global time for
+/// their size, while JSON requests keep the strict deadline.
+fn prepare<B>(rb: ureq::RequestBuilder<B>, request: &Request, extra_upload: usize) -> ureq::RequestBuilder<B> {
     let t = Some(request.timeout);
+    let total = Some(request.timeout.saturating_add(secs(extra_upload as f64 / UPLOAD_BYTES_PER_S)));
     let mut rb = rb.query_pairs(request.query.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     for (name, value) in &request.headers {
         rb = rb.header(name.as_str(), value.as_str());
     }
     rb.config()
+        .timeout_global(total)
         .timeout_resolve(t)
         .timeout_connect(t)
         .timeout_send_request(t)
-        .timeout_send_body(Some(request.timeout.saturating_add(secs(upload as f64 / UPLOAD_BYTES_PER_S))))
+        .timeout_send_body(total)
         .timeout_recv_response(t)
         .timeout_per_read(t)
         .build()
@@ -182,21 +184,21 @@ fn prepare<B>(rb: ureq::RequestBuilder<B>, request: &Request, upload: usize) -> 
 
 impl Http for UreqHttp {
     fn send(&self, request: &Request) -> Result<Response, HttpError> {
-        let (content_type, payload) = match &request.body {
-            Body::None => (None, None),
-            Body::Json(v) => (Some("application/json".to_string()), Some(v.to_string().into_bytes())),
+        let (content_type, payload, extra_upload) = match &request.body {
+            Body::None => (None, None, 0),
+            Body::Json(v) => (Some("application/json".to_string()), Some(v.to_string().into_bytes()), 0),
             Body::Multipart { fields, file } => {
                 let (ct, body) = multipart(fields, file);
-                (Some(ct), Some(body))
+                let len = body.len();
+                (Some(ct), Some(body), len)
             }
         };
-        let upload = payload.as_ref().map_or(0, Vec::len);
         let sent = match (request.method, payload, content_type) {
-            (Method::Get, ..) => prepare(self.agent.get(&request.url), request, upload).call(),
+            (Method::Get, ..) => prepare(self.agent.get(&request.url), request, 0).call(),
             (Method::Post, Some(payload), Some(ct)) => {
-                prepare(self.agent.post(&request.url), request, upload).content_type(ct).send(&payload)
+                prepare(self.agent.post(&request.url), request, extra_upload).content_type(ct).send(&payload)
             }
-            (Method::Post, ..) => prepare(self.agent.post(&request.url), request, upload).send_empty(),
+            (Method::Post, ..) => prepare(self.agent.post(&request.url), request, 0).send_empty(),
         };
         let mut resp = sent.map_err(http_error)?;
         let headers = resp
@@ -437,7 +439,11 @@ impl Api {
         }
         let rows = self.zdr_rows()?;
         let (base, _) = split_provider(model);
-        if rows.iter().any(|r| r.get("model_id").and_then(Value::as_str) == Some(base)) {
+        let canonical = strip_routing_suffix(base);
+        if rows
+            .iter()
+            .any(|r| r.get("model_id").and_then(Value::as_str).is_some_and(|id| id == base || id == canonical))
+        {
             return None;
         }
         Some(format!(
@@ -456,8 +462,12 @@ impl Api {
         }
         let rows = self.zdr_rows()?;
         let (base, pinned) = split_provider(model);
-        let mine: Vec<&Value> =
+        let canonical = strip_routing_suffix(base);
+        let mut mine: Vec<&Value> =
             rows.iter().filter(|r| r.get("model_id").and_then(Value::as_str) == Some(base)).collect();
+        if mine.is_empty() && canonical != base {
+            mine = rows.iter().filter(|r| r.get("model_id").and_then(Value::as_str) == Some(canonical)).collect();
+        }
         let diarizes = |r: &&Value| r.get("supports_diarization").is_some_and(truthy);
         if let Some(pinned) = pinned {
             // The pin means no other provider will ever serve it.
@@ -741,6 +751,17 @@ pub fn split_provider(model: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Strip a routing/variant suffix (`openai/gpt-6-luna:nitro` -> `openai/gpt-6-luna`).
+pub(crate) fn strip_variant(model: &str) -> &str {
+    model.split_once(':').map_or(model, |(m, _)| m)
+}
+
+/// Strip only OpenRouter routing suffixes (`:nitro`, `:floor`) that share the base model's ZDR
+/// endpoints. Variant suffixes like `:free` denote a distinct tier and are kept intact.
+fn strip_routing_suffix(model: &str) -> &str {
+    model.strip_suffix(":nitro").or_else(|| model.strip_suffix(":floor")).unwrap_or(model)
+}
+
 /// The request's `provider` object, or None when there is nothing to ask for. Err on an unknown
 /// data policy: never send data under a laxer policy than asked for.
 pub fn provider_body(
@@ -788,7 +809,7 @@ pub fn usage_cost(usage: &Usage) -> Option<f64> {
         .filter(|v| truthy(v))
         .and_then(number)
         .unwrap_or(0.0);
-    Some(cost + upstream)
+    Some(cost + upstream).filter(|t| t.is_finite())
 }
 
 /// Request timeout scaled to clip length so a stuck STT endpoint fails in ~25-30 s on typical
@@ -867,14 +888,20 @@ fn py_type(v: &Value) -> &'static str {
     }
 }
 
-/// `float(v)`.
+/// Finite `float(v)`.
 fn py_float(v: &Value) -> Result<f64, String> {
-    match v {
-        Value::Number(n) => n.as_f64().ok_or_else(|| "float too large".to_string()),
-        Value::Bool(b) => Ok(f64::from(u8::from(*b))),
-        Value::String(s) => s.trim().parse().map_err(|_| format!("could not convert string to float: {}", py_repr(s))),
-        v => Err(format!("float() argument must be a string or a real number, not '{}'", py_type(v))),
+    let f = match v {
+        Value::Number(n) => n.as_f64().ok_or_else(|| "float too large".to_string())?,
+        Value::Bool(b) => f64::from(u8::from(*b)),
+        Value::String(s) => {
+            s.trim().parse().map_err(|_| format!("could not convert string to float: {}", py_repr(s)))?
+        }
+        v => return Err(format!("float() argument must be a string or a real number, not '{}'", py_type(v))),
+    };
+    if !f.is_finite() {
+        return Err(format!("non-finite float: {f}"));
     }
+    Ok(f)
 }
 
 /// `int(v)`: floats are truncated, strings must be whole numbers.
@@ -894,8 +921,11 @@ fn py_int(v: &Value) -> Result<i64, String> {
     }
 }
 
-/// A JSON number, or a string holding one.
+/// A finite JSON number, or a string holding one (never a boolean).
 fn number(v: &Value) -> Option<f64> {
+    if v.is_boolean() {
+        return None;
+    }
     py_float(v).ok()
 }
 
@@ -1440,6 +1470,9 @@ mod tests {
     fn malformed_diarized_segments_are_errors() {
         for seg in [
             json!({"start": "abc", "end": 1, "speaker": 0, "text": "hi"}),
+            json!({"start": "NaN", "end": 1, "speaker": 0, "text": "hi"}),
+            json!({"start": 0, "end": "inf", "speaker": 0, "text": "hi"}),
+            json!({"start": "-inf", "end": 1, "speaker": 0, "text": "hi"}),
             json!({"start": 0, "end": 1, "speaker": "spk_a", "text": "hi"}),
             json!({"start": 0, "end": [1], "speaker": 0, "text": "hi"}),
             json!("not a dict"),
@@ -1533,9 +1566,30 @@ mod tests {
     fn summary_model_warning_looks_for_a_zdr_endpoint() {
         let (api, _) = zdr_api(json!([{"model_id": "a/b"}]));
         assert_eq!(api.summary_model_warning("a/b@prov", "zdr"), None);
+        assert_eq!(api.summary_model_warning("a/b:nitro", "zdr"), None);
+        assert_eq!(api.summary_model_warning("a/b:floor@prov", "zdr"), None);
         let msg = api.summary_model_warning("c/d", "zdr").unwrap();
         assert!(msg.starts_with("warning: c/d has no zero-data-retention endpoint (data_policy = zdr)"), "{msg}");
+        assert!(api.summary_model_warning("c/d:nitro", "zdr").is_some());
         assert_eq!((api.summary_model_warning("c/d", "deny"), api.summary_model_warning("c/d", "any")), (None, None));
+    }
+
+    #[test]
+    fn variant_suffixes_match_zdr_endpoints_and_stay_in_requests() {
+        let (api, _) = zdr_api(json!([
+            {"model_id": "m/a", "provider_name": "Beta", "tag": "beta/us", "supports_diarization": true},
+            {"model_id": "m/b", "supports_diarization": false},
+        ]));
+        assert_eq!(api.meeting_model_problem("m/a:nitro", "zdr"), None);
+        assert_eq!(api.meeting_model_problem("m/a:floor@beta", "zdr"), None);
+        assert!(api.meeting_model_problem("m/b:nitro", "zdr").is_some());
+        assert!(api.meeting_model_problem("m/missing:nitro", "zdr").is_some());
+
+        // The outgoing request still carries the `:nitro` / `:floor` suffix.
+        let http = FakeHttp::new(|_| chat_ok("hi"));
+        let (chat_api, _) = super::fake::api(http.clone());
+        chat_api.chat(&chat_request("a/b:nitro@groq")).unwrap();
+        assert_eq!(http.bodies()[0]["model"], "a/b:nitro");
     }
 
     // ------------------------------------------------------------ helpers
@@ -1572,6 +1626,19 @@ mod tests {
         assert_eq!(cost(json!({"cost": null})), None);
         assert_eq!(cost(json!({"cost": "0.5"})), Some(0.5));
         assert_eq!(cost(json!({"cost": "free"})), None);
+        assert_eq!(cost(json!({"cost": "NaN"})), None);
+        assert_eq!(cost(json!({"cost": "inf"})), None);
+        assert_eq!(cost(json!({"cost": "-inf"})), None);
+        assert_eq!(cost(json!({"cost": true})), None);
+        assert_eq!(cost(json!({"cost": false})), None);
+        assert_eq!(
+            cost(json!({"cost": 0, "is_byok": true, "cost_details": {"upstream_inference_cost": "NaN"}})),
+            Some(0.0)
+        );
+        assert_eq!(
+            cost(json!({"cost": 0, "is_byok": true, "cost_details": {"upstream_inference_cost": true}})),
+            Some(0.0)
+        );
         assert_eq!(
             cost(json!({"cost": 0, "is_byok": true, "cost_details": {"upstream_inference_cost": 4.79e-05}})),
             Some(4.79e-05)
@@ -1802,5 +1869,55 @@ mod tests {
         let url = format!("http://{}", closed.local_addr().unwrap());
         drop(closed);
         assert!(matches!(UreqHttp::new().send(&get(&url, 2000)), Err(HttpError::Other(_))));
+    }
+
+    #[test]
+    fn ureq_global_timeout_cuts_off_slow_trickle_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let head = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
+            if stream.write_all(head).is_err() {
+                return;
+            }
+            // Trickle 1 byte every 25 ms: each read is well under the 120 ms per-read timeout,
+            // so only `timeout_global` can cut the response off before 2.5 s.
+            for _ in 0..100 {
+                if stream.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let started = Instant::now();
+        let err = UreqHttp::new().send(&get(&url, 120)).unwrap_err();
+        assert_eq!(err, HttpError::Timeout);
+        assert!(started.elapsed() < Duration::from_millis(1000), "elapsed {:?}", started.elapsed());
+        let _ = server.join();
+    }
+
+    #[test]
+    fn zdr_checks_keep_free_variant_distinct_from_paid_base() {
+        let http = FakeHttp::new(|_| {
+            reply(
+                200,
+                json!({
+                    "data": [
+                        {"model_id": "acme/model", "provider_name": "Acme", "tag": "acme", "supports_diarization": true}
+                    ]
+                }),
+            )
+        });
+        let (api, _) = api(http);
+        assert!(api.summary_model_warning("acme/model:nitro", "zdr").is_none());
+        assert!(api.summary_model_warning("acme/model:floor", "zdr").is_none());
+        assert!(api.summary_model_warning("acme/model:free", "zdr").is_some());
+        assert!(api.meeting_model_problem("acme/model:nitro", "zdr").is_none());
+        assert!(api.meeting_model_problem("acme/model:floor", "zdr").is_none());
+        assert!(api.meeting_model_problem("acme/model:free", "zdr").is_some());
     }
 }

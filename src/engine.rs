@@ -291,7 +291,7 @@ pub enum InsertError {
 
 pub type Callback = Arc<dyn Fn() + Send + Sync>;
 
-/// A running global hotkey listener. Dropping it does not stop it.
+/// A running global hotkey listener. Dropping it stops it as well.
 pub trait Listener: Send {
     fn stop(&self);
     /// False if it could not hook into the keyboard (no permission) or has stopped.
@@ -400,6 +400,8 @@ struct State {
     recording: bool,
     /// True while Mic::start() is running.
     starting: bool,
+    /// True while stop_recording() is finishing up (sound/event) before deciding to enqueue.
+    stopping: bool,
     record_seq: u64,
     cap_timer: Option<Timer>,
     last_failed: Option<(PathBuf, f64)>,
@@ -553,10 +555,10 @@ impl Engine {
         lock(&self.inner.state).audio_stuck
     }
 
-    /// True while recording, starting the mic, processing, or with queued work.
+    /// True while recording, starting/stopping the mic, processing, or with queued work.
     pub fn active(&self) -> bool {
         let st = lock(&self.inner.state);
-        st.recording || st.starting || st.busy || !st.jobs.is_empty()
+        st.recording || st.starting || st.stopping || st.busy || !st.jobs.is_empty()
     }
 
     pub fn recording(&self) -> bool {
@@ -584,7 +586,16 @@ impl Engine {
         let late = on_done.clone();
         self.inner.post(
             Box::new(move |inner, _| {
+                let mut was_recording = false;
                 let result = (|| {
+                    {
+                        let mut st = lock(&inner.state);
+                        if st.recording {
+                            st.recording = false;
+                            cancel_cap(&mut st);
+                            was_recording = true;
+                        }
+                    }
                     if inner.mic.recording() {
                         inner.watch("stopping", inner.stop_deadline, || inner.mic.stop())?;
                     }
@@ -592,6 +603,9 @@ impl Engine {
                         inner.mic.start(inner.world.resolve_device(device.as_deref()).as_ref())
                     })
                 })();
+                if was_recording && !lock(&inner.state).audio_stuck {
+                    inner.restore_phase();
+                }
                 if !lock(&inner.state).audio_stuck {
                     on_done(result.err());
                 }
@@ -640,7 +654,7 @@ impl Engine {
         let Some((path, seconds)) = lock(&self.inner.state).last_failed.clone() else { return false };
         match fs::read(&path) {
             Ok(wav) => {
-                self.inner.enqueue(wav, seconds, false, true, Some(path));
+                self.inner.enqueue(wav, seconds, false, true, Some(path), None);
                 true
             }
             Err(e) => {
@@ -710,6 +724,28 @@ impl Inner {
         self.emit_for(g, Event::PhaseChanged { phase, model: model.map(String::from), queued });
     }
 
+    /// Restore the UI's phase after recording ends without enqueueing: Idle if no worker job is
+    /// busy or queued, otherwise re-emit the in-flight worker phase so the UI leaves "recording".
+    fn restore_phase(&self) {
+        let event = {
+            let mut st = lock(&self.state);
+            if !st.busy && st.jobs.is_empty() {
+                st.phase = Some((Phase::Idle, None));
+                Some(Event::idle())
+            } else {
+                match &st.phase {
+                    Some((phase, model)) if *phase != Phase::Idle => {
+                        Some(Event::PhaseChanged { phase: *phase, model: model.clone(), queued: st.jobs.len() })
+                    }
+                    _ => None,
+                }
+            }
+        };
+        if let Some(event) = event {
+            self.emit(event);
+        }
+    }
+
     // ------------------------------------------------------------ cancelling
 
     /// Drop the recording, queued jobs and the running job's result.
@@ -717,8 +753,9 @@ impl Inner {
         let mut st = lock(&self.state);
         let mut stopped = false;
         cancel_cap(&mut st);
-        if st.recording || st.starting {
+        if st.recording || st.starting || st.stopping {
             st.recording = false;
+            st.stopping = false;
             stopped = true;
         }
         if st.audio_started && !st.audio_stuck {
@@ -855,6 +892,7 @@ impl Inner {
             st.audio_stuck = true;
             st.recording = false;
             st.starting = false;
+            st.stopping = false;
             let mut tickets = vec![current];
             tickets.extend(st.audio_queue.drain(..).map(|c| c.ticket));
             tickets
@@ -868,7 +906,7 @@ impl Inner {
             ),
         ));
         self.play(Sound::Error);
-        self.emit(Event::idle());
+        self.restore_phase();
         for t in tickets {
             // release anyone waiting on them
             if let Some(f) = lock(&t.on_overdue).take() {
@@ -882,7 +920,7 @@ impl Inner {
     // These run on the audio thread, the only one that starts or stops the recorder.
 
     fn toggle(self: &Arc<Self>, epoch: u64) {
-        if self.mic.recording() { self.stop_recording(epoch) } else { self.start_recording(epoch) }
+        if lock(&self.state).recording { self.stop_recording(epoch) } else { self.start_recording(epoch) }
     }
 
     fn discard(self: &Arc<Self>) {
@@ -893,10 +931,14 @@ impl Inner {
         let idle = {
             let mut st = lock(&self.state);
             st.recording = false;
-            !st.busy && st.jobs.is_empty()
+            let idle = !st.busy && st.jobs.is_empty();
+            if idle {
+                st.phase = Some((Phase::Idle, None));
+            }
+            idle
         };
         if idle {
-            self.set_phase(Gen(None), Phase::Idle, None);
+            self.emit(Event::idle());
         }
     }
 
@@ -925,6 +967,12 @@ impl Inner {
     }
 
     fn start_recording(self: &Arc<Self>, epoch: u64) {
+        {
+            let st = lock(&self.state);
+            if st.recording || st.epoch != epoch {
+                return;
+            }
+        }
         if self.mic.recording() {
             return;
         }
@@ -988,39 +1036,62 @@ impl Inner {
     }
 
     fn stop_recording(self: &Arc<Self>, epoch: u64) {
-        cancel_cap(&mut lock(&self.state));
-        if !self.mic.recording() {
-            return;
+        {
+            let mut st = lock(&self.state);
+            cancel_cap(&mut st);
+            if !st.recording {
+                return;
+            }
         }
         let stopped = self.watch("stopping", self.stop_deadline, || self.mic.stop());
-        let (wav, seconds) = {
+        let (wav, seconds, accepted) = {
             let mut st = lock(&self.state);
             if st.audio_stuck {
                 return;
             }
             match stopped {
-                Ok(_) if st.epoch != epoch => return, // cancelled while stopping
-                Ok(clip) => {
+                Ok(_) if st.epoch != epoch => {
                     st.recording = false;
-                    clip
+                    return; // cancelled while stopping
+                }
+                Ok((wav, seconds)) => {
+                    let accepted = seconds >= MIN_SECONDS;
+                    st.recording = false;
+                    st.stopping = accepted;
+                    (wav, seconds, accepted)
                 }
                 Err(e) => {
                     st.recording = false;
                     drop(st);
                     self.emit(Event::notice(Severity::Error, format!("could not stop the recording: {e}")));
                     self.play(Sound::Error);
-                    self.emit(Event::idle());
+                    self.restore_phase();
                     return;
                 }
             }
         };
+        let _clear_stopping = ClearStopping(&self.state);
         self.play(Sound::Stop);
-        let accepted = seconds >= MIN_SECONDS;
         self.emit(Event::RecordingStopped { seconds, accepted });
         if !accepted {
+            // If an earlier dictation is still processing, re-emit its phase so UIs don't stick on idle.
+            let busy = {
+                let st = lock(&self.state);
+                st.busy || !st.jobs.is_empty()
+            };
+            if busy {
+                self.restore_phase();
+            }
             return;
         }
         if self.mic.peak() == 0 {
+            {
+                let mut st = lock(&self.state);
+                st.stopping = false;
+                if st.epoch != epoch {
+                    return;
+                }
+            }
             // Exactly zero signal: macOS hands out silence when the microphone permission is
             // missing (or the input is muted). Don't pay for it.
             self.emit(Event::notice(
@@ -1032,15 +1103,29 @@ impl Inner {
                 ),
             ));
             self.play(Sound::Error);
-            self.emit(Event::idle());
+            self.restore_phase();
             return;
         }
-        self.enqueue(wav, seconds, true, false, None);
+        self.enqueue(wav, seconds, true, false, None, Some(epoch));
     }
 
-    fn enqueue(&self, audio: Vec<u8>, seconds: f64, insert: bool, copy_only: bool, source_clip: Option<PathBuf>) {
+    fn enqueue(
+        &self,
+        audio: Vec<u8>,
+        seconds: f64,
+        insert: bool,
+        copy_only: bool,
+        source_clip: Option<PathBuf>,
+        expected_epoch: Option<u64>,
+    ) {
         let again = {
             let mut st = lock(&self.state);
+            if expected_epoch.is_some() {
+                st.stopping = false;
+            }
+            if expected_epoch.is_some_and(|e| st.epoch != e) {
+                return;
+            }
             let epoch = st.epoch;
             st.jobs.push_back(Job { audio, seconds, epoch, queued_at: Instant::now(), insert, copy_only, source_clip });
             self.jobs_changed.notify_all();
@@ -1189,7 +1274,7 @@ impl Inner {
                 if self.is_stale(g) {
                     return None;
                 }
-                if clip.is_none() && audio_format == "wav" {
+                if clip.is_none() && job.insert && audio_format == "wav" {
                     clip = self.save(g, &self.failed_dir, audio);
                 }
                 let kept =
@@ -1309,6 +1394,14 @@ fn cancel_cap(st: &mut State) {
     }
 }
 
+struct ClearStopping<'a>(&'a Mutex<State>);
+
+impl Drop for ClearStopping<'_> {
+    fn drop(&mut self) {
+        lock(self.0).stopping = false;
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1333,6 +1426,7 @@ pub(crate) mod tests {
         pub transcribe: Transcribe,
         pub cleanup: Cleanup,
         pub insert_error: Option<InsertError>,
+        pub on_play: Option<Box<dyn Fn(Sound) + Send + Sync>>,
         pub requests: Mutex<Vec<(SttRequest, Vec<u8>)>>,
         pub cleanups: Mutex<Vec<CleanupRequest>>,
         pub inserted: Mutex<Vec<(String, String)>>,
@@ -1352,6 +1446,7 @@ pub(crate) mod tests {
                     ..CleanupResult::default()
                 }),
                 insert_error: None,
+                on_play: None,
                 requests: Mutex::default(),
                 cleanups: Mutex::default(),
                 inserted: Mutex::default(),
@@ -1413,6 +1508,9 @@ pub(crate) mod tests {
         }
         fn play(&self, sound: Sound) {
             lock(&self.sounds).push(sound);
+            if let Some(hook) = &self.on_play {
+                hook(sound);
+            }
         }
         fn host_app(&self) -> String {
             "TestTerm".into()
@@ -1519,7 +1617,7 @@ pub(crate) mod tests {
             self.press();
         }
         fn enqueue(&self) {
-            self.engine.inner.enqueue(clip(), 1.0, true, false, None);
+            self.engine.inner.enqueue(clip(), 1.0, true, false, None, None);
         }
         fn wait_idle(&self) {
             self.engine.inner.call(|_, _| {});
@@ -2163,5 +2261,201 @@ pub(crate) mod tests {
         assert_eq!(rx.recv_timeout(SOON).unwrap().as_deref(), Some(STUCK_AGAIN));
         r.engine.shutdown();
         release.send(()).unwrap();
+    }
+
+    #[test]
+    fn cancel_between_stop_and_enqueue_drops_the_clip() {
+        // Window 1: cancel() while play(Sound::Stop) runs after mic.stop().
+        let (block, reached, release) = gate();
+        let once = AtomicBool::new(true);
+        let on_play = Box::new(move |sound| {
+            if sound == Sound::Stop && once.swap(false, SeqCst) {
+                block();
+            }
+        });
+        let r = rig(FakeWorld { on_play: Some(on_play), ..Default::default() }, FakeMic::default(), |_| {});
+        r.press();
+        let (_, hotkey, _) = lock(&r.world.hotkey).take().unwrap();
+        hotkey();
+        reached.recv_timeout(SOON).unwrap();
+        assert!(r.engine.active());
+        assert!(r.engine.cancel());
+        release.send(()).unwrap();
+        r.wait_idle();
+        assert!(r.requests().is_empty() && r.inserted().is_empty());
+
+        // Window 2: cancel() while emit(RecordingStopped) runs right before enqueue().
+        let (block, reached, release) = gate();
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::load(&Config::for_test(dir.path())).unwrap();
+        settings.model = "stt/model".into();
+        settings.cleanup = false;
+        let world = Arc::new(FakeWorld::default());
+        let mic = Arc::new(FakeMic::default());
+        let events = Arc::new(Mutex::new(vec![]));
+        let sink = events.clone();
+        let once = AtomicBool::new(true);
+        let engine = Engine::with_deadlines(
+            Arc::new(Mutex::new(settings)),
+            world.clone(),
+            mic.clone(),
+            dir.path().join("failed"),
+            move |e| {
+                let hit = matches!(e, Event::RecordingStopped { accepted: true, .. });
+                lock(&sink).push(e);
+                if hit && once.swap(false, SeqCst) {
+                    block();
+                }
+            },
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        engine.start().unwrap();
+        engine.inner.call(Inner::toggle);
+        let (_, hotkey, _) = lock(&world.hotkey).take().unwrap();
+        hotkey();
+        reached.recv_timeout(SOON).unwrap();
+        assert!(engine.active());
+        assert!(engine.cancel());
+        release.send(()).unwrap();
+        engine.inner.call(|_, _| {});
+        assert!(!engine.active());
+        assert!(lock(&world.requests).is_empty() && lock(&world.inserted).is_empty());
+    }
+
+    #[test]
+    fn hotkey_during_mic_test_does_not_stop_or_transcribe() {
+        // Toggle mode: pressing the hotkey must leave an active mic test alone.
+        let r = plain();
+        let (tx, rx) = mpsc::channel();
+        let started = tx.clone();
+        r.engine.start_mic_test(None, move |e| started.send((None, e)).unwrap());
+        assert_eq!(rx.recv_timeout(SOON).unwrap(), (None, None));
+        r.press();
+        r.press();
+        assert!(r.mic.recording() && !r.engine.recording());
+        assert_eq!(r.mic.stops.load(SeqCst), 0);
+        assert!(r.events().is_empty() && r.requests().is_empty() && r.inserted().is_empty());
+        r.engine.stop_mic_test(move |peak, e| tx.send((peak, e)).unwrap());
+        assert_eq!(rx.recv_timeout(SOON).unwrap(), (Some(3), None));
+
+        // Hold mode: press and release must leave an active mic test alone.
+        let r = rig(FakeWorld::default(), FakeMic::default(), |s| s.mode = "hold".into());
+        let (_, on, off) = lock(&r.world.hotkey).take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let started = tx.clone();
+        r.engine.start_mic_test(None, move |e| started.send((None, e)).unwrap());
+        assert_eq!(rx.recv_timeout(SOON).unwrap(), (None, None));
+        on();
+        off.unwrap()();
+        r.engine.inner.call(|_, _| {});
+        assert!(r.mic.recording() && !r.engine.recording());
+        assert_eq!(r.mic.stops.load(SeqCst), 0);
+        assert!(r.events().is_empty() && r.requests().is_empty() && r.inserted().is_empty());
+        r.engine.stop_mic_test(move |peak, e| tx.send((peak, e)).unwrap());
+        assert_eq!(rx.recv_timeout(SOON).unwrap(), (Some(3), None));
+    }
+
+    #[test]
+    fn start_mic_test_during_active_dictation_clears_recording_and_cap_timer() {
+        let r = rig(FakeWorld::default(), FakeMic::default(), |s| s.max_record_seconds = 60);
+        r.press();
+        assert!(r.engine.recording());
+        assert!(lock(&r.engine.inner.state).cap_timer.is_some());
+
+        let (tx, rx) = mpsc::channel();
+        r.engine.start_mic_test(None, move |e| tx.send(e).unwrap());
+        assert_eq!(rx.recv_timeout(SOON).unwrap(), None);
+        assert!(!r.engine.recording() && r.mic.recording());
+        assert!(lock(&r.engine.inner.state).cap_timer.is_none());
+        assert!(r.requests().is_empty() && r.inserted().is_empty());
+
+        let (tx, rx) = mpsc::channel();
+        r.engine.stop_mic_test(move |peak, e| tx.send((peak, e)).unwrap());
+        assert_eq!(rx.recv_timeout(SOON).unwrap(), (Some(3), None));
+        assert!(r.requests().is_empty() && r.inserted().is_empty());
+    }
+
+    #[test]
+    fn busy_worker_phase_is_not_clobbered_by_silence_stop_error_or_overdue() {
+        // Pure silence during an active worker job must restore the busy phase, not emit Idle.
+        let (block, reached, release) = gate();
+        let transcribe: Transcribe = Box::new(move |_, _, _| {
+            block();
+            heard("first")
+        });
+        let r = rig(FakeWorld { transcribe, ..Default::default() }, FakeMic { peak: 0, ..Default::default() }, |_| {});
+        r.enqueue();
+        reached.recv_timeout(SOON).unwrap();
+        r.dictate();
+        assert!(r.notices(Severity::Warn).iter().any(|m| m.contains("pure silence")));
+        assert_eq!(r.phases(), [Phase::Transcribing, Phase::Transcribing]);
+        assert_eq!(lock(&r.engine.inner.state).phase, Some((Phase::Transcribing, Some("stt/model".into()))));
+        release.send(()).unwrap();
+        r.wait_idle();
+        assert_eq!(r.phases(), [Phase::Transcribing, Phase::Transcribing, Phase::Idle]);
+        assert_eq!(r.inserted(), ["first"]);
+
+        // Stop error during an active worker job must restore the busy phase, not emit Idle.
+        let (block, reached, release) = gate();
+        let transcribe: Transcribe = Box::new(move |_, _, _| {
+            block();
+            heard("first")
+        });
+        let on_stop: Hook = Box::new(|| Err("device vanished".into()));
+        let r = rig(FakeWorld { transcribe, ..Default::default() }, FakeMic { on_stop, ..Default::default() }, |_| {});
+        r.enqueue();
+        reached.recv_timeout(SOON).unwrap();
+        r.dictate();
+        assert!(r.notices(Severity::Error).iter().any(|m| m.contains("device vanished")));
+        assert_eq!(r.phases(), [Phase::Transcribing, Phase::Transcribing]);
+        assert_eq!(lock(&r.engine.inner.state).phase, Some((Phase::Transcribing, Some("stt/model".into()))));
+        release.send(()).unwrap();
+        r.wait_idle();
+        assert_eq!(r.phases(), [Phase::Transcribing, Phase::Transcribing, Phase::Idle]);
+        assert_eq!(r.inserted(), ["first"]);
+
+        // Overdue mic call during an active worker job must restore the busy phase, not emit Idle.
+        let (block_stt, reached_stt, release_stt) = gate();
+        let (block_stop, _reached_stop, release_stop) = gate();
+        let transcribe: Transcribe = Box::new(move |_, _, _| {
+            block_stt();
+            heard("first")
+        });
+        let on_stop: Hook = Box::new(move || {
+            block_stop();
+            Ok(())
+        });
+        let r = rig_with(
+            FakeWorld { transcribe, ..Default::default() },
+            FakeMic { on_stop, ..Default::default() },
+            |_| {},
+            Duration::from_millis(30),
+        );
+        r.enqueue();
+        reached_stt.recv_timeout(SOON).unwrap();
+        r.dictate();
+        assert!(r.engine.audio_stuck());
+        assert!(r.notices(Severity::Error).iter().any(|m| m.contains("stuck while stopping")));
+        assert_eq!(r.phases(), [Phase::Transcribing, Phase::Transcribing]);
+        assert_eq!(lock(&r.engine.inner.state).phase, Some((Phase::Transcribing, Some("stt/model".into()))));
+        release_stt.send(()).unwrap();
+        r.wait_idle();
+        assert_eq!(r.phases(), [Phase::Transcribing, Phase::Transcribing, Phase::Idle]);
+        assert_eq!(r.inserted(), ["first"]);
+        r.engine.shutdown();
+        release_stop.send(()).unwrap();
+    }
+
+    #[test]
+    fn process_without_insert_does_not_save_failed_wav() {
+        let r = rig(FakeWorld { transcribe: fails(), ..Default::default() }, FakeMic::default(), |_| {});
+        let opts = ProcessOptions { seconds: 1.0, audio_format: "wav".into(), insert: false };
+        assert_eq!(r.engine.process(&clip(), &opts), None);
+        assert_eq!(r.failed_clips(), 0);
+        assert_eq!(r.last_failed(), None);
+        let failure = r.events().into_iter().find(|e| matches!(e, Event::Notice { level: Severity::Error, .. }));
+        let Some(Event::Notice { message, retryable: false, .. }) = failure else { panic!("{failure:?}") };
+        assert!(!message.contains("saved at"), "{message}");
     }
 }
