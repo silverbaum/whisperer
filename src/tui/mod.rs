@@ -25,15 +25,19 @@ pub mod ui;
 mod views;
 pub mod widgets;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use chrono::NaiveDateTime;
 use ratatui::layout::Rect;
 
 use crate::catalog::{self, ModelInfo, Source};
 use crate::config::{Config, Value, env_name};
 use crate::credentials::KeyCheck;
+use crate::devices::InputDevice;
 use crate::engine::{Engine, Event, Settings, SharedSettings, World};
 use crate::history::Entry;
 use crate::meeting::session::SessionEvent;
@@ -75,8 +79,17 @@ enum Message {
     Engine(Event),
     Meeting(SessionEvent),
     DevicesChanged,
+    /// Fresh microphone list from a background CoreAudio query, with a monotonic sequence number.
+    Inputs(u64, Vec<InputDevice>),
     /// Something about the stored meetings changed.
     MeetingsChanged,
+    /// Deleting a meeting finished on a background thread.
+    MeetingDeleted {
+        id: String,
+        error: Option<String>,
+    },
+    /// Retrying the last failed clip finished on a background thread.
+    Retried(bool),
     /// A meeting's summary was written again (or not).
     Summarized {
         name: String,
@@ -85,8 +98,9 @@ enum Message {
     },
     Models(catalog::Kind, Vec<ModelInfo>, Source),
     Recleaned(Box<Entry>, Recleaned),
-    /// The history now has this entry instead: `Recleaned`, after it was applied.
-    EntryUpdated(Box<Entry>, Recleaned),
+    /// The history now has this entry instead: `Recleaned`, after it was applied, and whether it
+    /// was saved to the history/list.
+    EntryUpdated(Box<Entry>, Recleaned, bool),
     KeyChecked(KeyCheck, Result<(), String>),
     /// The mic test with this number has started, or not.
     MicStarted(u64, Option<String>),
@@ -191,6 +205,10 @@ struct Cx {
     world: Arc<dyn World>,
     engine: Arc<Engine>,
     settings: SharedSettings,
+    inputs: Vec<InputDevice>,
+    inputs_seq: AtomicU64,
+    inputs_applied: u64,
+    recleaning: BTreeSet<(NaiveDateTime, String)>,
     update: UpdateState,
     mailbox: Mailbox,
     commands: Vec<Command>,
@@ -252,9 +270,31 @@ impl Cx {
         set.then(|| format!("saved, but {name} is set and overrides config.toml on the next launch"))
     }
 
+    /// Refresh the cached microphone list on a background thread; older completions are ignored.
+    fn refresh_inputs(&self) {
+        let seq = self.inputs_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let system = self.system.clone();
+        self.spawn("inputs", move |mailbox| {
+            mailbox.send(Message::Inputs(seq, system.list_inputs()));
+        });
+    }
+
+    fn is_recleaning(&self, entry: &Entry) -> bool {
+        self.recleaning.contains(&(entry.when(), entry.raw.clone()))
+    }
+
+    fn start_reclean(&mut self, entry: &Entry) -> bool {
+        self.recleaning.insert((entry.when(), entry.raw.clone()))
+    }
+
+    fn finish_reclean(&mut self, entry: &Entry) {
+        self.recleaning.remove(&(entry.when(), entry.raw.clone()));
+    }
+
     /// Run something slow on its own thread. Quitting doesn't wait for it, and it sends its
-    /// results even if the screen that started it is gone by then.
-    fn spawn(&self, name: &str, work: impl FnOnce(&Mailbox) + Send + 'static) {
+    /// results even if the screen that started it is gone by then. Returns false if the thread
+    /// could not be started.
+    fn spawn(&self, name: &str, work: impl FnOnce(&Mailbox) + Send + 'static) -> bool {
         let mailbox = self.mailbox.clone();
         let started = std::thread::Builder::new().name(format!("whisperer-{name}")).spawn(move || work(&mailbox));
         if let Err(e) = started {
@@ -263,6 +303,8 @@ impl Cx {
                 format!("could not start a thread: {e}"),
                 8.0,
             )));
+            return false;
         }
+        true
     }
 }

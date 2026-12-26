@@ -16,7 +16,7 @@ use super::ui::{
 };
 use super::views::clock;
 use super::widgets::{List, ScrollText};
-use super::{Cx, Message, Outcome, Screen};
+use super::{Cx, Mailbox, Message, Outcome, Screen};
 use crate::config::Paths;
 use crate::meeting::store::{self, Meeting};
 use crate::meeting::{labels, query};
@@ -148,7 +148,22 @@ fn ask_to_delete(meeting: &Meeting, cx: &mut Cx) {
     if store::busy(meeting) {
         return cx.notify(Severity::Warning, "This meeting is still being recorded or written", 4.0);
     }
-    cx.push(DeleteMeeting { meeting: meeting.clone(), buttons: vec![] });
+    cx.push(DeleteMeeting { meeting: meeting.clone(), buttons: vec![], deleting: false });
+}
+
+/// Reports a delete job that stopped unexpectedly (a panic), so the modal isn't stuck open.
+struct UnfinishedDelete<'a> {
+    id: Option<String>,
+    mailbox: &'a Mailbox,
+}
+
+impl Drop for UnfinishedDelete<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let error = Some("could not delete the meeting: stopped unexpectedly".into());
+            self.mailbox.send(Message::MeetingDeleted { id, error });
+        }
+    }
 }
 
 /// Asks before a meeting is deleted. Not a second press of the same key: this can't be undone, and
@@ -156,23 +171,27 @@ fn ask_to_delete(meeting: &Meeting, cx: &mut Cx) {
 struct DeleteMeeting {
     meeting: Meeting,
     buttons: Vec<(Rect, &'static str)>,
+    deleting: bool,
 }
 
 impl DeleteMeeting {
-    fn key(&self, key: &KeyEvent, cx: &mut Cx) {
+    fn key(&mut self, key: &KeyEvent, cx: &mut Cx) {
+        if self.deleting {
+            return;
+        }
         if is_key(key, "esc") || is_key(key, "n") || is_key(key, "q") {
             cx.close();
         } else if is_key(key, "y") {
-            match store::delete_idle(&self.meeting) {
-                Ok(()) => {
-                    cx.mailbox.send(Message::MeetingsChanged);
-                    cx.notify(Severity::Info, "Deleted the meeting", 3.0);
-                    cx.dismiss(Outcome::MeetingDeleted);
-                }
-                Err(e) => {
-                    cx.notify(Severity::Error, e, 6.0);
-                    cx.close();
-                }
+            self.deleting = true;
+            let meeting = self.meeting.clone();
+            if !cx.spawn("delete", move |mailbox| {
+                let mut guard = UnfinishedDelete { id: Some(meeting.id.clone()), mailbox };
+                let error = store::delete_idle(&meeting).err();
+                guard.id = None;
+                mailbox.send(Message::MeetingDeleted { id: meeting.id, error });
+            }) {
+                self.deleting = false;
+                cx.close();
             }
         }
     }
@@ -182,12 +201,14 @@ impl Screen for DeleteMeeting {
     fn draw(&mut self, c: &mut Canvas, area: Rect, cx: &Cx) {
         let m = &self.meeting;
         let name = Some(query::display_name(m)).filter(|n| !n.is_empty()).unwrap_or_else(|| "(no name)".into());
+        let note =
+            if self.deleting { "Deleting…" } else { "Its transcript, summary and audio are deleted for good." };
         let mut text = ScrollText::default();
         text.set(Text::from(vec![
             Line::from(styled(name, bold())),
             Line::from(styled(format!("{} · {}", started(m), clock(query::length_s(m))), dim())),
             Line::default(),
-            Line::from("Its transcript, summary and audio are deleted for good."),
+            Line::from(note),
         ]));
         let width = area.width.min(64);
         let height = text.height(width.saturating_sub(4)).saturating_add(4).min(area.height);
@@ -199,6 +220,9 @@ impl Screen for DeleteMeeting {
     }
 
     fn input(&mut self, input: &Input, cx: &mut Cx) {
+        if self.deleting {
+            return;
+        }
         match input {
             Input::Key(key) => self.key(key, cx),
             Input::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
@@ -211,8 +235,20 @@ impl Screen for DeleteMeeting {
         }
     }
 
+    fn message(&mut self, message: &Message, cx: &mut Cx) {
+        let Message::MeetingDeleted { id, error } = message else { return };
+        if *id != self.meeting.id {
+            return;
+        }
+        if error.is_none() {
+            cx.dismiss(Outcome::MeetingDeleted);
+        } else {
+            cx.close();
+        }
+    }
+
     fn bindings(&self, _cx: &Cx) -> Vec<Binding> {
-        vec![binding("y", "Delete"), binding("esc", "Keep it")]
+        if self.deleting { vec![] } else { vec![binding("y", "Delete"), binding("esc", "Keep it")] }
     }
 }
 
@@ -622,8 +658,9 @@ pub(super) mod tests {
         r.press(&["x"]);
         let _held = store::acquire(&m).unwrap().unwrap(); // while we were asking
         r.press(&["y"]);
+        r.wait_for("this meeting is still being recorded");
         assert!(m.path.exists());
-        r.sees("this meeting is still being recorded");
+        r.sees_not("Delete this meeting?");
     }
 
     #[test]

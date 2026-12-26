@@ -63,6 +63,9 @@ impl MeetingControl for Arc<FakeMeeting> {
     }
 }
 
+type OnCheckKey = Box<dyn FnOnce(&str) -> KeyCheck + Send>;
+type OnCheckUpdate = Box<dyn FnOnce() -> Result<Check, UpdateError> + Send>;
+
 /// Everything is granted and works unless a test changes a field.
 pub struct FakeSystem {
     pub granted: Mutex<HashSet<Permission>>,
@@ -71,6 +74,7 @@ pub struct FakeSystem {
     pub on_devices: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     pub key: Mutex<Option<(String, KeyOrigin)>>,
     pub key_check: Mutex<KeyCheck>,
+    pub on_check_key: Mutex<Option<OnCheckKey>>,
     pub save_error: Mutex<Option<String>>,
     pub saved_keys: Mutex<Vec<String>>,
     pub models: Mutex<(Vec<ModelInfo>, Source)>,
@@ -79,6 +83,7 @@ pub struct FakeSystem {
     pub opened: Mutex<Vec<(PathBuf, bool)>>,
     pub open_error: Mutex<Option<String>>,
     pub update: Mutex<Result<Check, UpdateError>>,
+    pub on_check_update: Mutex<Option<OnCheckUpdate>>,
     pub installed: Mutex<Result<String, UpdateError>>,
     pub meeting: Arc<FakeMeeting>,
     pub summary: Mutex<(bool, String)>,
@@ -110,6 +115,7 @@ impl Default for FakeSystem {
             on_devices: Mutex::default(),
             key: Mutex::new(Some(("sk-or-v1-0123456789abcdef".into(), KeyOrigin::Keychain))),
             key_check: Mutex::new(KeyCheck { ok: true, ..KeyCheck::default() }),
+            on_check_key: Mutex::default(),
             save_error: Mutex::default(),
             saved_keys: Mutex::default(),
             models: Mutex::new((vec![model("acme/one", "$1.00/M"), model("acme/two", "$2.00/M")], Source::Live)),
@@ -117,6 +123,7 @@ impl Default for FakeSystem {
             opened: Mutex::default(),
             open_error: Mutex::default(),
             update: Mutex::new(Err(UpdateError("this is a test".into()))),
+            on_check_update: Mutex::default(),
             installed: Mutex::new(Ok("9.9.9".into())),
             meeting: Arc::new(FakeMeeting {
                 state: Mutex::new(State::Idle),
@@ -149,7 +156,11 @@ impl System for FakeSystem {
     fn api_key(&self) -> Option<(String, KeyOrigin)> {
         lock(&self.key).clone()
     }
-    fn check_key(&self, _key: &str) -> KeyCheck {
+    fn check_key(&self, key: &str) -> KeyCheck {
+        let hook = lock(&self.on_check_key).take();
+        if let Some(f) = hook {
+            return f(key);
+        }
         lock(&self.key_check).clone()
     }
     fn save_key(&self, key: &str) -> Result<(), String> {
@@ -168,6 +179,10 @@ impl System for FakeSystem {
         lock(&self.open_error).clone().map_or(Ok(()), Err)
     }
     fn check_update(&self) -> Result<Check, UpdateError> {
+        let hook = lock(&self.on_check_update).take();
+        if let Some(f) = hook {
+            return f();
+        }
         lock(&self.update).clone()
     }
     fn install_update(&self, _found: &Check) -> Result<String, UpdateError> {

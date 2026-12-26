@@ -111,6 +111,8 @@ struct Dashboard {
     session_count: usize,
     last_cost: Option<f64>,
     last_time: Option<f64>,
+    retrying: bool,
+    retry_error: bool,
 }
 
 fn today() -> NaiveDate {
@@ -154,7 +156,21 @@ impl App {
         });
         let update = UpdateState::default();
         let engine = Arc::new(engine);
-        let cx = Cx { config, system, world, engine, settings, update, mailbox, commands: vec![] };
+        let inputs = system.list_inputs();
+        let cx = Cx {
+            config,
+            system,
+            world,
+            engine,
+            settings,
+            inputs,
+            inputs_seq: std::sync::atomic::AtomicU64::new(0),
+            inputs_applied: 0,
+            recleaning: std::collections::BTreeSet::new(),
+            update,
+            mailbox,
+            commands: vec![],
+        };
         let table = List::table(&[("when", Some(WHEN_W)), ("text", None), ("cost", Some(COST_W))]);
         let mut dashboard = Dashboard {
             status: Status::new(32),
@@ -182,8 +198,10 @@ impl App {
             session_count: 0,
             last_cost: None,
             last_time: None,
+            retrying: false,
+            retry_error: false,
         };
-        dashboard.refresh_mic(&cx);
+        dashboard.update_device_label(&cx);
         dashboard.refilter(None);
         App {
             cx,
@@ -234,7 +252,22 @@ impl App {
         self.cx.mailbox.send(message);
     }
 
+    #[cfg(test)]
+    pub(super) fn retrying(&self) -> bool {
+        self.dashboard.retrying
+    }
+
     fn message(&mut self, message: Message) {
+        if let Message::Inputs(seq, inputs) = &message {
+            if *seq < self.cx.inputs_applied {
+                return;
+            }
+            self.cx.inputs_applied = *seq;
+            self.cx.inputs.clone_from(inputs);
+        }
+        if let Message::Recleaned(old, _) = &message {
+            self.cx.finish_reclean(old);
+        }
         self.dashboard.message(&message, &mut self.cx);
         match message {
             Message::Notify(toast) => self.toasts.push(toast),
@@ -259,6 +292,9 @@ impl App {
                     self.toast_areas.remove(i);
                 } else if let Some(key) = self.footer.iter().find(|(a, _)| a.contains(at)).and_then(|f| parse_key(f.1))
                 {
+                    if self.stack.is_empty() {
+                        self.dashboard.filter_focused = false;
+                    }
                     self.pass_on(&Input::Key(key));
                 } else {
                     self.pass_on(input);
@@ -403,6 +439,14 @@ fn boxed(c: &mut Canvas, area: Rect, style: Style) -> Rect {
 }
 
 impl Dashboard {
+    fn watch_inputs(&mut self, cx: &Cx) {
+        if self.device_watcher.is_none() {
+            // Called on CoreAudio's thread, which must not wait for ours: just send.
+            let mailbox = cx.mailbox.clone();
+            self.device_watcher = Some(cx.system.watch_inputs(Box::new(move || mailbox.send(Message::DevicesChanged))));
+        }
+    }
+
     /// What needs the user's permissions and the hotkey; put off until setup is done.
     fn begin(&mut self, cx: &mut Cx) {
         if !self.engine_started {
@@ -412,11 +456,7 @@ impl Dashboard {
             }
         }
         self.check_permissions(cx);
-        if self.device_watcher.is_none() {
-            // Called on CoreAudio's thread, which must not wait for ours: just send.
-            let mailbox = cx.mailbox.clone();
-            self.device_watcher = Some(cx.system.watch_inputs(Box::new(move || mailbox.send(Message::DevicesChanged))));
-        }
+        self.watch_inputs(cx);
     }
 
     // ------------------------------------------------------------ drawing
@@ -600,7 +640,8 @@ impl Dashboard {
     }
 
     /// Record a new cleanup of `old`: its cost always, its text if it worked.
-    fn recleaned(&mut self, old: &Entry, result: &Recleaned, cx: &mut Cx) -> Entry {
+    /// Returns the updated entry and whether it was saved into the history/list.
+    fn recleaned(&mut self, old: &Entry, result: &Recleaned, cx: &mut Cx) -> (Entry, bool) {
         self.session_cost += result.cost.unwrap_or(0.0);
         let mut new = old.clone();
         new.cleanup_cost = engine::total_cost(old.cleanup_cost, result.cost);
@@ -611,26 +652,63 @@ impl Dashboard {
             new.cleanup_outcome = Some(if result.text == old.raw { "unchanged" } else { "changed" }.into());
             new.cleanup_provider = result.provider.clone().or(new.cleanup_provider);
         }
+        let mut saved = true;
         if new != *old {
-            if self.history.size() > 0
-                && let Err(e) = self.history.replace(old, &new)
-            {
-                cx.notify(Severity::Warning, format!("could not save it to the history: {e}"), 8.0);
+            if self.history.size() > 0 {
+                match self.history.replace(old, &new) {
+                    Ok(true) => {}
+                    Ok(false) => saved = false,
+                    Err(e) => {
+                        saved = false;
+                        cx.notify(Severity::Warning, format!("could not save it to the history: {e}"), 8.0);
+                    }
+                }
             }
             let selected = self.selected();
             if let Some(i) = self.entries.iter().rposition(|e| e == old) {
                 self.entries[i] = new.clone();
                 self.refilter(selected);
+            } else {
+                saved = false;
             }
         }
-        new
+        (new, saved)
     }
 
     // ------------------------------------------------------------ microphone and permissions
 
+    fn update_device_label(&mut self, cx: &Cx) {
+        self.device_label = device_label(cx.settings().device.as_deref(), &cx.inputs);
+    }
+
     fn refresh_mic(&mut self, cx: &Cx) {
         self.mic_refresh = None;
-        self.device_label = device_label(cx.settings().device.as_deref(), &cx.system.list_inputs());
+        cx.refresh_inputs();
+    }
+
+    fn retry_failed(&mut self, cx: &mut Cx) {
+        if self.retrying {
+            return;
+        }
+        self.retrying = true;
+        self.retry_error = false;
+        let engine = cx.engine.clone();
+        if !cx.spawn("retry", move |mailbox| {
+            struct Unfinished<'a>(Option<&'a Mailbox>);
+            impl Drop for Unfinished<'_> {
+                fn drop(&mut self) {
+                    if let Some(mailbox) = self.0 {
+                        mailbox.send(Message::Retried(false));
+                    }
+                }
+            }
+            let mut guard = Unfinished(Some(mailbox));
+            let retrying = engine.retry_last_failed();
+            guard.0 = None;
+            mailbox.send(Message::Retried(retrying));
+        }) {
+            self.retrying = false;
+        }
     }
 
     /// Show one warning line while something is missing, looking again every 2 s until all is
@@ -668,6 +746,23 @@ impl Dashboard {
             Message::Engine(event) => self.engine_event(event, cx),
             Message::Meeting(event) => self.meeting_event(event, cx),
             Message::DevicesChanged => self.mic_refresh = Some(Instant::now() + MIC_REFRESH_DEBOUNCE),
+            Message::Inputs(_, _) => self.update_device_label(cx),
+            Message::MeetingDeleted { error, .. } => match error {
+                None => {
+                    cx.mailbox.send(Message::MeetingsChanged);
+                    cx.notify(Severity::Info, "Deleted the meeting", 3.0);
+                }
+                Some(e) => cx.notify(Severity::Error, e, 6.0),
+            },
+            Message::Retried(retrying) => {
+                self.retrying = false;
+                let had_error = std::mem::take(&mut self.retry_error);
+                if *retrying {
+                    cx.notify(Severity::Info, "Retrying saved clip…", 3.0);
+                } else if !had_error {
+                    cx.notify(Severity::Info, "No failed recording to retry", 3.0);
+                }
+            }
             Message::Summarized { name, ok, said } => {
                 cx.mailbox.send(Message::MeetingsChanged);
                 if *ok {
@@ -677,8 +772,8 @@ impl Dashboard {
                 }
             }
             Message::Recleaned(old, result) => {
-                let new = self.recleaned(old, result, cx);
-                cx.mailbox.send(Message::EntryUpdated(Box::new(new), result.clone()));
+                let (new, saved) = self.recleaned(old, result, cx);
+                cx.mailbox.send(Message::EntryUpdated(Box::new(new), result.clone(), saved));
             }
             _ => {}
         }
@@ -713,6 +808,12 @@ impl Dashboard {
                 self.add_history(d, cx);
             }
             Event::Notice { message, level, retryable } => {
+                if self.retrying
+                    && *level == engine::Severity::Error
+                    && message.starts_with("could not read saved clip ")
+                {
+                    self.retry_error = true;
+                }
                 let (severity, seconds) = match level {
                     engine::Severity::Info => (Severity::Info, 4.0),
                     engine::Severity::Warn => (Severity::Warning, 8.0),
@@ -917,14 +1018,12 @@ impl Dashboard {
         } else if is("r") {
             self.copy(true, cx);
         } else if is("R") {
-            let retrying = cx.engine.retry_last_failed();
-            let said = if retrying { "Retrying saved clip…" } else { "No failed recording to retry" };
-            cx.notify(Severity::Info, said, 3.0);
+            self.retry_failed(cx);
         } else if is("x") {
             self.delete_entry(cx);
         } else if is("v") {
             if let Some(i) = self.selected() {
-                cx.push(FullText::new(self.entries[i].clone()));
+                cx.push(FullText::new(self.entries[i].clone(), cx.is_recleaning(&self.entries[i])));
             }
         } else if is("p") {
             self.fix_permissions(cx);
@@ -1006,7 +1105,7 @@ impl Dashboard {
                 let said = format!("Microphone: {}", device.as_deref().unwrap_or("system default"));
                 let value = Value::Str(device.clone().unwrap_or_else(|| "default".into()));
                 lock(&cx.settings).device = device;
-                self.refresh_mic(cx);
+                self.update_device_label(cx);
                 self.save(cx, "device", Some(value), said);
             }
             Outcome::Keyterms { file_changed, enabled } => {
@@ -1060,11 +1159,12 @@ impl Dashboard {
                 let value = Value::Str(device.clone().unwrap_or_else(|| "default".into()));
                 lock(&cx.settings).device = device;
                 let warning = cx.persist("device", Some(&value)); // also creates config.toml
-                self.refresh_mic(cx);
+                self.update_device_label(cx);
                 let hotkey = pretty_hotkey(&cx.settings().hotkey);
                 cx.notify(Severity::Info, format!("Ready. Press {hotkey} in any app to dictate."), 6.0);
                 warn(cx, warning);
                 self.begin(cx);
+                self.refresh_mic(cx);
             }
         }
     }

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crossterm::event::{KeyCode, KeyModifiers, MouseEventKind};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Text};
@@ -165,6 +165,7 @@ impl SpeakersScreen {
         let on_buttons = self.on_buttons();
         let form = if on_buttons { &mut self.button_form } else { &mut self.card_form };
         form.focus = Some(id);
+        form.reveal();
     }
 
     /// Move the focus, around the ends (Tab) or stopping at them (arrows).
@@ -288,9 +289,9 @@ impl Screen for SpeakersScreen {
                     .card_form
                     .input(input, card_rows(&mut self.cards))
                     .or_else(|| self.button_form.input(input, button_rows(&mut self.buttons)));
-                // The wheel reports the focused widget, which is no reason to move the focus.
-                if let (MouseEventKind::Down(_), Some((id, _))) = (mouse.kind, replied) {
-                    self.focus_on(id);
+                // As the form does: only the left button moves the focus, and nothing scrolls then.
+                if let (MouseEventKind::Down(MouseButton::Left), Some((id, _))) = (mouse.kind, replied) {
+                    self.focus = id;
                 }
                 replied
             }
@@ -502,6 +503,55 @@ mod tests {
         r.size = (80, 24);
         r.click("Save");
         assert_eq!(names(&m), [pair("Speaker 8", "Zoë")]);
+    }
+
+    #[test]
+    fn returning_from_save_after_scrolling_up_reveals_the_last_card() {
+        let segments: Vec<_> =
+            (0..8).map(|i| segment(f64::from(i) * 5.0, f64::from(i) * 5.0 + 4.0, i.into(), "hello there")).collect();
+        let (mut r, _) = open(segments);
+        r.size = (80, 24);
+        // Reach Save via Me(7) so card_form.focus and card_form.revealed are both Id::Me(7).
+        for _ in 0..7 {
+            r.press(&["enter"]);
+            r.draw();
+        }
+        r.press(&["tab", "tab"]);
+        r.sees("▸ Save ◂");
+        r.sees("name of Speaker 8");
+        // Scroll the card list back to the top while focus remains on Save.
+        let wheel = crossterm::event::MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 20,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+        for _ in 0..20 {
+            r.app.input(&Input::Mouse(wheel));
+        }
+        r.sees("Speaker 1");
+        r.sees_not("name of Speaker 8");
+        // Shift+Tab moves back to Id::Me(7) (unchanged card_form.focus) and must reveal it.
+        r.press(&["backtab"]);
+        r.sees("name of Speaker 8");
+    }
+
+    #[test]
+    fn a_right_click_does_not_take_the_focus_from_the_form_that_gets_the_keys() {
+        let (mut r, _) = open(vec![segment(0.0, 4.0, 0, "hello"), segment(5.0, 9.0, 1, "there")]);
+        let lines = r.lines();
+        let y = lines.iter().position(|l| l.contains("name of Speaker 2")).unwrap();
+        let x = lines[y].chars().take_while(|c| *c != 'n').count();
+        let kind = MouseEventKind::Down(MouseButton::Right);
+        let (column, row) = (x as u16, y as u16);
+        r.app.input(&Input::Mouse(crossterm::event::MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }));
+        r.type_text("Anna");
+        r.sees("Anna");
+        // The next stop after the first name is its own switch, then the second name.
+        r.press(&["tab", "tab"]);
+        r.type_text("Ben");
+        r.sees("Anna");
+        r.sees("Ben");
     }
 
     #[test]

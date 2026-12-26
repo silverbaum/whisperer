@@ -8,14 +8,15 @@ use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
+use super::system::System;
 use super::ui::{
     ACCENT, Binding, Canvas, Form, Input, Reply, Row, bold, dim, row, styled, text, text_cell, widget, widget_cell,
 };
 use super::views::{Meter, pretty_hotkey};
 use super::widgets::{Button, List, TextInput};
-use super::{Cx, FRAME, Message, Outcome, Screen};
-use crate::credentials::{self, KeyOrigin};
-use crate::devices;
+use super::{Cx, FRAME, Mailbox, Message, Outcome, Screen};
+use crate::credentials::{self, KeyCheck, KeyOrigin};
+use crate::devices::{self, InputDevice};
 use crate::engine::Engine;
 use crate::permissions::{DICTATION, Permission};
 
@@ -143,6 +144,7 @@ pub struct Onboarding {
     engine: Arc<Engine>,
     form: Form<Id>,
     w: Widgets,
+    inputs: Vec<InputDevice>,
     /// The microphones' names, as listed after "System default".
     devices: Vec<String>,
     checking: bool,
@@ -152,20 +154,30 @@ pub struct Onboarding {
     permission_check: Option<Instant>,
 }
 
+/// Reports a key check that ends unexpectedly (a panic), so onboarding isn't locked for good.
+struct UnfinishedKey<'a>(Option<&'a Mailbox>);
+
+impl Drop for UnfinishedKey<'_> {
+    fn drop(&mut self) {
+        if let Some(mailbox) = self.0 {
+            let check = KeyCheck { error: Some("the check stopped unexpectedly".into()), ..KeyCheck::default() };
+            mailbox.send(Message::KeyChecked(check, Ok(())));
+        }
+    }
+}
+
+fn run_key_check(system: &dyn System, key: &str, mailbox: &Mailbox) {
+    let mut guard = UnfinishedKey(Some(mailbox));
+    let check = system.check_key(key);
+    let saved = if check.ok { system.save_key(key) } else { Ok(()) };
+    guard.0 = None;
+    mailbox.send(Message::KeyChecked(check, saved));
+}
+
 impl Onboarding {
     pub fn new(cx: &Cx) -> Self {
-        let inputs = cx.system.list_inputs();
-        let system = inputs.iter().find(|d| d.is_default).map_or("none", |d| &d.name);
-        let mut rows = vec![vec![Line::from(vec!["System default ".into(), styled(format!("({system})"), dim())])]];
-        rows.extend(inputs.iter().map(|d| vec![Line::from(d.name.clone())]));
         let mut mics = List::default();
         mics.max_rows = 6;
-        mics.set(rows);
-        let devices: Vec<String> = inputs.iter().map(|d| d.name.clone()).collect();
-        let wanted = cx.settings().device.filter(|s| !devices::is_default_spec(s));
-        if let Some(found) = wanted.and_then(|spec| devices::find(&spec, &inputs).map(|d| d.name.clone())) {
-            mics.selected = devices.iter().position(|name| *name == found).map_or(0, |i| i + 1);
-        }
 
         let (key, key_status) = match cx.system.api_key() {
             Some((key, origin)) => {
@@ -198,13 +210,29 @@ impl Onboarding {
             engine: cx.engine.clone(),
             form: Form::new(focus),
             w,
-            devices,
+            inputs: vec![],
+            devices: vec![],
             checking: false,
             test: 0,
             permission_check: None,
         };
+        let wanted = cx.settings().device.filter(|s| !devices::is_default_spec(s));
+        screen.set_inputs(&cx.inputs, wanted.as_deref());
         screen.check_permissions(cx);
         screen
+    }
+
+    fn set_inputs(&mut self, inputs: &[InputDevice], select_spec: Option<&str>) {
+        let prev = self.w.device(&self.devices);
+        let system = inputs.iter().find(|d| d.is_default).map_or("none", |d| &d.name);
+        let mut rows = vec![vec![Line::from(vec!["System default ".into(), styled(format!("({system})"), dim())])]];
+        rows.extend(inputs.iter().map(|d| vec![Line::from(d.name.clone())]));
+        self.inputs = inputs.to_vec();
+        self.devices = inputs.iter().map(|d| d.name.clone()).collect();
+        self.w.mics.set(rows);
+        let target = select_spec.and_then(|spec| devices::find(spec, inputs).map(|d| d.name.clone())).or(prev);
+        self.w.mics.selected =
+            target.and_then(|name| self.devices.iter().position(|n| *n == name).map(|i| i + 1)).unwrap_or(0);
     }
 
     /// Only missing permissions are listed; they vanish when granted.
@@ -229,11 +257,10 @@ impl Onboarding {
         self.w.key_status = styled("Checking with OpenRouter…", dim());
         (self.checking, save.disabled) = (true, true);
         let system = cx.system.clone();
-        cx.spawn("key", move |mailbox| {
-            let check = system.check_key(&key);
-            let saved = if check.ok { system.save_key(&key) } else { Ok(()) };
-            mailbox.send(Message::KeyChecked(check, saved));
-        });
+        if !cx.spawn("key", move |mailbox| run_key_check(&*system, &key, mailbox)) {
+            (self.checking, save.disabled) = (false, false);
+            self.w.key_status = coloured("✗ Could not start the check.", Color::Red);
+        }
     }
 
     fn start_mic_test(&mut self, cx: &mut Cx) {
@@ -369,6 +396,7 @@ impl Screen for Onboarding {
                     }
                 };
             }
+            Message::Inputs(_, inputs) if *inputs != self.inputs => self.set_inputs(inputs, None),
             Message::MicStarted(test, error) if *test == self.test => self.mic_started(error.as_deref()),
             Message::MicStopped { test, peak, error } if *test == self.test => {
                 self.mic_stopped(*peak, error.as_deref());
@@ -599,6 +627,23 @@ mod tests {
         let mic = r.mic.clone();
         r.app.shutdown();
         wait(&mut r, |_| !mic.recording.load(SeqCst));
+    }
+
+    #[test]
+    fn a_panic_in_check_key_re_enables_the_button() {
+        let mut r = start(without_key());
+        *lock(&r.system.on_check_key) = Some(Box::new(|_| panic!("boom")));
+        r.paste(KEY);
+        r.click("Check & save");
+        r.wait_for("stopped unexpectedly");
+        assert!(lock(&r.system.saved_keys).is_empty());
+
+        // The button is enabled again and a retry succeeds.
+        *lock(&r.system.key_check) =
+            KeyCheck { ok: true, usage: Some(0.0), limit_remaining: Some(5.0), ..KeyCheck::default() };
+        r.click("Check & save");
+        r.wait_for("✓ Saved to the Keychain");
+        assert_eq!(*lock(&r.system.saved_keys), [KEY]);
     }
 
     #[test]

@@ -99,19 +99,34 @@ fn next(text: &str, at: usize) -> usize {
     stops(text, line).find(|&stop| stop > at).unwrap_or(text.len())
 }
 
-/// Letters and digits, with whatever takes no room (accents) going with them.
-fn in_word(c: char) -> bool {
-    c.is_alphanumeric() || (!c.is_control() && width_of(c.encode_utf8(&mut [0; 4])) == 0)
+/// A grapheme cluster counts as part of a word if it contains a letter or digit (never a bare
+/// zero-width VS16/ZWJ inside an emoji).
+fn word_cluster(g: &str) -> bool {
+    g.chars().any(char::is_alphanumeric)
 }
 
 fn word_left(text: &str, at: usize) -> usize {
-    let head = text[..at].trim_end_matches(|c| !in_word(c));
-    head.trim_end_matches(in_word).len()
+    let parts = clusters(&text[..at]);
+    let mut i = parts.len();
+    while i > 0 && !word_cluster(parts[i - 1]) {
+        i -= 1;
+    }
+    while i > 0 && word_cluster(parts[i - 1]) {
+        i -= 1;
+    }
+    parts[..i].iter().map(|g| g.len()).sum()
 }
 
 fn word_right(text: &str, at: usize) -> usize {
-    let tail = text[at..].trim_start_matches(|c| !in_word(c));
-    snap(text, text.len() - tail.trim_start_matches(in_word).len())
+    let parts = clusters(&text[at..]);
+    let mut i = 0;
+    while i < parts.len() && !word_cluster(parts[i]) {
+        i += 1;
+    }
+    while i < parts.len() && word_cluster(parts[i]) {
+        i += 1;
+    }
+    at + parts[..i].iter().map(|g| g.len()).sum::<usize>()
 }
 
 /// The place `column` columns into `part`, a stretch of `text`.
@@ -1248,6 +1263,60 @@ mod tests {
         press(&mut input, &["left", "ctrl+u"]);
         assert_eq!(input.value, "d");
         assert_eq!(press(&mut input, &["ctrl+u", "ctrl+e", "backspace"]), [Reply::Used, Reply::Used, Reply::Changed]);
+    }
+
+    #[test]
+    fn word_motion_and_deletion_never_trap_or_corrupt_emojis() {
+        let heart = "\u{2764}\u{fe0f}";
+        let ctrl_left = Input::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        let ctrl_right = Input::Key(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        let alt_b = alt(KeyCode::Char('b'));
+
+        for sample in [format!("hello {heart}"), format!("a {FAMILY}")] {
+            assert_eq!(word_left(&sample, sample.len()), 0, "{sample:?}");
+            assert_eq!(word_right(&sample, 0), sample.find(' ').unwrap(), "{sample:?}");
+            assert_eq!(word_right(&sample, sample.find(' ').unwrap()), sample.len(), "{sample:?}");
+
+            // TextInput: Ctrl+Left and Alt+B step cleanly past the emoji to start of word.
+            let mut input = TextInput::new(&sample, "");
+            input.input(&ctrl_left);
+            type_in(&mut input, "|");
+            assert_eq!(input.value, format!("|{sample}"));
+
+            let mut input = TextInput::new(&sample, "");
+            input.input(&alt_b);
+            type_in(&mut input, "|");
+            assert_eq!(input.value, format!("|{sample}"));
+
+            // TextInput: Ctrl+W deletes the whole word + emoji without leaving orphan VS16/ZWJ/heart.
+            let mut input = TextInput::new(&format!("keep {sample}"), "");
+            press(&mut input, &["ctrl+w"]);
+            assert_eq!(input.value, "keep ");
+            assert!(!input.value.contains('\u{2764}') && !input.value.contains('\u{200d}'));
+
+            // TextArea: Ctrl+Left, Alt+B, Ctrl+Right, and Ctrl+W behave cleanly on cluster boundaries.
+            let mut area = TextArea::new(&sample);
+            press(&mut area, &["ctrl+end"]);
+            area.input(&ctrl_left);
+            type_in(&mut area, "|");
+            assert_eq!(area.text(), format!("|{sample}"));
+
+            let mut area = TextArea::new(&sample);
+            press(&mut area, &["ctrl+end"]);
+            area.input(&alt_b);
+            type_in(&mut area, "|");
+            assert_eq!(area.text(), format!("|{sample}"));
+
+            let mut area = TextArea::new(&format!("keep {sample}"));
+            press(&mut area, &["ctrl+end", "ctrl+w"]);
+            assert_eq!(area.text(), "keep ");
+
+            let mut area = TextArea::new(&sample);
+            area.input(&ctrl_right);
+            area.input(&ctrl_right);
+            type_in(&mut area, "!");
+            assert_eq!(area.text(), format!("{sample}!"));
+        }
     }
 
     #[test]

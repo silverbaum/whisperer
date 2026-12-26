@@ -16,6 +16,7 @@ use crate::engine::tests::{FakeMic, FakeWorld, usage};
 use crate::engine::{self, Dictation, Event, Phase, Settings};
 use crate::history::History;
 use crate::meeting::session::{SessionEvent, State};
+use crate::openrouter::{ApiError, Transcript};
 use crate::permissions::Permission;
 use crate::util::lock;
 
@@ -267,7 +268,67 @@ fn notices_are_shown_and_say_how_to_retry_when_that_helps() {
     assert!(screen.contains("transcription failed: 503 (press shift+r to retry)"), "{screen}");
     assert!(!screen.contains("plain error (press"), "{screen}");
     r.press(&["R"]);
-    r.sees("No failed recording to retry");
+    r.wait_for("No failed recording to retry");
+}
+
+#[test]
+fn shift_r_retries_a_saved_failed_clip_and_reports_a_deleted_one() {
+    // 1. A failed clip is saved; Shift+R retries it, copies to clipboard, and updates history.
+    let world = FakeWorld {
+        transcribe: Box::new(|attempt, _, _| {
+            if attempt == 1 {
+                Err(ApiError::http(503, "service unavailable"))
+            } else {
+                Ok(Transcript { text: "Recovered clip.".into(), usage: usage(0.001), ..Transcript::default() })
+            }
+        }),
+        ..FakeWorld::default()
+    };
+    let mut r = Setup { world, ..Setup::default() }.start(|_, _| {});
+    let press = |r: &Rig| lock(&r.world.hotkey).as_ref().unwrap().1();
+    press(&r);
+    r.wait_for("recording");
+    press(&r);
+    r.wait_for("(press shift+r");
+    assert!(
+        std::fs::read_dir(r.config.paths.failed_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.path().extension().is_some_and(|x| x == "wav")),
+        "failed clip should be saved"
+    );
+
+    r.press(&["R"]);
+    r.wait_for("Recovered clip.");
+    r.wait_for("Retried clip copied to the clipboard");
+    assert_eq!(copied(&r), ["Recovered clip."]);
+    assert!(lock(&r.world.inserted).is_empty(), "retry must copy, not insert into the terminal");
+    assert_eq!(saved_texts(&r), ["Recovered clip."]);
+    r.app.shutdown();
+
+    // 2. If the saved clip was deleted before Shift+R, report the read error cleanly.
+    let world = FakeWorld {
+        transcribe: Box::new(|_, _, _| Err(ApiError::http(503, "service unavailable"))),
+        ..FakeWorld::default()
+    };
+    let mut r = Setup { world, ..Setup::default() }.start(|_, _| {});
+    let press = |r: &Rig| lock(&r.world.hotkey).as_ref().unwrap().1();
+    press(&r);
+    r.wait_for("recording");
+    press(&r);
+    r.wait_for("(press shift+r");
+    for entry in std::fs::read_dir(r.config.paths.failed_dir()).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+
+    r.press(&["R"]);
+    r.wait_for("could not read saved clip");
+    r.wait(|r| !r.app.retrying());
+    r.sees_not("No failed recording to retry");
+    // A subsequent Shift+R sees that the missing failed clip was cleared.
+    r.press(&["R"]);
+    r.wait_for("No failed recording to retry");
+    r.app.shutdown();
 }
 
 #[test]
@@ -675,6 +736,27 @@ fn the_footer_can_be_clicked() {
     r.click("c Cleanup");
     assert!(r.settings().cleanup);
     r.click("Quit");
+    assert!(r.app.quit);
+}
+
+#[test]
+fn clicking_footer_buttons_while_filter_is_focused_runs_their_actions() {
+    let mut r = with_history(&["Apple pie.", "Banana bread."]);
+    r.press(&["/"]);
+    r.type_text("app");
+    r.sees("1/2 matching");
+
+    // Clicking "s Settings" must open Settings instead of typing 's' into the filter.
+    r.click("s Settings");
+    r.sees("Changes are saved to config.toml.");
+    r.press(&["esc"]);
+    r.sees("1/2 matching");
+
+    // Refocus the filter, verify it still accepts typing, then click "q Quit".
+    r.press(&["tab"]);
+    r.type_text("le");
+    r.sees("1/2 matching");
+    r.click("q Quit");
     assert!(r.app.quit);
 }
 

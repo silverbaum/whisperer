@@ -412,7 +412,8 @@ impl<Id> Row<'_, Id> {
 /// match self.form.input(&input, self.w.rows()) { Some((Id::Save, Reply::Activated)) => …, _ => … }
 /// ```
 pub struct Form<Id> {
-    /// The focused widget. If it isn't focusable or not there, the first focusable one is used.
+    /// The focused widget. If it isn't in the form, the first focusable one is used; while it is
+    /// present but disabled, keys go to no other widget.
     pub focus: Option<Id>,
     scroll: u16,
     /// Where it was last drawn, and how tall the rows were.
@@ -497,15 +498,24 @@ impl<Id: Copy + PartialEq> Form<Id> {
         Form { focus: Some(focus), scroll: 0, area: Rect::ZERO, total: 0, revealed: None, dragging: false }
     }
 
+    /// Ask the next `draw` to scroll the focused widget into view again.
+    pub fn reveal(&mut self) {
+        self.revealed = None;
+    }
+
     /// Rows needed at this width, for boxes that are only as tall as their content.
     pub fn height(&self, width: u16, rows: &[Row<'_, Id>]) -> u16 {
         place(width, rows, None).1
     }
 
-    /// The widget that has the focus: `focus` if it can have it, else the first that can.
+    /// The widget that has the focus: `focus`, or the first that can have it if `focus` isn't in
+    /// the form. None while `focus` is disabled (a busy button): keys must not go to another
+    /// widget then, which may be scrolled out of view.
     fn focused(&self, widgets: &[(Id, &mut (dyn Widget + '_))]) -> Option<usize> {
-        let at = widgets.iter().position(|(id, w)| Some(*id) == self.focus && w.focusable());
-        at.or_else(|| widgets.iter().position(|(_, w)| w.focusable()))
+        match widgets.iter().position(|(id, _)| Some(*id) == self.focus) {
+            Some(at) => widgets[at].1.focusable().then_some(at),
+            None => widgets.iter().position(|(_, w)| w.focusable()),
+        }
     }
 
     /// Scrolls when the rows don't fit, keeping the focused widget in view after the focus moved,
@@ -527,17 +537,17 @@ impl<Id: Copy + PartialEq> Form<Id> {
         }
         self.total = total;
         let all = widgets(&mut rows);
-        let focused = self.focused(&all);
-        let focus = focused.map(|i| all[i].0);
+        let focus = self.focused(&all).map(|i| all[i].0);
         if !scrolls {
             self.scroll = 0;
-            self.revealed = focus;
+            self.revealed = focus.or(self.revealed);
             draw_rows(c, area.as_position(), &mut rows, &placed, focus);
             return;
         }
 
+        // Without a focus the scroll stays, also when a busy button gets it back.
         let reveal = focus.is_some() && self.revealed != focus;
-        self.revealed = focus;
+        self.revealed = focus.or(self.revealed);
         let max = total.saturating_sub(area.height);
         if reveal {
             let cells = rows.iter().zip(&placed).flat_map(|(row, cells)| row.cells.iter().zip(cells));
@@ -595,18 +605,32 @@ impl<Id: Copy + PartialEq> Form<Id> {
 
     /// Move the focus by one focusable widget; None if it stays.
     fn step(&mut self, widgets: &[(Id, &mut (dyn Widget + '_))], by: isize, around: bool) -> Option<Id> {
-        let able: Vec<Id> = widgets.iter().filter(|(_, w)| w.focusable()).map(|(id, _)| *id).collect();
-        let current = self.focused(widgets).map(|i| widgets[i].0)?;
-        let at = able.iter().position(|id| *id == current)? as isize;
-        let to = if around {
-            (at + by).rem_euclid(able.len() as isize)
-        } else {
-            (at + by).clamp(0, able.len() as isize - 1)
-        };
-        let id = able[to as usize];
-        if to == at {
+        let able: Vec<(usize, Id)> =
+            widgets.iter().enumerate().filter(|(_, (_, w))| w.focusable()).map(|(i, (id, _))| (i, *id)).collect();
+        if able.is_empty() {
             return None;
         }
+        let id = if let Some(pos) = widgets.iter().position(|(id, w)| Some(*id) == self.focus && !w.focusable()) {
+            let next = able.iter().position(|&(i, _)| i > pos);
+            let idx = if by > 0 {
+                next.or_else(|| around.then_some(0))?
+            } else {
+                next.unwrap_or(able.len()).checked_sub(1).or_else(|| around.then_some(able.len() - 1))?
+            };
+            able[idx].1
+        } else {
+            let current = self.focused(widgets).map(|i| widgets[i].0)?;
+            let at = able.iter().position(|&(_, id)| id == current)? as isize;
+            let to = if around {
+                (at + by).rem_euclid(able.len() as isize)
+            } else {
+                (at + by).clamp(0, able.len() as isize - 1)
+            };
+            if to == at {
+                return None;
+            }
+            able[to as usize].1
+        };
         (self.focus, self.revealed) = (Some(id), None);
         Some(id)
     }
@@ -1316,8 +1340,8 @@ pub(super) mod tests {
     fn focus_skips_disabled_widgets() {
         let (mut w, mut form) = (Form3::new(), Form::new(Id::Off));
         let mut c = canvas(40, 10);
-        // A focus that can't have it falls back to the first that can.
-        assert_eq!(form.input(&key("x"), w.rows()), Some((Id::Name, Reply::Changed)));
+        // While the focused widget is disabled, keys go to no other; Tab and the arrows go on from it.
+        assert_eq!(form.input(&key("x"), w.rows()), None);
         for (press, expected) in [("tab", Id::Save), ("tab", Id::Name), ("backtab", Id::Save), ("up", Id::Name)] {
             assert_eq!(form.input(&key(press), w.rows()), Some((expected, Reply::Used)), "{press}");
         }

@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
-use super::ui::{bold, dim, styled};
+use super::ui::{bold, cluster_width, clusters, dim, styled, width_of};
 use crate::indicator::{SPINNER, level_bar};
 
 const RED: Style = Style::new().fg(Color::Red);
@@ -187,16 +187,19 @@ impl MeetingBar {
 
 /// The last words of `text` in at most `width` columns.
 fn tail(text: &str, width: usize) -> String {
-    if text.width() <= width {
+    if width_of(text) <= width {
         return text.to_string();
     }
+    if width == 0 {
+        return String::new();
+    }
     let (mut start, mut used) = (text.len(), 1); // the "…"
-    for (i, c) in text.char_indices().rev() {
-        used += c.width().unwrap_or(0);
+    for g in clusters(text).into_iter().rev() {
+        used += cluster_width(g);
         if used > width {
             break;
         }
-        start = i;
+        start -= g.len();
     }
     let (before, mut rest) = text.split_at(start);
     if !before.ends_with(' ')
@@ -204,7 +207,7 @@ fn tail(text: &str, width: usize) -> String {
     {
         rest = words;
     }
-    if width == 0 { String::new() } else { format!("…{}", rest.trim_start()) }
+    format!("…{}", rest.trim_start())
 }
 
 #[cfg(test)]
@@ -219,6 +222,20 @@ mod tests {
         assert_eq!(tail("一二三四五", 6), "…四五");
         assert_eq!(tail("supercalifragilistic", 6), "…istic");
         assert_eq!(tail("one two", 0), "");
+    }
+
+    #[test]
+    fn tail_never_splits_combining_marks_or_zwj_emojis() {
+        // Decomposed "ä": must not leave a stray combining mark on "…".
+        assert_eq!(tail("foo a\u{308}b", 2), "…b");
+        assert_eq!(tail("foo a\u{308}b", 3), "…a\u{308}b");
+        // ZWJ family emoji (width 2): either kept whole or skipped cleanly.
+        let family = "👨\u{200d}👩\u{200d}👧";
+        assert_eq!(tail(&format!("hi {family} end"), 7), format!("…{family} end"));
+        assert_eq!(tail(&format!("hi {family} end"), 6), "…end");
+        assert_eq!(tail(&format!("hi {family}end"), 6), format!("…{family}end"));
+        assert_eq!(tail(&format!("hi {family}end"), 5), "…end");
+        assert!(!tail(&format!("hi {family}end"), 5).contains('\u{200d}'));
     }
 
     #[test]

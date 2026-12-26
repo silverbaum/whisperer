@@ -206,7 +206,9 @@ impl SettingsScreen {
         // At once, so that a second press can't start a second check.
         cx.update = UpdateState { text: "checking GitHub…".into(), locked: true };
         let system = cx.system.clone();
-        cx.spawn("update", move |mailbox| update(&*system, Check::available, mailbox));
+        if !cx.spawn("update", move |mailbox| update(&*system, Check::available, mailbox)) {
+            cx.update = UpdateState { text: format!("{VERSION} · update failed, try again"), locked: false };
+        }
     }
 }
 
@@ -468,6 +470,44 @@ mod tests {
             rig.draw();
             rig.press(&["tab", "down"]);
         }
+    }
+
+    #[test]
+    fn clicking_check_for_updates_while_scrolled_keeps_version_visible() {
+        let mut rig = open();
+        rig.size = (80, 24);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *lock(&rig.system.on_check_update) = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Err(UpdateError("offline test".into()))
+        }));
+        rig.press(&["backtab"]);
+        rig.sees("check for updates");
+        rig.sees_not("Language");
+
+        rig.click("check for updates");
+        entered_rx.recv().unwrap();
+        // While the button is disabled ("checking GitHub…"), scroll must stay at Version.
+        rig.sees("checking GitHub…");
+        rig.sees("Version");
+        rig.sees_not("Language");
+
+        // Keys don't go to a widget that is out of view.
+        let before = rig.screen();
+        rig.press(&["enter", "space", "x"]);
+        assert_eq!(rig.screen(), before);
+
+        // Keyboard navigation still steps cleanly around the disabled button.
+        rig.press(&["down"]);
+        rig.sees("▸ Cancel ◂");
+        rig.sees("checking GitHub…");
+        rig.press(&["up"]);
+        rig.sees("▸ cleanup and summary");
+
+        release_tx.send(()).unwrap();
+        rig.wait_for("update failed, try again");
     }
 
     #[test]

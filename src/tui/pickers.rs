@@ -11,7 +11,7 @@ use super::ui::{
 use super::widgets::{List, TextInput};
 use super::{Cx, Message, Outcome, Pick, Screen};
 use crate::catalog::{self, Kind, ModelInfo, Source};
-use crate::devices;
+use crate::devices::{self, InputDevice};
 
 /// Rows a long list shows besides the curated models and the one in use.
 const OTHERS: usize = 30;
@@ -210,28 +210,44 @@ impl Screen for ModelPicker {
 
 /// Dismissed with `Outcome::Mic`.
 pub struct MicPicker {
+    configured: Option<String>,
+    inputs: Vec<InputDevice>,
     /// Device names; the list has the system default before them.
     names: Vec<String>,
     list: List,
+    /// True once the user moves the selection, so a late refresh keeps their cursor.
+    moved: bool,
 }
 
 impl MicPicker {
     pub fn new(cx: &Cx) -> Self {
-        let inputs = cx.system.list_inputs();
         let configured = cx.settings().device.filter(|s| !devices::is_default_spec(s));
-        let chosen = configured.as_deref().and_then(|spec| devices::find(spec, &inputs)).map(|d| d.id);
+        let mut picker =
+            MicPicker { configured, inputs: Vec::new(), names: Vec::new(), list: List::default(), moved: false };
+        picker.set_inputs(&cx.inputs, true);
+        cx.refresh_inputs();
+        picker
+    }
+
+    fn set_inputs(&mut self, inputs: &[InputDevice], select_configured: bool) {
+        let prev = self.list.selected.checked_sub(1).and_then(|i| self.names.get(i).cloned());
+        let chosen = self.configured.as_deref().and_then(|spec| devices::find(spec, inputs)).map(|d| d.id);
         let mark = |mine: bool| styled(if mine { "● " } else { "  " }, bold().fg(Color::Green));
         let system = inputs.iter().find(|d| d.is_default).map_or("none", |d| &d.name);
         let first = vec![Line::from(vec![
-            mark(configured.is_none()),
+            mark(self.configured.is_none()),
             "System default ".into(),
             styled(format!("({system})"), dim()),
         ])];
         let devices = inputs.iter().map(|d| vec![Line::from(vec![mark(chosen == Some(d.id)), d.name.clone().into()])]);
-        let mut list = List::default();
-        list.set(std::iter::once(first).chain(devices).collect());
-        list.selected = inputs.iter().position(|d| chosen == Some(d.id)).map_or(0, |i| i + 1);
-        MicPicker { names: inputs.into_iter().map(|d| d.name).collect(), list }
+        self.inputs = inputs.to_vec();
+        self.names = inputs.iter().map(|d| d.name.clone()).collect();
+        self.list.set(std::iter::once(first).chain(devices).collect());
+        self.list.selected = if select_configured {
+            inputs.iter().position(|d| chosen == Some(d.id)).map_or(0, |i| i + 1)
+        } else {
+            prev.and_then(|name| self.names.iter().position(|n| *n == name).map(|i| i + 1)).unwrap_or(0)
+        };
     }
 }
 
@@ -246,11 +262,24 @@ impl Screen for MicPicker {
         match input {
             Input::Key(key) if is_key(key, "esc") => cx.close(),
             _ => {
-                if self.list.input(input) == Reply::Activated {
+                let before = self.list.selected;
+                let reply = self.list.input(input);
+                if self.list.selected != before {
+                    self.moved = true;
+                }
+                if reply == Reply::Activated {
                     let name = self.list.selected.checked_sub(1).and_then(|i| self.names.get(i));
                     cx.dismiss(Outcome::Mic(name.cloned()));
                 }
             }
+        }
+    }
+
+    fn message(&mut self, message: &Message, _cx: &mut Cx) {
+        if let Message::Inputs(_, inputs) = message
+            && *inputs != self.inputs
+        {
+            self.set_inputs(inputs, !self.moved);
         }
     }
 
