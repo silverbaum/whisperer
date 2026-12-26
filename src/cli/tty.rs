@@ -3,7 +3,7 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -179,7 +179,15 @@ pub struct KeyWatcher {
     stop: OwnedFd,
     /// The other end, kept open for as long as anyone may write to `stop`.
     _stopped: Arc<OwnedFd>,
+    alive: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+}
+
+impl KeyWatcher {
+    /// False once the watched input has ended or been stopped.
+    pub fn alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
 }
 
 /// Hand every key typed on `fd` to `on_key`, on a thread of its own, until the input ends.
@@ -187,10 +195,19 @@ pub fn watch_keys(fd: RawFd, on_key: impl Fn(u8) + Send + 'static) -> io::Result
     let (stopped, stop) = pipe()?;
     let stopped = Arc::new(stopped);
     let watched = stopped.clone();
-    let thread = std::thread::Builder::new()
-        .name("whisperer-keys".into())
-        .spawn(move || read_keys(fd, watched.as_raw_fd(), on_key))?;
-    Ok(KeyWatcher { stop, _stopped: stopped, thread: Some(thread) })
+    let alive = Arc::new(AtomicBool::new(true));
+    let thread_alive = alive.clone();
+    struct MarkDone(Arc<AtomicBool>);
+    impl Drop for MarkDone {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let thread = std::thread::Builder::new().name("whisperer-keys".into()).spawn(move || {
+        let _done = MarkDone(thread_alive);
+        read_keys(fd, watched.as_raw_fd(), on_key);
+    })?;
+    Ok(KeyWatcher { stop, _stopped: stopped, alive, thread: Some(thread) })
 }
 
 impl Drop for KeyWatcher {
@@ -213,15 +230,37 @@ enum Next {
     End,
 }
 
+/// True when a terminal descriptor has hung up rather than merely returning 0 under `VMIN = 0`
+/// after its input queue was flushed.
+fn tty_hung_up(fd: RawFd) -> bool {
+    unsafe {
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        if libc::poll(&mut pfd, 1, 0) == 1 && pfd.revents & libc::POLLHUP != 0 {
+            return true;
+        }
+        let mut waiting: libc::c_int = 0;
+        matches!(readable([fd], Some(Duration::ZERO)), Ok([true]) | Err(_))
+            && (libc::ioctl(fd, libc::FIONREAD, &mut waiting) != 0 || waiting == 0)
+    }
+}
+
 /// The next byte typed on `fd`, unless `stop` becomes readable first.
 fn next_byte(fd: RawFd, stop: RawFd, timeout: Option<Duration>) -> Next {
+    let is_tty = unsafe { libc::isatty(fd) == 1 };
+    let deadline = timeout.map(|t| Instant::now() + t);
     loop {
-        match readable([fd, stop], timeout) {
+        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        match readable([fd, stop], left) {
             Err(_) | Ok([_, true]) => return Next::End,
             Ok([false, false]) => return Next::Nothing,
             Ok([true, false]) => match read_byte(fd) {
                 Ok(Some(byte)) => return Next::Byte(byte),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Ok(None) if is_tty && !tty_hung_up(fd) => {
+                    if left == Some(Duration::ZERO) {
+                        return Next::Nothing;
+                    }
+                }
                 Ok(None) | Err(_) => return Next::End,
             },
         }
@@ -534,11 +573,40 @@ mod tests {
     fn a_watcher_ends_with_its_input_and_can_still_be_dropped() {
         let (input, typed) = pipe().unwrap();
         let (watcher, keys) = watched(&input);
+        assert!(watcher.alive());
         drop(typed);
         assert_eq!(keys.recv_timeout(LONG), Err(RecvTimeoutError::Disconnected));
+        let start = Instant::now();
+        while watcher.alive() && start.elapsed() < LONG {
+            std::thread::yield_now();
+        }
+        assert!(!watcher.alive());
         drop(watcher);
         assert!(readable([-1], None).is_err());
         assert!(readable([libc::FD_SETSIZE as RawFd], None).is_err());
+    }
+
+    #[test]
+    fn a_tty_watcher_survives_an_input_flush_and_ends_on_hangup() {
+        let (ours, theirs) = pty();
+        let _mode = Mode::single_keys(theirs.as_raw_fd()).unwrap();
+        let (watcher, keys) = watched(&theirs);
+        assert!(watcher.alive());
+        assert!(!tty_hung_up(theirs.as_raw_fd()));
+        unsafe { libc::tcflush(theirs.as_raw_fd(), libc::TCIFLUSH) };
+        assert!(!tty_hung_up(theirs.as_raw_fd()));
+        (&ours).write_all(b"c").unwrap();
+        assert_eq!(keys.recv_timeout(LONG), Ok(b'c'));
+        assert!(watcher.alive());
+
+        drop(ours);
+        assert_eq!(keys.recv_timeout(LONG), Err(RecvTimeoutError::Disconnected));
+        let start = Instant::now();
+        while watcher.alive() && start.elapsed() < LONG {
+            std::thread::yield_now();
+        }
+        assert!(!watcher.alive());
+        assert!(tty_hung_up(theirs.as_raw_fd()));
     }
 
     fn flags_of(fd: RawFd) -> libc::tcflag_t {

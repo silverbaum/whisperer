@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as TermEvent,
 };
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
 use crossterm::{event, execute};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -92,6 +94,10 @@ fn hung_up(terminal: RawFd) -> bool {
         return false;
     }
     unsafe {
+        let mut pfd = libc::pollfd { fd: terminal, events: libc::POLLIN, revents: 0 };
+        if libc::poll(&mut pfd, 1, 0) == 1 && pfd.revents & libc::POLLHUP != 0 {
+            return true;
+        }
         let mut fds: libc::fd_set = std::mem::zeroed();
         libc::FD_SET(terminal, &mut fds);
         let mut now = libc::timeval { tv_sec: 0, tv_usec: 0 };
@@ -221,7 +227,7 @@ pub fn run_dashboard(config: &Config, settings: Settings, onboarding: bool) -> i
     match result {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("whisperer: the dashboard stopped: {e}");
+            let _ = writeln!(io::stderr(), "whisperer: the dashboard stopped: {e}");
             1
         }
     }
@@ -252,14 +258,31 @@ fn run(config: &Config, settings: Settings, onboarding: bool, world: Arc<Live>, 
         hook(info);
     }));
     let mut muted = Some(Muted::stderr());
-    enter()?;
-    app.start(onboarding);
-    let result = main_loop(&mut app, config, &mut waker, &ended, &in_editor, &mut muted);
-    leave();
-    drop(muted);
-    app.shutdown();
+    let keyboard = io::stdin().as_raw_fd();
+    let result = if ended.load(Ordering::Acquire) || hung_up(keyboard) {
+        drop(muted);
+        Ok(())
+    } else if let Err(e) = enter() {
+        drop(muted);
+        Err(e)
+    } else {
+        app.start(onboarding);
+        let result = main_loop(&mut app, config, &mut waker, &ended, &in_editor, &mut muted);
+        leave();
+        drop(muted);
+        app.shutdown();
+        result
+    };
     signals.close();
-    result
+    if result.is_err() && (ended.load(Ordering::Acquire) || hung_up(keyboard)) { Ok(()) } else { result }
+}
+
+/// A fullscreen terminal with a blank screen and fresh back buffer. Unlike `Terminal::clear`, this
+/// does not query the cursor position from stdin, which would spin in crossterm if the terminal
+/// closed meanwhile.
+fn fresh_terminal() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
+    execute!(stdout(), Clear(ClearType::All))?;
+    Terminal::new(CrosstermBackend::new(stdout()))
 }
 
 fn main_loop(
@@ -270,9 +293,11 @@ fn main_loop(
     in_editor: &AtomicBool,
     muted: &mut Option<Muted>,
 ) -> io::Result<()> {
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    terminal.clear()?;
     let keyboard = io::stdin().as_raw_fd();
+    if ended.load(Ordering::Acquire) || hung_up(keyboard) {
+        return Ok(());
+    }
+    let mut terminal = fresh_terminal()?;
     let mut drawn: Option<Instant> = None;
     while !app.quit && !ended.load(Ordering::Acquire) {
         if hung_up(keyboard) {
@@ -316,9 +341,12 @@ fn main_loop(
             leave();
             *muted = None;
             let result = edit(config, &path);
+            if ended.load(Ordering::Acquire) || hung_up(keyboard) {
+                break;
+            }
             *muted = Some(Muted::stderr());
             enter()?;
-            terminal.clear()?;
+            terminal = fresh_terminal()?;
             app.edited(result);
         }
         app.pump();
@@ -358,6 +386,22 @@ mod tests {
         assert!(hung_up(keyboard.as_raw_fd()));
         assert!(!hung_up(-1));
         assert!(!hung_up(libc::FD_SETSIZE as RawFd));
+
+        // Raw mode with trailing unread bytes right before the terminal closes.
+        let (mut app, mut keyboard) = (0, 0);
+        assert_eq!(unsafe { libc::openpty(&mut app, &mut keyboard, none, none.cast(), none.cast()) }, 0);
+        let (app, keyboard) = unsafe { (File::from_raw_fd(app), File::from_raw_fd(keyboard)) };
+        unsafe {
+            let mut raw: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(keyboard.as_raw_fd(), &mut raw), 0);
+            libc::cfmakeraw(&mut raw);
+            assert_eq!(libc::tcsetattr(keyboard.as_raw_fd(), libc::TCSANOW, &raw), 0);
+        }
+        assert!(!hung_up(keyboard.as_raw_fd()));
+        (&app).write_all(b"\x1b[").unwrap();
+        assert!(!hung_up(keyboard.as_raw_fd()));
+        drop(app);
+        assert!(hung_up(keyboard.as_raw_fd()));
     }
 
     #[test]

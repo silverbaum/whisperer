@@ -197,8 +197,11 @@ fn plain(config: &Config, settings: Settings) -> Result<i32> {
     };
     log(&format!("input: {label}"));
     log(&banner);
-    // A listener without permission is dead from the start: leave rather than wait for nothing.
-    while engine.listener_alive() && !signals.wait(Duration::from_millis(200)) {}
+    // A listener without permission is dead from the start, and a closed terminal won't take keys.
+    while engine.listener_alive()
+        && terminal.as_ref().is_none_or(|(w, _)| w.alive())
+        && !signals.wait(Duration::from_millis(200))
+    {}
     drop(terminal);
     engine.shutdown();
     ui.close();
