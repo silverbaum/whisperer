@@ -75,7 +75,7 @@ fn run_settings(config: &Config, args: &RunArgs) -> Result<Settings> {
 ///
 /// Precedence: --device, WHISPERER_DEVICE, then config. With --choose-device, or on first launch
 /// from a terminal, ask interactively.
-pub(super) fn pick_device(config: &Config, flag: Option<&str>, choose: bool, io: &mut Io) -> Result<Option<String>> {
+fn pick_device(config: &Config, flag: Option<&str>, choose: bool, io: &mut Io) -> Result<Option<String>> {
     let saved = config.resolve("device")?;
     let flag = flag.filter(|d| !d.is_empty()).map(String::from);
     // Ask once, before anything has been saved; an unset device after that means "system default".
@@ -189,8 +189,9 @@ fn plain(config: &Config, settings: Settings) -> Result<i32> {
     let terminal = if stdin.is_terminal() {
         let mode = tty::Mode::single_keys(stdin.as_raw_fd()).context("could not set up the terminal")?;
         let keys = engine.clone();
-        tty::watch_keys(stdin.as_raw_fd(), move |key| on_key(key, &settings, || keys.cancel()));
-        Some(mode)
+        let watcher = tty::watch_keys(stdin.as_raw_fd(), move |key| on_key(key, &settings, || keys.cancel()))
+            .context("could not watch the keyboard")?;
+        Some((watcher, mode)) // dropped in this order: no key is read once the terminal is as before
     } else {
         None
     };

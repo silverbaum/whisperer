@@ -116,6 +116,56 @@ fn a_broken_config_file_or_variable_stops_every_command_but_those_that_fix_it() 
 }
 
 #[test]
+fn the_mcp_server_needs_no_working_config_and_writes_nothing() {
+    let (dir, _) = temp();
+    let config = Config::for_test_env(dir.path(), &[("WHISPERER_MODE", "sideways")]);
+    fs::create_dir_all(&config.paths.config_dir).unwrap();
+    fs::write(config.paths.config_file(), "nope = [\n").unwrap();
+    let files = || {
+        let mut all = vec![dir.path().to_path_buf()];
+        let mut i = 0;
+        while i < all.len() {
+            if all[i].is_dir() {
+                all.extend(fs::read_dir(&all[i]).unwrap().map(|e| e.unwrap().path()));
+            }
+            i += 1;
+        }
+        all.sort();
+        all
+    };
+    let before = files();
+    let ask = "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"tools/list\"}\n";
+    let (code, out) = cli_typing(&config, "mcp", ask, false);
+    assert_eq!(code, 0);
+    assert!(out.contains("list_meetings"), "{out}");
+    assert_eq!(files(), before);
+    assert_eq!(fs::read_to_string(config.paths.config_file()).unwrap(), "nope = [\n");
+}
+
+#[test]
+fn work_that_must_finish_survives_a_closed_pipe() {
+    let ignored = |line| ignores_sigpipe(&with_command(words(line)));
+    for line in [
+        "",
+        "--plain",
+        "run",
+        "setup",
+        "mcp",
+        "meetings start --title x",
+        "meetings summarize",
+        "meetings finalize 2",
+        "meetings clean latest",
+    ] {
+        assert!(ignored(line), "{line}");
+    }
+    for line in
+        ["history", "mcp install", "mcp install claude", "meetings", "meetings list", "meetings show 1", "models"]
+    {
+        assert!(!ignored(line), "{line}");
+    }
+}
+
+#[test]
 fn config_show_set_and_unset() {
     let (_dir, config) = temp();
     let file = config.paths.config_file().display().to_string();
@@ -396,6 +446,7 @@ fn transcribe_prints_only_the_text() {
     let run = |answer, file: &Path| {
         let world = Arc::new(FakeWorld(answer, Mutex::default()));
         let settings = transcribe_settings(&config, &Single::default()).unwrap();
+        assert!(!settings.sounds, "nobody waits for a sound here");
         let mut out = Vec::new();
         let code = transcribe(
             &config,

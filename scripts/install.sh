@@ -34,8 +34,18 @@ fetch() {
 }
 
 # git, which knows the user's SSH key or password for GitHub, or else has gh's if that is logged in.
+# Without a terminal (and when the user hasn't configured an SSH command), ask ssh not to prompt so
+# it fails instead of hanging.
 with_git() {
-    GIT_TERMINAL_PROMPT=0 git -c "credential.https://github.com.helper=!gh auth git-credential" "$@"
+    if [ -z "${GIT_SSH_COMMAND:-}" ] && [ -z "${GIT_SSH:-}" ] &&
+        [ -z "$(git config --get core.sshCommand 2>/dev/null || true)" ] &&
+        ! (exec </dev/tty) 2>/dev/null; then
+        GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes" \
+            git -c "credential.https://github.com.helper=!gh auth git-credential" "$@"
+    else
+        GIT_TERMINAL_PROMPT=0 \
+            git -c "credential.https://github.com.helper=!gh auth git-credential" "$@"
+    fi
 }
 
 # Find out how git can read the repository: sets REMOTE, and lists its tags in file $1.
@@ -50,8 +60,9 @@ find_remote() {
 # The newest published vX.Y.Z in the release list $1 (nothing if there is none).
 newest_release() {
     i=0
-    while tag="$(field "$i.tag_name" "$1")"; do
-        if [ "$(field "$i.draft" "$1")" != true ] && [ "$(field "$i.prerelease" "$1")" != true ]; then
+    while plutil -type "$i" "$1" >/dev/null 2>&1; do
+        tag="$(field "$i.tag_name" "$1" || true)" # a draft may have none
+        if [ -n "$tag" ] && [ "$(field "$i.draft" "$1")" != true ] && [ "$(field "$i.prerelease" "$1")" != true ]; then
             printf '%s\n' "$tag"
         fi
         i=$((i + 1))
@@ -144,8 +155,11 @@ build_from_source() {
                 *) tag="${url##*@}" url="${url%@*}" ;;
             esac
             if [ -z "$tag" ]; then
-                tag="$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs "$url" 2>/dev/null |
-                    sed 's|.*refs/tags/||' | newest_tag || true)"
+                with_git ls-remote --tags --refs "$url" >"$TMP/tags" 2>"$TMP/why" || {
+                    cat "$TMP/why" >&2
+                    die "could not read $url"
+                }
+                tag="$(sed 's|.*refs/tags/||' "$TMP/tags" | newest_tag)"
             fi
             set -- --git "$url" ${tag:+--tag "$tag"}
             ;;
@@ -192,12 +206,14 @@ remove_uv_tool() {
         [ ! -e "$cache/$lock" ] || [ -z "$(/usr/sbin/lsof -t -- "$cache/$lock" 2>/dev/null)" ] ||
             die "the old whisperer is running: quit it (and stop any meeting recording), then try again; nothing was changed"
     done
-    if [ -n "$uv" ]; then
+    if [ -n "$listed" ]; then
         say "Removing the old whisperer installed with uv (settings, data and API key stay)"
         "$uv" tool uninstall whisperer || die "uv tool uninstall whisperer failed; the old version was kept"
-    elif is_uv_link "$HOME/.local/bin/whisperer"; then
-        say "uv is gone; removing its old whisperer link"
-        rm -f "$HOME/.local/bin/whisperer"
+    else
+        say "uv no longer has whisperer; removing its old link"
+        for link in "$HOME/.local/bin/whisperer" "$DEST"; do
+            ! is_uv_link "$link" || rm -f "$link"
+        done
     fi
 }
 
@@ -223,10 +239,16 @@ add_to_path() {
     line="export PATH=\"$quoted:\$PATH\""
     case "${SHELL:-/bin/zsh}" in
         */zsh) rc="${ZDOTDIR:-$HOME}/.zshenv" ;;
-        */bash) rc="$HOME/.bash_profile" ;;
+        */bash)
+            # bash reads only the first of these, so a new one would hide the user's own.
+            for rc in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile" "$HOME/.bash_profile"; do
+                [ ! -e "$rc" ] || break
+            done
+            ;;
         */fish)
             rc="$HOME/.config/fish/conf.d/whisperer.fish"
-            line="fish_add_path \"$quoted\""
+            # In fish a backslash before a backtick would stay in the path.
+            line="fish_add_path \"$(printf '%s' "$BIN_DIR" | sed 's/[\\"$]/\\&/g')\""
             ;;
         *) rc="$HOME/.profile" ;;
     esac
@@ -254,7 +276,10 @@ main() {
 
     # Follow a symlink of the user's so it keeps pointing at the program; uv's own goes away.
     file="$DEST"
+    hops=0
     while [ -L "$file" ] && ! is_uv_link "$file"; do
+        [ "$hops" -lt 40 ] || die "too many levels of symbolic links: $DEST"
+        hops=$((hops + 1))
         link="$(readlink "$file")"
         case "$link" in
             /*) file="$link" ;;

@@ -20,11 +20,14 @@ from pathlib import Path
 
 
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
-    version = re.search(r'^version = "(.+)"', Path("Cargo.toml").read_text(), re.M)[1]
+    version = package_version(Path("Cargo.toml").read_text())
+    script = f"whisperer-{version}.data/scripts/whisperer"
     info = f"whisperer-{version}.dist-info"
     files = {
-        f"whisperer-{version}.data/scripts/whisperer": program(version),
-        f"{info}/METADATA": f"Metadata-Version: 2.1\nName: whisperer\nVersion: {version}\n".encode(),
+        script: program(version),
+        f"{info}/METADATA": (
+            f"Metadata-Version: 2.1\nName: whisperer\nVersion: {version}\nRequires-Python: >=3.9\n".encode()
+        ),
         f"{info}/WHEEL": b"Wheel-Version: 1.0\nGenerator: whisperer\nRoot-Is-Purelib: false\nTag: py3-none-any\n",
     }
     record = "".join(f"{name},sha256={digest(data)},{len(data)}\n" for name, data in files.items())
@@ -32,8 +35,18 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     wheel = f"whisperer-{version}-py3-none-any.whl"
     with zipfile.ZipFile(Path(wheel_directory, wheel), "w", zipfile.ZIP_DEFLATED) as z:
         for name, data in files.items():
-            z.writestr(name, data)
+            entry = zipfile.ZipInfo(name)
+            entry.external_attr = (0o100755 if name == script else 0o100644) << 16
+            z.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED)
     return wheel
+
+
+def package_version(cargo_toml):
+    package = re.search(r"^\[package\](.*?)(?=^\[|\Z)", cargo_toml, re.M | re.S)
+    version = package and re.search(r'^version = "([^"]+)"', package[1], re.M)
+    if not version:
+        raise SystemExit("no version in Cargo.toml")
+    return version[1]
 
 
 def digest(data):
@@ -43,7 +56,10 @@ def digest(data):
 def program(version):
     """The program for this Mac, after checking that it runs."""
     # Asked this way because a Python for Intel calls every Mac x86_64.
-    arm = subprocess.run(["/usr/sbin/sysctl", "-n", "hw.optional.arm64"], capture_output=True, text=True).stdout
+    try:
+        arm = subprocess.run(["/usr/sbin/sysctl", "-n", "hw.optional.arm64"], capture_output=True, text=True).stdout
+    except OSError:
+        raise SystemExit("whisperer currently supports macOS only") from None
     arch, mac = ("aarch64", "Apple silicon") if arm.strip() == "1" else ("x86_64", "Intel")
     archive = Path("dist", f"whisperer-{arch}-apple-darwin.tar.gz")
     if not archive.is_file():
@@ -52,13 +68,22 @@ def program(version):
         raise SystemExit(f"there is no whisperer {version} for {mac} Macs; nothing was changed")
     with tempfile.TemporaryDirectory() as tmp, tarfile.open(archive) as tar:
         file = Path(tmp, "whisperer")
-        file.write_bytes(tar.extractfile("whisperer").read())
+        try:
+            member = tar.getmember("whisperer")
+        except KeyError:
+            member = None
+        if member is None or not member.isfile():
+            raise SystemExit(f"{archive} does not contain the whisperer program; nothing was changed")
+        file.write_bytes(tar.extractfile(member).read())
         file.chmod(0o755)
         try:
             ran = subprocess.run([file, "--version"], capture_output=True, text=True, timeout=60)
-            said = ran.stdout.strip() or ran.stderr.strip() or f"exit {ran.returncode}"
+            said = ran.stdout.strip() or ran.stderr.strip()
+            runs = ran.returncode == 0 and said == f"whisperer {version}"
+            if ran.returncode != 0:
+                said = f"exit {ran.returncode}: {said}"
         except (OSError, subprocess.TimeoutExpired) as e:
-            said = e
-        if said != f"whisperer {version}":
+            runs, said = False, e
+        if not runs:
             raise SystemExit(f"whisperer {version} does not run on this Mac ({said}); nothing was changed")
         return file.read_bytes()

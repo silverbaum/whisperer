@@ -185,12 +185,20 @@ fn get(http: &dyn Http, url: &str, timeout: Duration) -> Result<Response, Update
     Err(error("GitHub redirected too many times"))
 }
 
-/// Ask GitHub's API about the repository; None if it doesn't answer strangers (any more).
-fn api(http: &dyn Http, path: &str) -> Result<Option<Value>, UpdateError> {
+enum Answer {
+    Found(Value),
+    /// GitHub doesn't answer strangers (any more), or there is no such thing: the HTTP status.
+    Refused(u16),
+}
+
+const RELEASES: &str = "releases?per_page=30";
+
+/// Ask GitHub's API about the repository.
+fn api(http: &dyn Http, path: &str) -> Result<Answer, UpdateError> {
     let response = get(http, &format!("https://api.github.com/repos/{REPO}/{path}"), CHECK_TIMEOUT)?;
     match response.status {
-        200 => Ok(Some(response.json().ok_or_else(|| error("GitHub sent an unexpected answer"))?)),
-        401 | 403 | 404 | 429 => Ok(None),
+        200 => Ok(Answer::Found(response.json().ok_or_else(|| error("GitHub sent an unexpected answer"))?)),
+        status @ (401 | 403 | 404 | 429) => Ok(Answer::Refused(status)),
         status => Err(error(format!("GitHub answered HTTP {status} for {URL}"))),
     }
 }
@@ -212,15 +220,15 @@ fn installed_file(exe: &Path) -> Result<PathBuf, UpdateError> {
 
 fn check_with(http: &dyn Http, run: &Run, exe: &Path) -> Result<Check, UpdateError> {
     installed_file(exe)?;
-    let tags: Vec<String> = match api(http, "releases?per_page=30")? {
-        Some(releases) => releases
+    let tags: Vec<String> = match api(http, RELEASES)? {
+        Answer::Found(releases) => releases
             .as_array()
             .ok_or_else(|| error("GitHub sent an unexpected answer"))?
             .iter()
             .filter(|r| r["draft"] != true && r["prerelease"] != true)
             .filter_map(|r| r["tag_name"].as_str().map(str::to_string))
             .collect(),
-        None => {
+        Answer::Refused(_) => {
             let list = |remote: &str| argv(&[&"ls-remote", &"--tags", &"--refs", &remote]);
             let output = git(run, CHECK_TIMEOUT, &list)?;
             let lines = String::from_utf8_lossy(&output.stdout);
@@ -240,6 +248,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn beside(file: &Path) -> Result<Scratch, UpdateError> {
         let dir = file.parent().unwrap_or(Path::new("/"));
+        Self::remove_abandoned(dir);
         let nanos = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
         let path = dir.join(format!(".whisperer-update-{}-{nanos}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&path).map_err(|e| match e.kind() {
@@ -250,6 +259,24 @@ impl Scratch {
         })?;
         Ok(Scratch(path))
     }
+
+    /// Remove what updates that were killed left in `dir`, but nothing of one that still runs.
+    fn remove_abandoned(dir: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let pid = name.to_str().and_then(|n| n.strip_prefix(".whisperer-update-")?.split_once('-')?.0.parse().ok());
+            if pid.is_some_and(is_dead) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+/// Whether there is certainly no process `pid`. One of another user counts as alive.
+fn is_dead(pid: libc::pid_t) -> bool {
+    // Zero and below mean groups of processes. Signal 0 only asks.
+    pid > 0 && unsafe { libc::kill(pid, 0) } == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 impl Drop for Scratch {
@@ -270,6 +297,26 @@ fn sha256_hex(data: &[u8]) -> Option<String> {
     Some(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// The processor in the names of the release's files. `arm64`: what macOS says about it, if it does.
+fn arch_for(arm64: Option<bool>) -> &'static str {
+    match arm64 {
+        Some(true) => "aarch64",
+        Some(false) => "x86_64",
+        None => std::env::consts::ARCH,
+    }
+}
+
+/// This Mac's processor. A program for Intel, which runs on Apple silicon under Rosetta, would
+/// otherwise keep installing itself.
+fn machine_arch(run: &Run) -> &'static str {
+    let output = run(&argv(&[&"/usr/sbin/sysctl", &"-n", &"hw.optional.arm64"]), CHECK_TIMEOUT);
+    arch_for(output.ok().filter(|o| o.status.success()).and_then(|o| match o.stdout.trim_ascii() {
+        b"1" => Some(true),
+        b"0" => Some(false),
+        _ => None,
+    }))
+}
+
 /// Fetch the release's files `names` into `dir`.
 fn download(http: &dyn Http, run: &Run, tag: &str, names: &[&str], dir: &Path) -> Result<(), UpdateError> {
     let save = |name: &str, data: &[u8]| {
@@ -281,13 +328,25 @@ fn download(http: &dyn Http, run: &Run, tag: &str, names: &[&str], dir: &Path) -
             names[0]
         ))
     };
-    let Some(release) = api(http, &format!("releases/tags/{tag}"))? else {
+    let release = match api(http, &format!("releases/tags/{tag}"))? {
+        Answer::Found(release) => Some(release),
+        // A private repository hides the list as well. A transient error on the probe falls back
+        // to git rather than aborting an update that could succeed.
+        Answer::Refused(404) if matches!(api(http, RELEASES), Ok(Answer::Found(_))) => {
+            return Err(error(format!("there is no release {tag}")));
+        }
+        Answer::Refused(_) => None,
+    };
+    let Some(release) = release else {
         let repo = dir.join("git");
         let local = |words: &[OsString]| {
             let words = [argv(&[&"git", &"-C", &dir]), words.to_vec()].concat();
             run(&words, INSTALL_TIMEOUT).map_err(|e| error(format!("could not run git: {e}")))
         };
-        local(&argv(&[&"init", &"--quiet", &"--template=", &repo]))?;
+        let init = local(&argv(&[&"init", &"--quiet", &"--template=", &repo]))?;
+        if !init.status.success() {
+            return Err(error(format!("could not prepare the download with git: {}", last_line(&init))));
+        }
         let tag = format!("refs/tags/{tag}");
         git(run, INSTALL_TIMEOUT, &|remote| argv(&[&"-C", &repo, &"fetch", &"--quiet", &"--depth=1", &remote, &tag]))?;
         for name in names {
@@ -323,7 +382,7 @@ fn install_with(http: &dyn Http, run: &Run, exe: &Path, found: &Check) -> Result
     let scratch = Scratch::beside(&target)?; // first: no point downloading what can't be installed
     let dir = &scratch.0;
 
-    let asset = format!("whisperer-{}-apple-darwin.tar.gz", std::env::consts::ARCH);
+    let asset = format!("whisperer-{}-apple-darwin.tar.gz", machine_arch(run));
     let checksum = format!("{asset}.sha256");
     download(http, run, tag, &[&asset, &checksum], dir)?;
 
@@ -431,7 +490,7 @@ mod tests {
             let build = tmp.path().join("build");
             fs::create_dir(&build).unwrap();
             fs::write(build.join("whisperer"), format!("#!/bin/sh\n{script}\n")).unwrap();
-            let asset = format!("whisperer-{}-apple-darwin.tar.gz", std::env::consts::ARCH);
+            let asset = format!("whisperer-{}-apple-darwin.tar.gz", machine_arch(&run_command));
             let tar = argv(&[&"/usr/bin/tar", &"-czf", &build.join(&asset), &"-C", &build, &"whisperer"]);
             assert!(run_command(&tar, INSTALL_TIMEOUT).unwrap().status.success());
             let archive = fs::read(build.join(&asset)).unwrap();
@@ -582,6 +641,114 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_release_of_a_public_repository_is_not_taken_for_a_private_one() {
+        let setup = Setup::new(NEW);
+        let git = |command: &[OsString], timeout| {
+            assert_ne!(command[0], "git", "asked git");
+            run_command(command, timeout)
+        };
+        let http = Fake::default().ok(LIST, r#"[{"tag_name": "v1.0.0"}]"#);
+        assert_eq!(setup.install(&http, &git).unwrap_err().0, "there is no release v9.9.9");
+        setup.assert_untouched();
+
+        // The rate limit says nothing about the release: git knows.
+        let repo = repository(&setup);
+        let limited = Fake::default().ok(LIST, "[]").on(TAGGED, 403, &[], "");
+        assert_eq!(setup.install(&limited, &over_ssh(&repo)).unwrap(), "9.9.9");
+    }
+
+    #[test]
+    fn a_git_folder_that_cannot_be_made_is_the_error() {
+        let setup = Setup::new(NEW);
+        let run = |command: &[OsString], timeout| {
+            assert!(!command.iter().any(|word| word == "fetch"), "went on without a repository");
+            if command.iter().any(|word| word == "init") {
+                return output(128, "", "hint: x\nfatal: cannot mkdir: No space left on device\n");
+            }
+            run_command(command, timeout)
+        };
+        assert_eq!(
+            setup.install(&Fake::default(), &run).unwrap_err().0,
+            "could not prepare the download with git: fatal: cannot mkdir: No space left on device"
+        );
+        setup.assert_untouched();
+    }
+
+    #[test]
+    fn redirects_stay_on_https_and_end() {
+        let setup = Setup::new(NEW);
+        let asset = setup.download_url(&setup.asset);
+        for headers in [&[("location", "http://files.example/a")][..], &[("location", "/a")], &[]] {
+            let http = setup.public().on(&asset, 302, headers, "");
+            let message = setup.install(&http, &run_command).unwrap_err().0;
+            assert_eq!(message, "GitHub redirected to an address that isn't https");
+            assert_eq!(lock(&http.seen).last().unwrap().url, asset, "went there");
+        }
+        let endless = setup.public().on(&asset, 302, &[("location", &asset)], "");
+        assert_eq!(setup.install(&endless, &run_command).unwrap_err().0, "GitHub redirected too many times");
+        assert_eq!(lock(&endless.seen).iter().filter(|r| r.url == asset).count(), MAX_REDIRECTS + 1);
+        setup.assert_untouched();
+    }
+
+    #[test]
+    fn a_link_in_the_archive_is_not_the_program() {
+        let mut setup = Setup::new(NEW);
+        let build = setup.tmp.path().join("linked");
+        fs::create_dir(&build).unwrap();
+        symlink("/bin/echo", build.join("whisperer")).unwrap();
+        let archive = build.join(&setup.asset);
+        let tar = argv(&[&"/usr/bin/tar", &"-czf", &archive, &"-C", &build, &"whisperer"]);
+        assert!(run_command(&tar, INSTALL_TIMEOUT).unwrap().status.success());
+        setup.archive = fs::read(&archive).unwrap();
+        setup.sum = format!("{}  {}\n", sha256_hex(&setup.archive).unwrap(), setup.asset);
+        let message = setup.install(&setup.public(), &run_command).unwrap_err().0;
+        assert!(message.ends_with("does not contain the whisperer program"), "{message}");
+        setup.assert_untouched();
+    }
+
+    #[test]
+    fn what_a_killed_update_left_is_removed() {
+        let setup = Setup::new(NEW);
+        let bin = setup.file.parent().unwrap();
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let abandoned = bin.join(format!(".whisperer-update-{dead}-123"));
+        fs::create_dir_all(abandoned.join("git")).unwrap();
+        fs::write(abandoned.join("whisperer"), "half").unwrap();
+        // Of a running process (this one, and launchd, which belongs to root), or nobody's.
+        let mut kept: Vec<String> = [std::process::id().to_string(), "1".into(), "0".into(), "-5".into(), "x".into()]
+            .map(|pid| format!(".whisperer-update-{pid}-123"))
+            .into();
+        kept.push(".whisperer-update-123".into());
+        for name in &kept {
+            fs::create_dir(bin.join(name)).unwrap();
+        }
+        let file = format!(".whisperer-update-{dead}-file");
+        fs::write(bin.join(&file), "").unwrap();
+        kept.extend([file, "whisperer".into()]);
+
+        assert_eq!(setup.install(&setup.public(), &run_command).unwrap(), "9.9.9");
+        let mut left: Vec<String> =
+            fs::read_dir(bin).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        kept.sort();
+        assert_eq!(left, kept);
+    }
+
+    #[test]
+    fn the_program_is_for_the_processor_and_not_for_rosetta() {
+        assert_eq!(arch_for(Some(true)), "aarch64");
+        assert_eq!(arch_for(Some(false)), "x86_64");
+        assert_eq!(arch_for(None), std::env::consts::ARCH);
+        assert_eq!(machine_arch(&|_, _| output(0, "1\n", "")), "aarch64");
+        assert_eq!(machine_arch(&|_, _| output(0, "0\n", "")), "x86_64");
+        // An Intel Mac doesn't know the name.
+        assert_eq!(machine_arch(&|_, _| output(1, "", "unknown oid")), std::env::consts::ARCH);
+        assert_eq!(machine_arch(&no_git), std::env::consts::ARCH);
+    }
+
+    #[test]
     fn check_errors_say_what_to_do() {
         let setup = Setup::new(NEW);
         let message = |http: &Fake, run: &Run| check_with(http, run, &setup.link).unwrap_err().0;
@@ -693,5 +860,16 @@ mod tests {
         assert_eq!(sha256_hex(b"abc").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         let slow = run_command(&argv(&[&"/bin/sleep", &"5"]), Duration::from_millis(20));
         assert_eq!(slow.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn download_falls_back_to_git_if_release_list_probe_errors() {
+        let setup = Setup::new(NEW);
+        let mut http = Fake::default().on(TAGGED, 404, &[], "");
+        http.answers.insert(LIST.into(), Err(HttpError::Timeout));
+        let dir = tempfile::tempdir().unwrap();
+        let names = [setup.asset.as_str(), "checksum.sha256"];
+        let err = download(&http, &no_git, "v9.9.9", &names, dir.path()).unwrap_err().0;
+        assert!(err.contains("could not run git"), "expected git fallback, got: {err}");
     }
 }

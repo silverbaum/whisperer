@@ -96,12 +96,18 @@ fn with_command(mut args: Vec<String>) -> Vec<String> {
 /// Rust ignores SIGPIPE, which turns `whisperer history | head` into a panic. The long-running
 /// commands keep it ignored: a closed pipe must not kill them in the middle of their work.
 fn default_sigpipe(args: &[String]) {
-    let words: Vec<&str> = args.iter().take(2).map(String::as_str).collect();
-    let keep = matches!(words[..], ["run" | "setup", ..] | ["meetings", "start"])
-        || (words.first() == Some(&"mcp") && words.get(1) != Some(&"install"));
-    if !keep {
+    if !ignores_sigpipe(args) {
         // SAFETY: the default action, set before any thread starts.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+}
+
+fn ignores_sigpipe(args: &[String]) -> bool {
+    let words: Vec<&str> = args.iter().take(2).map(String::as_str).collect();
+    match words[..] {
+        ["run" | "setup", ..] | ["meetings", "start" | "summarize" | "finalize" | "clean"] => true,
+        ["mcp", ref rest @ ..] => rest != ["install"],
+        _ => false,
     }
 }
 
@@ -120,13 +126,14 @@ fn execute(config: &Config, args: &[String], io: &mut Io) -> i32 {
             return e.exit_code();
         }
     };
-    // A broken config file or variable is reported at once, except by the commands that help to fix it.
-    let fixes = match &cli.command {
+    // A broken config file or variable is reported at once, except by the commands that help to fix it
+    // and by the MCP server, which doesn't use the settings and never writes (loading them may).
+    let unchecked = match &cli.command {
         Command::Config { action, .. } => matches!(action.as_str(), "edit" | "path"),
-        Command::Update { .. } => true,
+        Command::Update { .. } | Command::Mcp { action: None, .. } => true,
         _ => false,
     };
-    if !fixes && let Err(e) = check_config(config) {
+    if !unchecked && let Err(e) = check_config(config) {
         return fail(&e);
     }
     dispatch(config, cli.command, io).unwrap_or_else(|e| fail(&format_args!("{e:#}")))
@@ -198,7 +205,7 @@ fn dispatch(config: &Config, command: Command, io: &mut Io) -> Result<i32> {
             }))
         }
         Command::Mcp { .. } => {
-            crate::meeting::mcp::serve(&config.paths, io::stdin().lock(), io::stdout().lock())?;
+            crate::meeting::mcp::serve(&config.paths, &mut *io.input, &mut *io.out)?;
             Ok(0)
         }
         Command::Meetings(args) => Ok(crate::meeting::cli::run(config, args)),
@@ -271,7 +278,9 @@ fn edit(config: &Config, path: &Path, fallback: &[&str]) -> Result<i32> {
 
 fn transcribe_settings(config: &Config, single: &Single) -> Result<Settings> {
     let mut s = settings(config, single)?;
-    s.save_dir = None; // for dictation: a file that is transcribed isn't kept again
+    // Both are for dictation: a file that is transcribed isn't kept again, and a failure is only printed.
+    s.save_dir = None;
+    s.sounds = false;
     Ok(s)
 }
 

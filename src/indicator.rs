@@ -9,6 +9,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use unicode_width::UnicodeWidthChar;
+
 use crate::util::lock;
 
 pub const BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -55,6 +57,8 @@ struct Inner {
     out: Out,
     enabled: bool,
     width: usize,
+    /// Columns of the terminal; None: ask it for every frame.
+    max_width: Option<usize>,
     interval: Duration,
 }
 
@@ -66,12 +70,17 @@ pub struct StatusLine {
 impl StatusLine {
     /// `enabled`: whether `out` is a terminal.
     pub fn new(out: Out, enabled: bool) -> Self {
+        Self::with_max_width(out, enabled, None)
+    }
+
+    fn with_max_width(out: Out, enabled: bool, max_width: Option<usize>) -> Self {
         let inner = Inner {
             state: Mutex::new(State { mode: None, since: Instant::now(), generation: 0 }),
             wake: Condvar::new(),
             out,
             enabled,
             width: WIDTH,
+            max_width,
             interval: INTERVAL,
         };
         StatusLine { inner: Arc::new(inner), thread: Mutex::new(None) }
@@ -155,6 +164,42 @@ impl Drop for StatusLine {
     }
 }
 
+/// Columns of the terminal on stderr, if there is one that says so.
+fn terminal_width() -> Option<usize> {
+    // SAFETY: winsize is plain data that the call fills in.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    let known = unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size) } == 0;
+    (known && size.ws_col > 0).then_some(size.ws_col as usize)
+}
+
+/// `frame` cut to `columns`. Its colour codes take no room, and none is left on after a cut.
+fn fit(frame: &str, columns: usize) -> String {
+    let mut fitted = String::with_capacity(frame.len());
+    let mut used = 0;
+    let mut chars = frame.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            fitted.push(c);
+            // "[", then parameters up to a letter.
+            fitted.extend(chars.next());
+            for c in chars.by_ref() {
+                fitted.push(c);
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        used += c.width().unwrap_or(0);
+        if used > columns {
+            fitted.push_str(RESET);
+            break;
+        }
+        fitted.push(c);
+    }
+    fitted
+}
+
 fn run_loop(inner: Arc<Inner>, my_gen: u64) {
     let interval_s = inner.interval.as_secs_f64().max(f64::EPSILON);
     loop {
@@ -198,7 +243,12 @@ fn run_loop(inner: Arc<Inner>, my_gen: u64) {
                 None => None,
             }
         };
-        let Some(frame) = frame else { continue };
+        let Some(mut frame) = frame else { continue };
+        // A line that wraps can't be wiped again: every frame would leave a copy behind. The last
+        // column stays empty, since some terminals wrap as soon as it is filled.
+        if let Some(width) = inner.max_width.or_else(terminal_width) {
+            frame = fit(&frame, width.saturating_sub(1));
+        }
         let mut out = lock(&inner.out);
         if lock(&inner.state).generation != my_gen {
             return; // may have been cleared meanwhile
@@ -311,7 +361,7 @@ mod tests {
     #[test]
     fn clear_wakes_redraw_thread_immediately() {
         let (cap, out) = Capture::new();
-        let status = StatusLine::new(out, true);
+        let status = StatusLine::with_max_width(out, true, Some(80));
         status.spinner("transcribing");
         let t0 = Instant::now();
         status.clear();
@@ -322,7 +372,7 @@ mod tests {
     #[test]
     fn spinner_draws_and_clear_stops_thread() {
         let (cap, out) = Capture::new();
-        let status = StatusLine::new(out, true);
+        let status = StatusLine::with_max_width(out, true, Some(80));
         status.spinner("transcribing with stt…");
         assert!(cap.wait_flushes(1), "expected at least one spinner frame");
         let before_clear = cap.text();
@@ -343,7 +393,7 @@ mod tests {
     #[test]
     fn recording_draws_pulsing_dot_and_scrolling_meter() {
         let (cap, out) = Capture::new();
-        let status = StatusLine::new(out, true);
+        let status = StatusLine::with_max_width(out, true, Some(80));
         status.recording(Arc::new(|| 0.3));
         assert!(cap.wait_flushes(2), "expected two recording frames");
         status.clear();
@@ -361,9 +411,49 @@ mod tests {
     }
 
     #[test]
+    fn fit_counts_columns_and_keeps_escapes_whole() {
+        let frame = format!("{CYAN}⠋{RESET} työ 日本 {DIM}1.0s{RESET}");
+        assert_eq!(fit(&frame, 80), frame);
+        assert_eq!(fit(&frame, 15), frame, "exactly as wide");
+        assert_eq!(fit(&frame, 14), format!("{CYAN}⠋{RESET} työ 日本 {DIM}1.0{RESET}"));
+        assert_eq!(fit(&frame, 9), format!("{CYAN}⠋{RESET} työ 日{RESET}"), "half of 本 doesn't fit");
+        assert_eq!(fit(&frame, 0), format!("{CYAN}{RESET}"));
+        assert_eq!(fit("e\u{301}x", 1), format!("e\u{301}{RESET}"));
+        assert_eq!(fit("cut \x1b[3", 80), "cut \x1b[3");
+    }
+
+    #[test]
+    fn frames_never_reach_the_edge_of_a_narrow_terminal() {
+        /// What takes room on the screen.
+        fn visible(frame: &str) -> String {
+            let mut parts = frame.split('\x1b');
+            let first = parts.next().unwrap().to_string();
+            parts.fold(first, |text, part| text + part.split_once('m').expect("a broken escape sequence").1)
+        }
+        for width in [1, 2, 12, 20, 30] {
+            let (cap, out) = Capture::new();
+            let status = StatusLine::with_max_width(out, true, Some(width));
+            status.recording(Arc::new(|| 0.3));
+            assert!(cap.wait_flushes(2));
+            status.clear();
+            status.spinner("transcribing with microsoft/mai-transcribe-2.5… (2 queued)");
+            let drawn = cap.flushes();
+            assert!(cap.wait_flushes(drawn + 2));
+            status.clear();
+            let text = cap.text();
+            let frames: Vec<&str> = text.split(CLEAR).filter(|f| !f.is_empty()).collect();
+            assert!(frames.len() >= 4);
+            for frame in frames {
+                assert_eq!(visible(frame).chars().count(), width - 1, "{frame:?}");
+                assert!(frame.ends_with(RESET), "{frame:?}");
+            }
+        }
+    }
+
+    #[test]
     fn print_line_clears_and_never_interleaves() {
         let (cap, out) = Capture::new();
-        let status = StatusLine::new(out, true);
+        let status = StatusLine::with_max_width(out, true, Some(80));
         status.spinner("working…");
         assert!(cap.wait_flushes(1));
         status.print_line("whisperer: first line");
@@ -378,7 +468,7 @@ mod tests {
     #[test]
     fn switching_modes_and_restarting_after_clear() {
         let (cap, out) = Capture::new();
-        let status = StatusLine::new(out, true);
+        let status = StatusLine::with_max_width(out, true, Some(80));
         status.recording(Arc::new(|| 0.1));
         assert!(cap.wait_until(|s| String::from_utf8_lossy(&s.buf).contains("recording ")));
         status.spinner("cleaning up…");
@@ -400,7 +490,7 @@ mod tests {
     fn drop_stops_active_thread() {
         let (cap, out) = Capture::new();
         {
-            let status = StatusLine::new(out, true);
+            let status = StatusLine::with_max_width(out, true, Some(80));
             status.spinner("still running");
             assert!(cap.wait_flushes(1));
         }
@@ -413,7 +503,7 @@ mod tests {
     #[test]
     fn concurrent_start_clear_and_print_never_deadlock() {
         let (cap, out) = Capture::new();
-        let status = Arc::new(StatusLine::new(out, true));
+        let status = Arc::new(StatusLine::with_max_width(out, true, Some(80)));
         std::thread::scope(|s| {
             let a = status.clone();
             s.spawn(move || {

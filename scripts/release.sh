@@ -18,9 +18,12 @@ set -eu
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-# The version line of the package in Cargo.toml.
+# The version line of the package in Cargo.toml, not one of a dependency.
 set_version() {
-    sed "s/^version = \"[^\"]*\"/version = \"$version\"/" "$1" >"$1.new" && mv "$1.new" "$1"
+    awk -v version="$version" '
+        /^\[/ { in_pkg = /^\[package\]/ }
+        in_pkg && /^version = "[^"]*"/ { sub(/"[^"]*"/, "\"" version "\""); in_pkg = 0 }
+        { print }' "$1" >"$1.new" && mv "$1.new" "$1"
 }
 # The version of the whisperer entry in Cargo.lock.
 set_locked_version() {
@@ -48,7 +51,7 @@ gh auth status --hostname github.com >/dev/null 2>&1 || die "run \`gh auth login
 git fetch --quiet --tags origin main
 git merge-base --is-ancestor origin/main HEAD || die "main is behind origin/main: pull first"
 
-current="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+current="$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
 printf '%s\n' "$current" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || die "no X.Y.Z version in Cargo.toml"
 version="$(printf '%s\n' "$current" | awk -F. -v bump="$bump" '
     bump == "major" { print $1 + 1 ".0.0"; next }
@@ -111,26 +114,26 @@ files=
 for target in $targets; do
     say "Building $tag for $target"
     cargo build --release --locked --target "$target" --target-dir target
-    rm -rf "$stage"
-    mkdir "$stage"
-    cp "target/$target/release/whisperer" "$stage/whisperer"
+    tstage="$stage/$target"
+    mkdir -p "$tstage"
+    cp "target/$target/release/whisperer" "$tstage/whisperer"
     if [ -n "${WHISPERER_SIGN_IDENTITY:-}" ]; then
         # The hardened runtime refuses the microphone without this entitlement.
         printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
             '<plist version="1.0"><dict><key>com.apple.security.device.audio-input</key><true/></dict></plist>' \
-            >"$stage/entitlements.plist"
-        codesign --force --options runtime --entitlements "$stage/entitlements.plist" \
-            --sign "$WHISPERER_SIGN_IDENTITY" "$stage/whisperer"
+            >"$tstage/entitlements.plist"
+        codesign --force --options runtime --entitlements "$tstage/entitlements.plist" \
+            --sign "$WHISPERER_SIGN_IDENTITY" "$tstage/whisperer"
     fi
     # An Intel program can only be tried where Rosetta is installed.
     if [ "$target" = x86_64-apple-darwin ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
         say "No Rosetta here: not running the $target program"
     else
-        said="$("$stage/whisperer" --version)" || die "the $target program does not run"
+        said="$("$tstage/whisperer" --version)" || die "the $target program does not run"
         [ "$said" = "whisperer $version" ] || die "the $target program says '$said', expected 'whisperer $version'"
     fi
     name="whisperer-$target.tar.gz"
-    COPYFILE_DISABLE=1 /usr/bin/tar --no-xattrs -czf "$assets/$name" -C "$stage" whisperer
+    COPYFILE_DISABLE=1 /usr/bin/tar --no-xattrs -czf "$assets/$name" -C "$tstage" whisperer
     (cd "$assets" && shasum -a 256 "$name" >"$name.sha256")
     files="$files $assets/$name $assets/$name.sha256"
 done
