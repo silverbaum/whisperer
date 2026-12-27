@@ -35,8 +35,8 @@ pub const DRAFT_MODEL: &str = "elevenlabs/scribe-v2";
 /// `whisperer models --all` lists every transcription model OpenRouter offers.
 pub const BENCH_MODELS: [&str; 5] = [
     "microsoft/mai-transcribe-2.5",
-    "elevenlabs/scribe-v2",
+    "elevenlabs/scribe-v3",
+    "mistralai/voxtral-small-transcribe-3-1",
     "nvidia/parakeet-tdt-0.6b-v3",
-    "openai/whisper-large-v3-turbo",
     "assemblyai/universal-3-6-pro",
 ];

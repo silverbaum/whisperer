@@ -1254,7 +1254,7 @@ mod tests {
         ));
         assert!(text.contains("# language = \"\"\n")); // an unset option is shown empty
         assert!(text.contains("# keyterms = []\n"));
-        assert!(text.contains("# bench_models = [\"microsoft/mai-transcribe-2.5\", \"elevenlabs/scribe-v2\","));
+        assert!(text.contains("# bench_models = [\"microsoft/mai-transcribe-2.5\", \"elevenlabs/scribe-v3\","));
         assert!(c.load().unwrap().is_empty()); // all commented
         let active: String = text
             .lines()

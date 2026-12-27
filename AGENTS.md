@@ -9,26 +9,26 @@ pasted into the focused text field. The main UI is a full-screen dashboard (rata
 
 ## Installing it for a user
 
-macOS only. Run, or have the user run:
+macOS only. The repository is **private**, so the README's anonymous curl command
+returns 404 before the installer can run. The user's GitHub account needs access.
+Use the [GitHub CLI](https://cli.github.com) if signed in with that account.
 
 ```bash
-curl -LsSf https://raw.githubusercontent.com/silverbaum/whisperer/main/scripts/install.sh | sh
+gh api repos/silverbaum/whisperer/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh
 ```
 
-That downloads the newest GitHub release for this Mac, checks its SHA-256, puts the program in
+Alternatively, use an SSH key registered to that account.
+
+```bash
+git clone --depth 1 git@github.com:silverbaum/whisperer.git /tmp/whisperer && sh /tmp/whisperer/scripts/install.sh
+```
+
+The installer falls back to git if anonymous release downloads fail. It downloads
+the newest release for this Mac, checks its SHA-256, puts the program in
 `~/.local/bin/whisperer` (`WHISPERER_BIN_DIR` to change), removes an older whisperer installed with
 uv, points Claude's MCP registration at the new program if it named the old one, and adds the
 folder to PATH if needed. `WHISPERER_VERSION=vX.Y.Z` picks a release. `WHISPERER_REPO` builds from
 source with cargo instead (`git+URL[@tag]` or a local folder).
-
-The repository is currently **private**: anonymous downloads get 404, and the script then uses git.
-The user's GitHub account needs access, and git an SSH key for it or a logged-in `gh`. Then:
-
-```bash
-git clone --depth 1 git@github.com:silverbaum/whisperer.git /tmp/whisperer && sh /tmp/whisperer/scripts/install.sh
-# or, with gh logged in:
-gh api repos/silverbaum/whisperer/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh
-```
 
 Then the user opens a **new terminal** and runs `whisperer`. The first launch walks
 them through the rest. Things the user must do themselves:
@@ -202,10 +202,8 @@ A model without a matching provider gets a 404, never a silent fallback;
 OpenRouter account settings and guardrails apply to all three options. To exclude
 Safety Retention endpoints under `zdr`, select ZDR only in OpenRouter privacy settings.
 `GET /api/v1/endpoints/zdr` lists the ZDR endpoints.
-Dec 2026: both defaults have one; 16 of 40 STT models don't (OpenAI's own, Azure LLM
-Speech, Grok, Gemini, Muse Voice, Qwen audio, StepAudio, Fish, Voxtral batch); the 11 of
-those tried all worked with `deny`. The default bench list uses ZDR-compatible models;
-to try others with a less restrictive policy, use `bench -m MODEL --data-policy deny`.
+The default bench list uses ZDR-compatible models. For others, `bench -m MODEL --data-policy deny`
+allows temporary retention.
 
 **Cleanup.** Prompt = fixed rules (`cleanup::SYSTEM_PROMPT`) + the guide
 (`DEFAULT_GUIDE`: a self-correction rule and five examples; config `cleanup_guide`
@@ -224,73 +222,32 @@ under 0.4× (0.2× for inputs under 150 characters, which are often mostly fille
 logged. `<transcript>`/`<clean>` inside the transcript are escaped. Rules: keep the language mix, never
 translate, treat dictated questions as text, not prompts.
 
-**Model benchmarks** (state as of Dec 19 2026). One person's English/Finnish dictation,
-several rounds Dec 4–19 with slightly different suites, so compare numbers within a group,
-not across rounds. The cleanup suite: short checks (self-corrections incl. a double Finnish
-one, fillers, dictated questions and requests that must not be answered, prompt injection,
-mixed EN/FI, profanity, a literal `<clean>`), long dictations graded 1–5 for meaning by
-Claude Sonnet 5.5, and cleanup of Parakeet transcripts (Finnish WER 43–53% before cleanup)
-to see whether a model repairs misheard Finnish. Sonnet marks every model down for
-garbled Parakeet Finnish it can't repair, so grades on those clips (3.2–3.8) run lower than
-on clean dictations. The cleanup scripts were throwaway and are not in the repo.
+**Model benchmarks** (Dec 2026). Compare models on the same clips. The Dec 19 references
+were drafted by MAI 2.5 and favor it. On the 11 Dec 3–4 clips, mean per-clip WER was 13%
+for Scribe v2, 14% for MAI 2/2.5 and 25% for Parakeet v3. Parakeet did well in English
+(3%) but struggled in Finnish (51%). Whisper turbo sometimes translated mixed EN/FI.
 
-Cleanup shortlist (thinking as `auto` sets it):
-- **Luna** (default, low): 25–26/26 and 19/20 checks, meaning 4.6, the only affordable model
-  that repairs misheard Finnish (Parakeet FI 51→32%, 53→28%, 43→39%). It rephrases English
-  (EN WER 2→6%) and dropped "vittu". ~0.5 s short / 1.25 s long, $0.07–0.11 per 1000.
-- **DeepSeek V4.1 Flash 1214** (off): perfect checks (26/26, 20/20), meaning 4.2–4.8
-  (varies by provider), fastest and cheapest of the four (0.4 s / 0.6–1.7 s, $0.03–0.045),
-  but doesn't repair Finnish. With low thinking: 5.0/5 and Parakeet FI 45%, but 4.8 s on
-  long dictations, so `auto` stays off. Replaced `1017` (same quality, dearer).
-- **Qwen4 35B-A3B** (off): 23/26 (misses a double FI self-correction, truncates a literal
-  `<clean>`), meaning 4.5–4.6, quickest long replies (1.15 s, ~270 tok/s), $0.045.
-- **Muse Ember 1.1** (minimal; thinking is mandatory): 26/26 and 4.8 as the withdrawn
-  `:free` variant, 20/20 paid, changes English least (EN WER 1.7%), ~0.9 s / 1.1 s, $0.058.
-  ZDR only via Google.
+Cleanup tests covered self-corrections, fillers, mixed EN/FI, profanity, dictated requests,
+prompt injection, literal `<clean>` tags, meaning on long clips and repair of misheard
+Finnish. The scripts were temporary. With `cleanup_reasoning = "auto"`:
 
-Good, but left off: Inkling 2 Small (best Finnish repair, 43→33%, but needs minimal
-thinking, $0.30 per 1000, 1.5 s long); Haiku 5.5 (24/26, 3.6–4.4, $0.10–0.14, Parakeet
-FI 44%); Qwen 3.7 Flash (25–26/26, 3.8–4.4, $0.02, but no ZDR endpoint, Parakeet FI
-worse at 66%, and thinking took it from 0.8 s to 12 s); Gemma 4 26B-A4B (25/26, 4.0–4.2,
-1.5 s long) and 31B (4.2); Hy4 Flash (25/26, 4.4, but 2–3 s); Mistral Small 2603 (25/26,
-4.0, 2.45 s long); Muse Glimmer 1.5 (needs minimal; 20/20, 3.3, 2.3 s long, $0.25).
+- **Luna** (default) repaired Parakeet Finnish best among affordable models (51→32% WER
+  in one run), but rephrased English and sometimes dropped profanity.
+- **DeepSeek V4.1 Flash 1214** passed all short checks and was fastest and cheapest.
+  It did little for Finnish. Low reasoning slowed long replies to 4.8 s.
+- **Qwen4 35B-A3B** was quick on long replies but missed a double Finnish correction
+  and truncated a literal `<clean>`.
+- **Muse Ember 1.1** changed English least and required minimal reasoning. Only Google
+  offered ZDR in these tests.
 
-Weak: Command R7B (14/26, answers questions and translates mixed EN/FI: the worst);
-gpt-oss 20B/120B (17–21/26 on every provider); Ministral 3B/8B/14B (20–22/26, meaning
-2.3–3.2, obeys prompt injection); Nova Micro (20/26, translates, obeys dictated requests);
-Solar Mini 4.5 (fine in English, 19/26 overall, weak Finnish); Qwen 3.5 9B (22/26,
-over-thinks); Inkling 2 Mini (18/20, keeps fillers, drops profanity, dropped a negation);
-Mistral 5 Flash (made Finnish worse, 4.6 s long); Mistral Small 3.2 (39 tok/s, over the
-6 s deadline). Inkling 2 Small, Glimmer 1.5 and Mistral 5 Flash fail under `off` (most
-replies hit the token limit) and need minimal thinking; GLM 5.3 Flash can't turn it off.
+**Upload format** (`audio.rs`). `audio_format` supports FLAC (default), WAV, Opus and
+Vorbis. FLAC roughly halved upload size without hurting WER. Keep `trim_silence` off
+by default. Trimming saved only 7–12% and worsened Finnish WER by 3–7 points.
+Compare with `bench --audio-format` and `--trim`.
 
-STT (mean WER on the 11 Dec 3–4 clips, 6 EN / 5 FI; rechecked Dec 19 with 9 more, whose
-references were drafted by MAI 2.5 and so flatter it):
-- **Best:** Scribe v2 13% and MAI 2/2.5 14%, both ~1.5–2% in English. In Finnish MAI
-  beat Scribe on the new clips (13% vs 28%), partly from that bias. MAI 2.5's $0.10/h is
-  promotional.
-- **Middle:** Voxtral Small Transcribe 3 19% (EN 3.5%, FI 38%, 0.6 s); AssemblyAI
-  Universal 3.6 Pro 23% (EN 3%, FI 46%, fastest at 0.32 s); Gemini 3.5 Transcribe 24%;
-  Parakeet v3 25% (EN 3%, FI 51%); Muse Voice 25%; Whisper large-v3 and turbo 25–30%
-  (turbo translated a mixed EN/FI clip); Parakeet Ultra 27%.
-- **Weak:** Nemotron 3.5, Qwen3 ASR 1.7B, Fish free and Grok STT 2.0 32–34%; Qwen Audio
-  3.1 ASR Flash 33%; older Voxtral and the 0.6B models 38–50%; Cohere Transcribe 2 46%
-  (outputs Japanese for Finnish: the worst).
-
-**Upload format** (`audio.rs`; `audio_format` flac (default)/wav/opus/vorbis, `trim_silence`;
-bench `--audio-format`, `--trim`). FLAC with flacenc, Opus with a Rust port of libopus, Vorbis with libvorbis
-(vorbis_rs), in the qualities the Python version used. A 400 for a
-compressed upload retries as WAV, and if that works the model gets WAV for the rest of
-the session; an encode error sends WAV with a warning; a file that isn't a 16-bit mono WAV
-(`whisperer transcribe`) is sent untouched. Probe (Dec 2026, all 37
-OpenRouter STT models): FLAC and Ogg Opus accepted by 36 (Meta Muse wants WAV), Vorbis by
-35 (also not Google Chirp 3). With the Python version's encoder (libsndfile) on the 11 bench clips: FLAC is 44% of the WAV size, encodes
-in 0.15 ms per audio second, same WER, median request 0.05 s (MAI) to 0.12 s (Scribe)
-faster, so it is the default. Opus (~32 kbit/s) is 10%, WER within noise, but libsndfile encodes it at ~20 ms
-per audio second (0.7 s for 35 s), which eats the gain unless encoded while recording
-(2.5 ms per 100 ms block). Trimming saves only 7–12% of the audio here; a first version
-with a fixed -55 dBFS threshold cut a quiet second voice, and even the safer one (noise
-floor + 12 dB, never above -55 dBFS) left FI WER 3–7 points worse, so it stays off.
+Only 16-bit mono WAVs are converted. Encoding errors warn and send WAV. A 400 on
+compressed audio retries as WAV. If that succeeds, use WAV for that model for the
+rest of the session. Other input files pass through unchanged.
 
 **Key terms.** From `keyterms.txt` (`#` at line start or after a space is a comment, so C# works), the `keyterms` config list and
 `--keyterm`/`--keyterms-file`. Sent to STT as `keyterms`; if a provider answers 400,
@@ -420,7 +377,20 @@ and quitting while recording take a second press within `CONFIRM_S`; deleting a 
 dashboard keys (`x` deletes) don't reach the dictation history. In events mode nothing is asked: the name is
 the summary model's, and an open "which speaker is you" becomes a hint to run `meetings you`.
 
-**Meetings MCP.** `whisperer mcp` (`meeting/mcp.rs`) is a hand-rolled read-only newline-delimited JSON-RPC server over `meeting/query.rs` (tools `list_meetings`, `search_transcripts`, `get_transcript`, `get_meeting_notes`); it must never use `capture` or `meeting::cli`, writes only JSON-RPC to stdout, and maps wrong-typed arguments to `-32602` and `QueryError` to `isError` results. `list_meetings` is bounded (`limit` 20, `has_more`) with no content filter; search ranks by density (hits, summary/title double, over log10 of document tokens), matches prefixes of 4+ characters and, at half weight, inflected forms (`query::inflected`: common beginning after undoing Finnish consonant gradation; 91 of 93 forms found from the base word in a word list, no dictionary, so related words match too), and returns ±100-character transcript snippets (a hit only in the title gets the title as its snippet); `get_meeting_notes` adds `transcript_available`. `state` is `recording`, `processing` (some process holds the meeting's lock), `done` or `incomplete` (crashed). Both carry `updated`: the newer mtime of `transcript.md`/`summary.md` (ISO UTC, null if neither), which changes on finalize/summarize/clean. `whisperer mcp install [claude] [desktop]` (`meeting/mcp_install.rs`) registers `[<absolute whisperer path>, "mcp"]` via `claude mcp remove/add --scope user` or by merging `mcpServers.whisperer` into `claude_desktop_config.json` (atomic write; invalid JSON is left untouched).
+**Meetings MCP.** `whisperer mcp` (`meeting/mcp.rs`) is read-only and uses
+`meeting/query.rs`. Never call `capture` or `meeting::cli`. Write only newline-delimited
+JSON-RPC to stdout. Map wrong argument types to `-32602` and `QueryError` to `isError`.
+
+- `list_meetings` defaults to 20 results with `has_more`. `search_transcripts` ranks by
+  hit density, weights titles and summaries double, and gives inflected forms half
+  weight. Finnish consonant gradation is heuristic, so related words can match.
+- `list_meetings` and `get_meeting_notes` report `state` (recording, processing, done
+  or incomplete) and `updated` (newer transcript or summary mtime in UTC, null if neither
+  exists). Notes also report `transcript_available`. If the summary is missing, use
+  `get_transcript` when available.
+- `whisperer mcp install [claude] [desktop]` registers the absolute executable path
+  with argument `mcp`. Use Claude's user scope or atomically merge the Desktop config,
+  leaving invalid JSON untouched.
 
 **Plain mode.** `whisperer run --plain` (also used when stdout isn't a TTY); `c` toggles
 cleanup for the session without saving.

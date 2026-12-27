@@ -308,7 +308,7 @@ mod tests {
     fn stt() -> Vec<ModelInfo> {
         vec![
             ModelInfo { default: true, ..curated("microsoft/mai-transcribe-2.5") },
-            curated("elevenlabs/scribe-v2"),
+            curated("elevenlabs/scribe-v3"),
             ModelInfo { note: "small".into(), ..model("qwen/qwen3-asr-0.6b", "$0.01/h") },
         ]
     }
@@ -316,6 +316,28 @@ mod tests {
     fn open(rig: &mut Rig, key: &str) {
         rig.press(&[key]);
         rig.wait_for("in use");
+    }
+
+    #[test]
+    fn shortlist_notes_fit_in_80_columns() {
+        for (kind, key, price) in [(Kind::Stt, "m", "$0.10/h"), (Kind::Cleanup, "C", "$0.10 in / $0.50 out per M")] {
+            let models = catalog::curated(kind)
+                .iter()
+                .enumerate()
+                .map(|(i, &(id, note))| ModelInfo {
+                    curated: true,
+                    default: i == 0,
+                    note: note.into(),
+                    ..model(id, price)
+                })
+                .collect();
+            let mut rig = with_models(models, Source::Live);
+            rig.size = (80, 24);
+            open(&mut rig, key);
+            for &(_, note) in catalog::curated(kind) {
+                rig.sees(note);
+            }
+        }
     }
 
     #[test]
@@ -327,7 +349,7 @@ mod tests {
         rig.sees_not("(cached list)");
         rig.sees("★ microsoft/mai-transcribe-2.5  $0.10/h  default");
         rig.type_text("qwen");
-        rig.sees_not("scribe-v2");
+        rig.sees_not("scribe-v3");
         rig.press(&["enter"]);
         rig.sees_not("Choose the transcription model");
         assert_eq!(rig.settings().model, "qwen/qwen3-asr-0.6b");
@@ -344,12 +366,12 @@ mod tests {
         open(&mut rig, "m");
         rig.sees("(cached list)");
         rig.press(&["down", "enter"]);
-        assert_eq!(rig.settings().model, "elevenlabs/scribe-v2");
+        assert_eq!(rig.settings().model, "elevenlabs/scribe-v3");
         // It starts on the one in use now.
         open(&mut rig, "m");
-        rig.sees("▸ ● elevenlabs/scribe-v2");
+        rig.sees("▸ ● elevenlabs/scribe-v3");
         rig.press(&["enter"]);
-        assert_eq!(rig.settings().model, "elevenlabs/scribe-v2");
+        assert_eq!(rig.settings().model, "elevenlabs/scribe-v3");
     }
 
     #[test]
@@ -361,8 +383,8 @@ mod tests {
         rig.press(&["enter"]);
         rig.sees("Choose the transcription model");
         rig.press(&["backspace", "backspace", "backspace"]);
-        rig.click("scribe-v2");
-        assert_eq!(rig.settings().model, "elevenlabs/scribe-v2");
+        rig.click("scribe-v3");
+        assert_eq!(rig.settings().model, "elevenlabs/scribe-v3");
     }
 
     #[test]

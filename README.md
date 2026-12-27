@@ -13,6 +13,11 @@ You need a Mac and an [OpenRouter API key](https://openrouter.ai/keys).
 
 ## Install
 
+**Using a coding agent?** Ask it to “install whisperer from https://github.com/silverbaum/whisperer”.
+While the repository is private, use the [install steps in AGENTS.md](AGENTS.md#installing-it-for-a-user).
+
+Once the repository is public, you can install it directly with curl.
+
 ```bash
 curl -LsSf https://raw.githubusercontent.com/silverbaum/whisperer/main/scripts/install.sh | sh
 ```
@@ -21,25 +26,7 @@ Then open a new terminal window and run `whisperer`. The first launch asks for y
 API key (stored in the macOS Keychain), lets you pick a microphone, and points you to
 any macOS permissions that are missing.
 
-The script downloads one program from the newest GitHub release, checks its checksum and puts
-it in `~/.local/bin`. Nothing else is required.
-
-**Private repo access?** While the repository is private, the line above returns 404. If you've
-been given access and have an SSH key on GitHub, use:
-
-```bash
-git clone --depth 1 git@github.com:silverbaum/whisperer.git /tmp/whisperer && sh /tmp/whisperer/scripts/install.sh
-```
-
-Or with the [GitHub CLI](https://cli.github.com), logged in:
-
-```bash
-gh api repos/silverbaum/whisperer/contents/scripts/install.sh -H "Accept: application/vnd.github.raw" | sh
-```
-
-**Using a coding agent?** Ask it to "install whisperer from
-https://github.com/silverbaum/whisperer". [AGENTS.md](AGENTS.md) tells it the steps
-and what you have to do yourself.
+## Update or uninstall
 
 Update with `whisperer update` or Settings → Version: it installs the newest release from
 GitHub, which whisperer uses from its next start. macOS may ask again whether whisperer may read
@@ -96,7 +83,7 @@ them off.
 
 **Cleanup** is off by default, and with the default transcription model you
 usually won't need it. It's worth turning on with a cheaper, less accurate model like
-Whisper. It rewrites the dictation into what you'd have typed: fillers, false starts
+Parakeet. It rewrites the dictation into what you'd have typed: fillers, false starts
 and rambling go, spoken corrections ("Tuesday, no wait, Wednesday") are applied, and
 the meaning stays. The default, `openai/gpt-6-luna`, adds under a second and costs
 well under a cent per hundred dictations. Settings → Cleanup guide lets you edit the
@@ -108,17 +95,13 @@ The model pickers start with a shortlist with prices and notes from a small
 Finnish/English test (one speaker, so treat it as a rough guide), and you can type to
 search everything OpenRouter offers.
 
-- `microsoft/mai-transcribe-2.5`, the default: fast, $0.10 per hour, accurate enough
-  that cleanup is usually unnecessary; masks profanity
-- `elevenlabs/scribe-v2`: the most accurate, about twice the price; a good backup when
-  Microsoft's endpoint doesn't answer; keeps profanity
-- `nvidia/parakeet-tdt-0.6b-v3`: $0.06 per hour; English almost as good as Scribe,
-  other languages much weaker, so turn cleanup on; ignores key terms
-- `openai/whisper-large-v3-turbo`: $0.01 per hour, the cheapest usable one. It needs
-  cleanup, ignores key terms, and can translate when you mix languages in one clip
-
-MAI 2.5's price is promotional; if it goes up, Parakeet with cleanup is the cheap
-alternative and Scribe the accurate one.
+- `microsoft/mai-transcribe-2.5` is the default. It's fast, works well for English
+  and Finnish, and masks profanity.
+- `elevenlabs/scribe-v3` is an accurate backup when MAI is unavailable.
+- `mistralai/voxtral-small-transcribe-3-1` can miss parts of a sentence when
+  you switch between English and Finnish.
+- `nvidia/parakeet-tdt-0.6b-v3` is a cheaper option for English. It struggles with
+  Finnish and ignores key terms.
 
 `whisperer models` lists them in the terminal.
 

@@ -315,7 +315,11 @@ fn models_marks_the_one_in_use() {
         reply(
             200,
             serde_json::json!({"data": [
-                {"id": "elevenlabs/scribe-v2", "name": "Scribe", "pricing": {"prompt": "0.0000611111", "completion": "0"}},
+                {"id": "elevenlabs/scribe-v3", "name": "Scribe v3", "pricing": {"prompt": "0.0000555556", "completion": "0"}},
+                {"id": "nvidia/parakeet-tdt-0.6b-v3"},
+                {"id": "openai/whisper-large-v3-turbo"},
+                {"id": "mistralai/voxtral-small-transcribe-3-1"},
+                {"id": "microsoft/mai-transcribe-2.5"},
                 {"id": "other/ASR", "name": "Other", "pricing": {"prompt": "0", "completion": "0"}},
             ]}),
         )
@@ -327,7 +331,16 @@ fn models_marks_the_one_in_use() {
     };
     let short = listed(false, None);
     assert!(short.starts_with("transcription models (live, shortlist; --all for every model):\n"), "{short}");
-    assert!(!short.contains("other/ASR"));
+    let rows = short.lines().skip(1).take_while(|line| !line.is_empty());
+    assert_eq!(
+        rows.map(|line| line.trim_start_matches([' ', '*']).split_whitespace().next().unwrap()).collect::<Vec<_>>(),
+        [
+            "microsoft/mai-transcribe-2.5",
+            "elevenlabs/scribe-v3",
+            "mistralai/voxtral-small-transcribe-3-1",
+            "nvidia/parakeet-tdt-0.6b-v3",
+        ]
+    );
     assert!(short.contains("\n* = in use. Change with: whisperer config set model MODEL\nbench set (default): "));
     let all = listed(true, None);
     assert!(all.starts_with("transcription models (cache):\n") && all.contains("   other/ASR"), "{all}");
@@ -335,7 +348,7 @@ fn models_marks_the_one_in_use() {
     config.set_value("model", Some(&Value::Str("other/ASR".into()))).unwrap();
     assert!(listed(false, None).contains(" * other/ASR"));
     let found = listed(false, Some("scribe"));
-    assert!(found.contains("scribe-v2") && !found.contains("other/ASR"), "{found}");
+    assert!(found.contains("scribe-v3") && !found.contains("other/ASR"), "{found}");
 }
 
 #[derive(Default)]

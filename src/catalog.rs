@@ -72,32 +72,17 @@ impl Kind {
 }
 
 const STT: [(&str, &str); 4] = [
-    ("microsoft/mai-transcribe-2.5", "accurate enough to skip cleanup (14% WER) · fast · masks profanity"),
-    ("elevenlabs/scribe-v2", "most accurate (13% WER) · use when MAI doesn't answer · keeps profanity"),
-    (
-        "nvidia/parakeet-tdt-0.6b-v3",
-        "cheap (25% WER) · English as good as Scribe, Finnish weak: use Luna cleanup · ignores key terms",
-    ),
-    (
-        "openai/whisper-large-v3-turbo",
-        "dirt cheap (25% WER) · needs cleanup · may translate mixed-language speech · ignores key terms",
-    ),
+    ("microsoft/mai-transcribe-2.5", "fast · masks profanity"),
+    ("elevenlabs/scribe-v3", "accurate backup for MAI"),
+    ("mistralai/voxtral-small-transcribe-3-1", "weak on mixed EN/FI"),
+    ("nvidia/parakeet-tdt-0.6b-v3", "dirt cheap · weak Finnish"),
 ];
 
 const CLEANUP: [(&str, &str); 4] = [
-    (
-        "openai/gpt-6-luna",
-        "25/26 · meaning 4.6/5 · ~175 tok/s · the only one that also repairs misheard Finnish · $0.09 per 1000",
-    ),
-    ("deepseek/deepseek-v4.1-flash-1214", "open · 26/26 · meaning 4.2/5 · ~240 tok/s · $0.045 per 1000"),
-    (
-        "qwen/qwen4-35b-a3b",
-        "open · 23/26 · meaning 4.6/5 · fastest (~1.2 s, ~270 tok/s) · occasional missed correction · $0.045 per 1000",
-    ),
-    (
-        "meta/muse-ember-1.1",
-        "20/20 · changes English least · ~0.9 s (1.1 s long) · $0.06 per 1000 · zero data retention only via Google",
-    ),
+    ("openai/gpt-6-luna", "repairs Finnish"),
+    ("deepseek/deepseek-v4.1-flash-1214", "fastest"),
+    ("qwen/qwen4-35b-a3b", "fast on long clips"),
+    ("meta/muse-ember-1.1", "light English edits"),
 ];
 
 /// (model id, note) in display order.
@@ -301,7 +286,7 @@ mod tests {
     fn stt_raw() -> Vec<Value> {
         vec![
             json!({"id": "microsoft/mai-transcribe-2.5", "name": "MAI 2.5", "pricing": {"prompt": "0.1", "completion": "0"}}),
-            json!({"id": "elevenlabs/scribe-v2", "name": "Scribe", "pricing": {"prompt": "0.0000611111", "completion": "0"}}),
+            json!({"id": "elevenlabs/scribe-v3", "name": "Scribe v3", "pricing": {"prompt": "0.0000555556", "completion": "0"}}),
             json!({"id": "fish-audio/transcribe-2-pro:free", "name": "Fish", "pricing": {"prompt": "0", "completion": "0"}}),
             json!({"id": "openai/gpt-4o-transcribe", "name": "4o", "pricing": {"prompt": "0.0000025", "completion": "0.00001"}}),
             json!({"id": "qwen/qwen3-asr-0.6b", "name": "Qwen ASR", "pricing": {"prompt": "0.00000333", "completion": "0"}}),
@@ -425,7 +410,7 @@ mod tests {
     fn parse_marks_curated_and_default() {
         let models = parse(Kind::Stt, &stt_raw());
         let mai = &models[0];
-        assert!(mai.curated && mai.default && mai.note.contains("WER"));
+        assert!(mai.curated && mai.default && mai.note == curated(Kind::Stt)[0].1);
         assert_eq!((mai.name.as_str(), mai.price.as_str()), ("MAI 2.5", "$0.10/h"));
         assert!(!models[4].curated && !models[4].default && models[4].note.is_empty());
     }
@@ -446,7 +431,7 @@ mod tests {
             ids(&ordered),
             [
                 "microsoft/mai-transcribe-2.5",
-                "elevenlabs/scribe-v2",
+                "elevenlabs/scribe-v3",
                 "openai/gpt-4o-transcribe",
                 "fish-audio/transcribe-2-pro:free",
                 "qwen/qwen3-asr-0.6b"
@@ -454,9 +439,9 @@ mod tests {
         );
         // A current model that is curated, unknown or absent changes nothing.
         let plain = ids(&shortlist_first(Kind::Stt, models.clone(), None)).join(",");
-        assert_eq!(ids(&shortlist_first(Kind::Stt, models.clone(), Some("elevenlabs/scribe-v2"))).join(","), plain);
+        assert_eq!(ids(&shortlist_first(Kind::Stt, models.clone(), Some("elevenlabs/scribe-v3"))).join(","), plain);
         assert_eq!(ids(&shortlist_first(Kind::Stt, models, Some("not/listed"))).join(","), plain);
-        assert!(plain.starts_with("microsoft/mai-transcribe-2.5,elevenlabs/scribe-v2,fish-audio/"));
+        assert!(plain.starts_with("microsoft/mai-transcribe-2.5,elevenlabs/scribe-v3,fish-audio/"));
     }
 
     #[test]
@@ -478,7 +463,7 @@ mod tests {
     fn search_matches_all_words_in_id_or_name() {
         let models = parse(Kind::Stt, &stt_raw());
         assert_eq!(ids(&search(&models, "openai 4o")), ["openai/gpt-4o-transcribe"]);
-        assert_eq!(ids(&search(&models, "ELEVENLABS")), ["elevenlabs/scribe-v2"]);
+        assert_eq!(ids(&search(&models, "ELEVENLABS")), ["elevenlabs/scribe-v3"]);
         assert_eq!(ids(&search(&models, "qwen asr")), ["qwen/qwen3-asr-0.6b"]); // name or id
         assert_eq!(search(&models, "  ").len(), models.len());
         assert!(search(&models, "qwen nothing").is_empty());
@@ -488,7 +473,7 @@ mod tests {
     fn curated_lists_start_with_the_defaults() {
         assert_eq!(curated(Kind::Stt)[0].0, crate::DEFAULT_MODEL);
         assert_eq!(curated(Kind::Cleanup)[0].0, DEFAULT_CLEANUP_MODEL);
-        assert!(curated(Kind::Stt).iter().chain(curated(Kind::Cleanup)).all(|(_, note)| note.contains(" · ")));
+        assert!(curated(Kind::Stt).iter().chain(curated(Kind::Cleanup)).all(|(_, note)| !note.trim().is_empty()));
     }
 
     #[test]
