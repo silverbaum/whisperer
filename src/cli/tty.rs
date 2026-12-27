@@ -351,6 +351,11 @@ mod tests {
         let null = std::ptr::null_mut();
         check(unsafe { libc::openpty(&mut ours, &mut theirs, null, std::ptr::null_mut(), std::ptr::null_mut()) })
             .unwrap();
+        // A child that a sibling test spawns would otherwise inherit these and keep the
+        // hang-up away until it exits.
+        for fd in [&mut ours, &mut theirs] {
+            assert_eq!(unsafe { libc::fcntl(*fd, libc::F_SETFD, libc::FD_CLOEXEC) }, 0);
+        }
         unsafe { (File::from_raw_fd(ours), File::from_raw_fd(theirs)) }
     }
 

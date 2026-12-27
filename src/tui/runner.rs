@@ -372,8 +372,32 @@ impl App {
 mod tests {
     use super::*;
 
+    /// The test needs the process to itself: run it again in this binary, alone, so that
+    /// no sibling test's child process can interfere. True in that child process.
+    fn in_child(name: &str) -> bool {
+        const CHILD: &str = "WHISPERER_TUI_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{}\n{said}{}", output.status, String::from_utf8_lossy(&output.stderr));
+        assert!(said.contains("1 passed"), "no such test: {name}");
+        false
+    }
+
     #[test]
     fn a_closed_terminal_is_noticed_and_keys_are_not_mistaken_for_it() {
+        // openpty leaves FD_CLOEXEC unset, so a child that a sibling test spawns between
+        // openpty and the drops below would inherit the master and keep the hang-up away.
+        // Alone in this process, there are no siblings to spawn one.
+        if !in_child("tui::runner::tests::a_closed_terminal_is_noticed_and_keys_are_not_mistaken_for_it") {
+            return;
+        }
         let (mut app, mut keyboard) = (0, 0);
         let none = std::ptr::null_mut();
         assert_eq!(unsafe { libc::openpty(&mut app, &mut keyboard, none, none.cast(), none.cast()) }, 0);
@@ -433,16 +457,7 @@ mod tests {
     #[test]
     fn muted_stderr_can_be_restored_before_drop() {
         // Redirecting fd 2 affects the whole process, so run in an isolated child process.
-        const CHILD: &str = "WHISPERER_MUTED_STDERR_TEST";
-        if std::env::var_os(CHILD).is_none() {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "tui::runner::tests::muted_stderr_can_be_restored_before_drop", "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let said = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success(), "{}\n{said}{}", output.status, String::from_utf8_lossy(&output.stderr));
-            assert!(said.contains("1 passed"), "{said}");
+        if !in_child("tui::runner::tests::muted_stderr_can_be_restored_before_drop") {
             return;
         }
         struct Restore(OwnedFd);
