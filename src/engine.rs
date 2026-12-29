@@ -394,6 +394,9 @@ struct State {
     /// result and exits.
     generation: u64,
     worker_running: bool,
+    // Tests join the retired worker before checking for late effects of cancellation.
+    #[cfg(test)]
+    worker_handle: Option<std::thread::JoinHandle<()>>,
     /// The worker is processing a recording.
     busy: bool,
     phase: Option<(Phase, Option<String>)>,
@@ -1149,7 +1152,11 @@ impl Inner {
         }
         st.worker_running = true;
         let (inner, generation) = (self.clone(), st.generation);
-        let _ = std::thread::Builder::new().name("whisperer-worker".into()).spawn(move || inner.work(generation));
+        let _worker = std::thread::Builder::new().name("whisperer-worker".into()).spawn(move || inner.work(generation));
+        #[cfg(test)]
+        {
+            st.worker_handle = Some(_worker.unwrap());
+        }
     }
 
     fn work(self: Arc<Self>, generation: u64) {
@@ -1255,14 +1262,20 @@ impl Inner {
             Some((data, format)) => match self.world.transcribe(data, &request(format)) {
                 // The provider may not take this format: the recording as recorded always works.
                 Err(refused) if refused.status == Some(400) => {
+                    if self.is_stale(g) {
+                        return None; // cancelled while the request was in flight: don't upload again
+                    }
                     self.world.transcribe(audio, &request(audio_format)).inspect(|_| {
-                        // It did: send this model WAV for the rest of the session instead of
-                        // asking twice each time.
-                        lock(&self.state).wav_only.insert(s.model.clone());
-                        warn(format!(
-                            "{} rejected the {format} upload ({refused}); sent WAV, and will for this model until restart",
-                            s.model
-                        ));
+                        let mut st = lock(&self.state);
+                        if !self.stale(&st, g) {
+                            // Only a live job can change the next upload's format.
+                            st.wav_only.insert(s.model.clone());
+                            drop(st);
+                            warn(format!(
+                                "{} rejected the {format} upload ({refused}); sent WAV, and will for this model until restart",
+                                s.model
+                            ));
+                        }
                     })
                 }
                 other => other,
@@ -1619,6 +1632,9 @@ pub(crate) mod tests {
         fn enqueue(&self) {
             self.engine.inner.enqueue(clip(), 1.0, true, false, None, None);
         }
+        fn worker_handle(&self) -> std::thread::JoinHandle<()> {
+            lock(&self.engine.inner.state).worker_handle.take().unwrap()
+        }
         fn wait_idle(&self) {
             self.engine.inner.call(|_, _| {});
             let until = Instant::now() + Duration::from_secs(5);
@@ -1915,8 +1931,10 @@ pub(crate) mod tests {
         assert_eq!(r.last_failed(), failed);
         assert!(r.engine.retry_last_failed());
         reached.recv_timeout(SOON).unwrap();
+        let old_worker = r.worker_handle();
         assert!(r.engine.cancel());
         release.send(()).unwrap();
+        old_worker.join().unwrap();
         assert_eq!(r.last_failed(), failed);
         assert!(r.engine.retry_last_failed());
         r.wait_idle();
@@ -2165,11 +2183,9 @@ pub(crate) mod tests {
     #[test]
     fn cancel_during_a_request_drops_its_result_and_frees_the_worker() {
         let (block, reached, release) = gate();
-        let (done, finished) = mpsc::channel();
         let transcribe: Transcribe = Box::new(move |n, _, _| {
             if n == 1 {
                 block();
-                let _ = done.send(());
                 return heard("stale text");
             }
             heard("fresh text")
@@ -2177,15 +2193,46 @@ pub(crate) mod tests {
         let r = rig(FakeWorld { transcribe, ..Default::default() }, FakeMic::default(), |_| {});
         r.enqueue();
         reached.recv_timeout(SOON).unwrap();
+        let old_worker = r.worker_handle();
         assert!(r.engine.cancel());
         r.enqueue(); // runs at once on a new worker
         r.wait_idle();
         assert_eq!(r.inserted(), ["fresh text"]);
         release.send(()).unwrap();
-        finished.recv_timeout(SOON).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        old_worker.join().unwrap();
         assert_eq!(r.inserted(), ["fresh text"]);
         assert_eq!(r.dictations().len(), 1);
+    }
+
+    #[test]
+    fn cancellation_stops_format_fallback_and_keeps_the_next_upload_compressed() {
+        for cancel_during in ["flac", "wav"] {
+            let (block, reached, release) = gate();
+            let blocked_request = if cancel_during == "flac" { 1 } else { 2 };
+            let transcribe: Transcribe = Box::new(move |n, _, _| {
+                if n == blocked_request {
+                    block();
+                }
+                if n == 1 { Err(ApiError::http(400, "bad format")) } else { heard("ok") }
+            });
+            let r = rig(FakeWorld { transcribe, ..Default::default() }, FakeMic::default(), |_| {});
+            r.enqueue();
+            reached.recv_timeout(SOON).unwrap();
+            let old_worker = r.worker_handle();
+            assert!(r.engine.cancel());
+            release.send(()).unwrap();
+            old_worker.join().unwrap();
+
+            let formats = || r.requests().into_iter().map(|req| req.audio_format).collect::<Vec<_>>();
+            let expected: &[&str] = if cancel_during == "flac" { &["flac"] } else { &["flac", "wav"] };
+            assert_eq!(formats(), expected, "cancel during {cancel_during}");
+            assert!(r.inserted().is_empty() && r.dictations().is_empty());
+            assert!(r.notices(Severity::Warn).is_empty());
+            r.enqueue();
+            r.wait_idle();
+            assert_eq!(formats().last().unwrap(), "flac");
+            assert_eq!(r.inserted(), ["ok"]);
+        }
     }
 
     #[test]
@@ -2234,9 +2281,10 @@ pub(crate) mod tests {
         r.enqueue();
         reached.recv_timeout(SOON).unwrap();
         r.enqueue();
+        let old_worker = r.worker_handle();
         r.engine.shutdown();
         release.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        old_worker.join().unwrap();
         assert!(r.inserted().is_empty() && r.requests().len() == 1 && !r.engine.active());
     }
 

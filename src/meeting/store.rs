@@ -336,8 +336,7 @@ pub fn load_meta(folder: &Path) -> io::Result<Meeting> {
 }
 
 /// Record the chunk in meta.json first, then write its part and its levels. The lock guards the
-/// meeting (the encode and the part write run outside it); if meta.json can't be written the
-/// in-memory list is restored.
+/// meeting. Encoding and the part write run outside it.
 pub fn save_chunk(meeting: &Mutex<Meeting>, chunk: &Chunk, status: ChunkStatus) -> io::Result<()> {
     // Without sound there is no file worth sending: an empty one counts as unreadable.
     let data = match chunk.samples.is_empty() {
@@ -347,8 +346,8 @@ pub fn save_chunk(meeting: &Mutex<Meeting>, chunk: &Chunk, status: ChunkStatus) 
     write_chunk(meeting, chunk, status, &data)
 }
 
-// A crash between the steps leaves a pending entry with no audio (finalize reports it), never
-// orphan audio that the meta doesn't list.
+// A crash between the steps leaves a pending entry with missing or shorter audio.
+// The pipeline checks the FLAC length before transcribing it.
 fn write_chunk(meeting: &Mutex<Meeting>, chunk: &Chunk, status: ChunkStatus, data: &[u8]) -> io::Result<()> {
     let (part, levels_path) = {
         let mut m = lock(meeting);
@@ -365,7 +364,13 @@ fn write_chunk(meeting: &Mutex<Meeting>, chunk: &Chunk, status: ChunkStatus, dat
         });
         m.chunks.sort_by_key(|c| c.index);
         if let Err(e) = save_meta(&m) {
-            m.chunks = old;
+            // Keep the intended final length for the next save. Restoring Open here would
+            // let finalize mistake the last checkpoint for the whole recording.
+            if status != ChunkStatus::Pending
+                || !old.iter().any(|c| c.index == chunk.index && c.status == ChunkStatus::Open)
+            {
+                m.chunks = old;
+            }
             return Err(e);
         }
         (m.chunk_path(chunk.index), m.levels_path(chunk.index))
@@ -1019,6 +1024,21 @@ mod tests {
             assert!(write_chunk(&m, &chunk(index, 0.0), ChunkStatus::Pending, b"fLaC").is_err());
         }
         assert_eq!(lock(&m).chunks, before);
+    }
+
+    #[test]
+    fn failed_levels_write_keeps_the_complete_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Mutex::new(new(&paths(&dir), when()));
+        let mut part = chunk(1, 0.0);
+        save_chunk(&m, &part, ChunkStatus::Open).unwrap();
+        part.samples.resize(32000, 0.2);
+        part.levels = Some(levels());
+        fs::create_dir(lock(&m).levels_path(1)).unwrap();
+        assert!(save_chunk(&m, &part, ChunkStatus::Pending).is_err());
+        let saved = load_meta(&lock(&m).path).unwrap();
+        assert_eq!(chunk_samples(&saved, 1).unwrap().len(), 32000);
+        assert_eq!(saved.chunks[0].status, ChunkStatus::Pending);
     }
 
     #[test]

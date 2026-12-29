@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -200,10 +200,20 @@ impl History {
         entries
     }
 
-    /// Every readable entry in the file, oldest first.
+    /// Every readable entry in the file, oldest first. A missing file has none; one that cannot
+    /// be read is an error, so that callers don't mistake it for an empty history.
+    fn read_all(&self) -> io::Result<Vec<Entry>> {
+        let data = match fs::read(&self.path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
+        Ok(split_lines(&data).into_iter().filter_map(parse_line).collect())
+    }
+
+    /// Every readable entry in the file, oldest first; an unreadable file shows as empty.
     fn load_all(&self) -> Vec<Entry> {
-        let Ok(data) = fs::read(&self.path) else { return vec![] };
-        split_lines(&data).into_iter().filter_map(parse_line).collect()
+        self.read_all().unwrap_or_default()
     }
 
     pub fn cost_on(&self, day: NaiveDate) -> f64 {
@@ -227,8 +237,23 @@ impl History {
             (None, _) => Some(0),
             _ => None,
         };
-        // 0600: dictated text is private, readable by this user only.
-        OpenOptions::new().append(true).create(true).mode(0o600).open(&self.path)?.write_all(line.as_bytes())?;
+        // 0600: dictated text is private, readable by this user only. `mode` only applies when
+        // the file is created, so also tighten an existing file.
+        let mut file = OpenOptions::new().read(true).append(true).create(true).mode(0o600).open(&self.path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        // An interrupted write may have left a line without its newline: start a fresh line so
+        // that the new entry doesn't get glued onto the broken one and lost on reload.
+        let mut data = Vec::with_capacity(line.len() + 1);
+        if file.metadata()?.len() > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0u8; 1];
+            file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                data.push(b'\n');
+            }
+        }
+        data.extend_from_slice(line.as_bytes());
+        file.write_all(&data)?;
         match known {
             Some(n) if n < self.size => self.remember(n + 1),
             _ => self.trim()?,
@@ -256,7 +281,7 @@ impl History {
     }
 
     fn edit(&mut self, target: &Entry, change: impl FnOnce(&mut Vec<Entry>, usize)) -> io::Result<bool> {
-        let mut entries = self.load_all();
+        let mut entries = self.read_all()?;
         let Some(i) = entries.iter().rposition(|e| e.time == target.time && e.text == target.text) else {
             return Ok(false);
         };
@@ -447,6 +472,41 @@ mod tests {
         h.resize(1).unwrap();
         assert_eq!(mode(&h), 0o600);
         assert_eq!(texts(&h), ["b"]);
+    }
+
+    #[test]
+    fn appending_tightens_an_existing_files_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = history(&dir, 10);
+        h.add(&dict("a"), at(1, 0)).unwrap();
+        fs::set_permissions(h.path(), fs::Permissions::from_mode(0o644)).unwrap();
+        h.add(&dict("b"), at(1, 1)).unwrap();
+        let mode = fs::metadata(h.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(texts(&h), ["a", "b"]);
+    }
+
+    #[test]
+    fn appending_after_an_unterminated_line_keeps_the_new_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = history(&dir, 10);
+        h.add(&dict("a"), at(1, 0)).unwrap();
+        let mut f = OpenOptions::new().append(true).open(h.path()).unwrap();
+        f.write_all(br#"{"time": "2026-12-01T10:00:00", "text": "cut"#).unwrap();
+        h.add(&dict("b"), at(1, 1)).unwrap();
+        assert_eq!(texts(&h), ["a", "b"]);
+    }
+
+    #[test]
+    fn an_unreadable_file_is_an_error_when_deleting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = history(&dir, 10);
+        let a = h.add(&dict("a"), at(1, 0)).unwrap().unwrap();
+        fs::set_permissions(h.path(), fs::Permissions::from_mode(0o000)).unwrap();
+        let result = h.delete(&a);
+        fs::set_permissions(h.path(), fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(texts(&h), ["a"]);
     }
 
     #[test]

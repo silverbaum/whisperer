@@ -1732,12 +1732,17 @@ impl<'a> Runner<'a> {
         if self.console.inplace() {
             self.say(""); // end the in-place status line
         }
-        if pipe.status().keyterms_refused {
+        let status = pipe.status();
+        if status.keyterms_refused {
             self.say(&format!("{} {KEYTERMS_REFUSED}", options.model));
         }
         if let Some(e) = lock(&chunker).last_error.clone() {
             self.say(&format!("warning: a chunk could not be saved ({e})"));
+        } else if status.lost > 0 {
+            let e = status.error.as_deref().unwrap_or("chunk audio missing");
+            self.say(&format!("warning: a chunk could not be saved ({e})"));
         }
+        let lost = status.lost;
         let mut meeting = lock(&shared).clone();
         if meeting.chunks.is_empty() {
             if let Err(e) = store::delete(&meeting) {
@@ -1749,7 +1754,7 @@ impl<'a> Runner<'a> {
         }
         let console = self.console.clone();
         let rc = guarded(|| finalize(&mut meeting, options, &self.remote, &mut |m| console.say(m)));
-        let rc = rc.unwrap_or_else(|e| {
+        let mut rc = rc.unwrap_or_else(|e| {
             self.say(&format!(
                 "warning: panic: {e}; the audio is kept, `whisperer meetings finalize {}` tries again",
                 meeting.id
@@ -1758,6 +1763,9 @@ impl<'a> Runner<'a> {
             meeting = lock(&shared).clone();
             1
         });
+        if lost > 0 && rc == 0 {
+            rc = 1; // a chunk's final audio never reached disk: never report success
+        }
         // Finished: quitting during the questions has nothing to say about it.
         *lock(&self.control.meeting) = None;
         (rc, Some(meeting))
@@ -2780,6 +2788,42 @@ mod tests {
         assert!(text.contains("First chunk.") && text.contains("Hello there.") && text.contains("hello there"));
         assert!(m.cleanup_status.as_deref().unwrap().starts_with("partial: 1 of 3 turns"), "{said:?}");
         assert!(said.iter().any(|l| l.starts_with("transcript cleanup: 1 of 3 turns")));
+    }
+
+    #[test]
+    fn failed_final_write_keeps_the_checkpoint_without_passing_it_off_as_complete() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        for blocked in ["chunks", "."] {
+            let rig = Rig::new();
+            let fake = Arc::new(Fake::default());
+            let meeting = Arc::new(Mutex::new(rig.new_meeting(when(), None)));
+            let pipe = Pipeline::new(meeting.clone(), fake.clone(), options().diarize_request());
+            let mut chunk =
+                Chunk { index: 1, offset_s: 0.0, samples: vec![0.1; 8000], sample_rate: 16000, levels: None };
+            pipe.checkpoint(chunk.clone());
+            let dir = lock(&meeting).path.join(blocked);
+            assert_eq!(store::chunk_samples(&lock(&meeting), 1).unwrap().len(), 8000);
+
+            // Fail either the metadata rename or the FLAC replacement.
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+            chunk.samples.resize(16000, 0.2);
+            let result = pipe.submit(chunk);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            result.unwrap();
+            pipe.join();
+            assert_eq!(pipe.status().lost, 1);
+
+            // The recorder saves the end time and in-memory chunk list before finalize.
+            save_end(&meeting, Instant::now()).unwrap();
+            let mut m = rig.only();
+            assert_eq!(finalized(&mut m, &options(), &fake).0, 1);
+            assert!(lock(&fake.chunks).is_empty());
+            assert_eq!(rig.only().chunks[0].status, ChunkStatus::Failed);
+            assert!(read(m.raw_transcript_path()).contains("[c1 GAP]"));
+            assert_eq!(store::chunk_samples(&m, 1).unwrap().len(), 8000);
+        }
     }
 
     #[test]

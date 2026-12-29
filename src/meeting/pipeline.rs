@@ -100,13 +100,24 @@ impl Shared {
     /// Transcribe the chunk's part; `finish` records what came of it.
     fn process(&self, index: i64) -> Outcome {
         // The files are read without the lock: capture threads need it for `submit`.
-        let (audio, levels) = {
+        let (audio, levels, expected) = {
             let meeting = lock(&self.meeting);
-            (meeting.chunk_path(index), meeting.levels_path(index))
+            let expected =
+                meeting.chunks.iter().find(|c| c.index == index && c.status != ChunkStatus::Open).map(|c| c.duration_s);
+            (meeting.chunk_path(index), meeting.levels_path(index), expected)
         };
         let Some(audio) = store::read_audio(&audio) else {
             return Outcome::Failed("chunk audio missing or unreadable".into());
         };
+        // An atomic replacement can fail after meta.json has recorded the final duration.
+        // Keep the shorter checkpoint for recovery, but never submit it as the full chunk.
+        if let Some(seconds) = expected
+            && let Ok(reader) = claxon::FlacReader::new(audio.as_slice())
+            && let Some(samples) = reader.streaminfo().samples
+            && samples < (seconds * f64::from(reader.streaminfo().sample_rate)).round() as u64
+        {
+            return Outcome::Failed("saved audio is shorter than the recorded chunk".into());
+        }
         let request = lock(&self.state).request.clone();
         let result = match self.remote.transcribe_diarized(&audio, &request) {
             Ok(result) => result,
@@ -433,14 +444,33 @@ mod tests {
     fn two_threads_may_join_at_once() {
         let dir = tempfile::tempdir().unwrap();
         let meeting = shared(&dir);
-        put_part(&meeting, 1, Some(b"fLaC"));
-        let p = Arc::new(Pipeline::new(meeting.clone(), says(vec![]), request()));
-        p.retry(1);
-        let other = p.clone();
-        let t = std::thread::spawn(move || other.join());
-        p.join();
-        t.join().unwrap();
-        assert_eq!(p.status().failed + p.status().done, 1); // the queue was drained before join returned
+        let (started, waiting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let blocked = Mutex::new(blocked);
+        let remote = stt(move |_, _| {
+            started.send(()).unwrap();
+            lock(&blocked).recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            Ok(Diarized::default())
+        });
+        let p = Pipeline::new(meeting, remote, request());
+        p.submit(chunk(1, 0.0)).unwrap();
+        waiting.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let ready = std::sync::Barrier::new(3);
+        let (returned, results) = mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    ready.wait();
+                    p.join();
+                    returned.send(p.status().done).unwrap();
+                });
+            }
+            ready.wait();
+            let early = results.recv_timeout(std::time::Duration::from_millis(100));
+            release.send(()).unwrap();
+            assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+        });
+        assert_eq!(results.try_iter().collect::<Vec<_>>(), [1, 1]);
     }
 
     #[test]
@@ -639,15 +669,28 @@ mod tests {
         let meeting = shared(&dir);
         let remote = says(vec![]);
         let p = Pipeline::new(meeting.clone(), remote.clone(), request());
-        p.checkpoint(chunk(1, 0.0));
-        assert_eq!(reload(&meeting).chunks[0].status, ChunkStatus::Open);
-        assert!(store::read_audio(&lock(&meeting).chunk_path(1)).is_some());
+        let mut snapshot = chunk(1, 0.0);
+        snapshot.samples.truncate(8000);
+        p.checkpoint(snapshot.clone());
+        let open = reload(&meeting);
+        assert_eq!(open.chunks[0].status, ChunkStatus::Open);
+        assert_eq!(store::chunk_samples(&open, 1).unwrap().len(), 8000);
+        assert!(remote.seen.lock().unwrap().is_empty());
         assert_eq!(p.status().pending, 0);
-        p.submit(chunk(1, 0.0)).unwrap();
-        p.checkpoint(chunk(1, 0.0)); // a snapshot taken just before the chunk was cut must not undo it
+
+        let mut complete = snapshot.clone();
+        complete.samples.resize(16000, 0.3);
+        p.submit(complete).unwrap();
+        p.checkpoint(snapshot); // a late snapshot must not undo the cut
         p.join();
-        assert_eq!(remote.seen.lock().unwrap().len(), 1);
-        assert_eq!(reload(&meeting).chunks.iter().map(|c| c.status).collect::<Vec<_>>(), [ChunkStatus::Done]);
+        let saved = reload(&meeting);
+        assert_eq!(saved.chunks.iter().map(|c| c.status).collect::<Vec<_>>(), [ChunkStatus::Done]);
+        let samples = store::chunk_samples(&saved, 1).unwrap();
+        assert_eq!(samples.len(), 16000);
+        assert!((samples[15999] - 0.3).abs() < 1e-3);
+        let seen = remote.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, fs::read(saved.chunk_path(1)).unwrap());
     }
 
     #[test]

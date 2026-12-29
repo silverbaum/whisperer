@@ -390,6 +390,24 @@ fn a_smaller_history_size_forgets_at_once() {
 }
 
 #[test]
+fn unreadable_history_keeps_the_row_and_reports_the_delete_failure() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut r = with_history(&["Keep this entry"]);
+    let path = r.config.paths.history_file();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    r.press(&["x"]);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    r.sees("could not delete it from the history");
+    r.sees_not("Deleted from history");
+    r.sees("Keep this entry");
+    assert_eq!(saved_texts(&r), ["Keep this entry"]);
+    r.press(&["x"]);
+    assert!(!path.exists());
+}
+
+#[test]
 fn the_selected_dictation_is_copied_or_deleted() {
     let mut r = with_history(&["First.", "Second.", "Third."]);
     r.press(&["y", "r", "up", "enter"]);
