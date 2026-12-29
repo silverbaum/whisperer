@@ -110,6 +110,19 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
 #[derive(Debug)]
 pub struct FileLock(pub File);
 
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the file open until exec. Release the lock
+        // with the guard even if the child still holds a duplicate descriptor.
+        // SAFETY: self owns the open file for the duration of this call.
+        while unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+}
+
 /// Try to take an exclusive `flock` on an open file without waiting. Ok(None): someone else holds it.
 pub fn try_flock(file: File) -> io::Result<Option<FileLock>> {
     loop {
@@ -289,9 +302,15 @@ mod tests {
         let open = || OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).unwrap();
 
         let guard = try_flock(open()).unwrap().expect("first lock should succeed");
+        // Model a child between fork and exec without relying on another test to spawn one.
+        let inherited = guard.0.try_clone().unwrap();
         assert!(try_flock(open()).unwrap().is_none(), "second lock must see contention");
         drop(guard);
-        assert!(try_flock(open()).unwrap().is_some(), "lock should be free after drop");
+        let next = try_flock(open()).unwrap().expect("lock should be free after drop");
+        drop(inherited);
+        assert!(try_flock(open()).unwrap().is_none(), "closing the old descriptor must not release the new lock");
+        drop(next);
+        assert!(try_flock(open()).unwrap().is_some());
     }
 
     #[test]
