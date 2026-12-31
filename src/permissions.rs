@@ -147,13 +147,24 @@ pub fn granted(p: Permission) -> bool {
                 let status: isize = msg_send![class, authorizationStatusForMediaType: AVMediaTypeAudio];
                 !matches!(status, 1 | 2) // restricted, denied
             }
-            ScreenRecording => CGPreflightScreenCaptureAccess(),
+            ScreenRecording => may_hear_apps(CGPreflightScreenCaptureAccess(), || crate::meeting::tap::probe().is_ok()),
         }
     }
 }
 
+/// Full Screen Recording is enough for a process tap. Only without it is macOS's lighter "System Audio
+/// Recording Only" probed for, because that creates a tap for a moment, and macOS may ask about it.
+fn may_hear_apps(screen_recording: bool, probe: impl FnOnce() -> bool) -> bool {
+    screen_recording || probe()
+}
+
 /// Show the system's own prompt where there is one (which also puts the app on the list in System
 /// Settings), then open the right pane.
+///
+/// If the terminal has `NSAudioCaptureUsageDescription` (VS Code, not Ghostty, Terminal or iTerm), macOS
+/// may already have asked about system audio when `granted` probed for it, and then this asks a second
+/// question. It asks anyway: the probe fails the same way whether or not macOS asked, and for the
+/// other terminals nothing else puts them on the list. macOS shows this prompt only once per app.
 pub fn request(p: Permission) {
     unsafe {
         match p {
@@ -212,6 +223,13 @@ mod tests {
             summary("iTerm", &DICTATION),
             "iTerm needs Input Monitoring (hotkey), Accessibility (pasting) and Microphone (recording)"
         );
+    }
+
+    #[test]
+    fn a_tap_is_only_probed_without_screen_recording() {
+        assert!(may_hear_apps(true, || panic!("no tap may be made when Screen Recording is on")));
+        assert!(may_hear_apps(false, || true), "System Audio Recording Only");
+        assert!(!may_hear_apps(false, || false));
     }
 
     #[test]

@@ -5,11 +5,11 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
 
 use super::ui::{
-    Binding, Canvas, Input, Reply, Widget, binding, bold, dim, draw_wrapped, is_key, modal, percent, styled,
-    wrapped_height,
+    Binding, Canvas, Input, Reply, Severity, Toast, Widget, binding, bold, dim, draw_wrapped, is_key, modal, percent,
+    styled, wrapped_height,
 };
 use super::widgets::{List, TextInput};
-use super::{Cx, Message, Outcome, Pick, Screen};
+use super::{Cx, Mailbox, Message, Outcome, Pick, Screen};
 use crate::catalog::{self, Kind, ModelInfo, Source};
 use crate::devices::{self, InputDevice};
 
@@ -33,6 +33,44 @@ fn close_binding() -> Vec<Binding> {
     vec![binding("esc", "Cancel")]
 }
 
+/// The shortlist alone, for when no list could be loaded.
+fn offline_models(kind: Kind) -> Message {
+    let default = match kind {
+        Kind::Stt => crate::DEFAULT_MODEL,
+        Kind::Cleanup => crate::cleanup::DEFAULT_CLEANUP_MODEL,
+    };
+    let info = |&(id, note): &(&str, &str)| ModelInfo {
+        id: id.into(),
+        name: String::new(),
+        price: "?".into(),
+        sort_price: f64::INFINITY,
+        note: note.into(),
+        curated: true,
+        default: id == default,
+    };
+    Message::Models(kind, catalog::curated(kind).iter().map(info).collect(), Source::Offline)
+}
+
+/// Sends the shortlist if loading stopped unexpectedly (a panic), so the picker isn't stuck loading.
+struct Unfinished<'a>(Option<(Kind, &'a Mailbox)>);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if let Some((kind, mailbox)) = self.0.take() {
+            let said = "could not load the models: stopped unexpectedly";
+            mailbox.send(Message::Notify(Toast::new(Severity::Error, said, 8.0)));
+            mailbox.send(offline_models(kind));
+        }
+    }
+}
+
+fn load_models(mailbox: &Mailbox, kind: Kind, fetch: impl FnOnce() -> (Vec<ModelInfo>, Source)) {
+    let mut guard = Unfinished(Some((kind, mailbox)));
+    let (models, source) = fetch();
+    guard.0 = None;
+    mailbox.send(Message::Models(kind, models, source));
+}
+
 /// Curated models first, then every OpenRouter model; type to search. Dismissed with
 /// `Outcome::Model`.
 pub struct ModelPicker {
@@ -54,10 +92,9 @@ impl ModelPicker {
     pub fn new(cx: &Cx, pick: Pick, current: Option<&str>, follow: Option<String>) -> Self {
         let kind = kind_of(pick);
         let system = cx.system.clone();
-        cx.spawn("models", move |mailbox| {
-            let (models, source) = system.fetch_models(kind);
-            mailbox.send(Message::Models(kind, models, source));
-        });
+        if !cx.spawn("models", move |mailbox| load_models(mailbox, kind, || system.fetch_models(kind))) {
+            cx.mailbox.send(offline_models(kind));
+        }
         ModelPicker {
             pick,
             current: current.map(String::from),
@@ -73,6 +110,7 @@ impl ModelPicker {
     fn title(&self) -> &'static str {
         match self.pick {
             Pick::Transcription => "Choose the transcription model",
+            Pick::MeetingTranscription => "Choose the meeting transcription model",
             Pick::Cleanup | Pick::MeetingCleanup => "Choose the cleanup model",
             Pick::MeetingSummary => "Choose the summary model",
         }
@@ -84,13 +122,17 @@ impl ModelPicker {
             Pick::MeetingSummary => "tested by us for cleanup, not for the summary",
             _ => "tested by us",
         };
+        let price = match self.pick {
+            Pick::MeetingTranscription => "prices per hour · meetings need a diarizing model",
+            _ => "prices per hour of audio or per million tokens",
+        };
         let note = match source {
             Source::Live => "",
             Source::Cache => " (cached list)",
             Source::StaleCache => " (offline: last saved list)",
             Source::Offline => " (offline: shortlist only)",
         };
-        format!("★ = {tested} · ● = in use · prices per hour of audio or per million tokens{note}")
+        format!("★ = {tested} · ● = in use · {price}{note}")
     }
 
     fn in_use(&self, m: &ModelInfo) -> bool {
@@ -155,7 +197,7 @@ impl ModelPicker {
 
 fn kind_of(pick: Pick) -> Kind {
     match pick {
-        Pick::Transcription => Kind::Stt,
+        Pick::Transcription | Pick::MeetingTranscription => Kind::Stt,
         Pick::Cleanup | Pick::MeetingCleanup | Pick::MeetingSummary => Kind::Cleanup,
     }
 }
@@ -208,12 +250,46 @@ impl Screen for ModelPicker {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum MicChoice {
+    /// Configured device that isn't currently connected; activating it keeps the saved setting.
+    Missing(String),
+    /// System default input (`Outcome::Mic(None)`).
+    Default,
+    /// A connected input device (`Outcome::Mic(Some(name))`).
+    Device(String),
+}
+
+/// The row to select when the devices have changed.
+///
+/// - `configured`: the choice the saved setting stands for now.
+/// - `selected`: the choice the user's cursor was on; None if they haven't moved it.
+/// - `was_configured`: whether that was the configured microphone, connected until now.
+fn next_selection(
+    choices: &[MicChoice],
+    configured: &MicChoice,
+    selected: Option<&MicChoice>,
+    was_configured: bool,
+) -> usize {
+    let row = |wanted: &MicChoice| choices.iter().position(|c| c == wanted);
+    let kept = match selected {
+        // Follow the setting, also when its microphone is connected again.
+        None | Some(MicChoice::Missing(_)) => row(configured),
+        Some(MicChoice::Default) => None,
+        Some(device) => row(device).or_else(|| {
+            // Unplugged. The configured one still has a row, as "not connected".
+            let missing = was_configured && matches!(configured, MicChoice::Missing(_));
+            row(configured).filter(|_| missing)
+        }),
+    };
+    kept.or_else(|| row(&MicChoice::Default)).unwrap_or(0)
+}
+
 /// Dismissed with `Outcome::Mic`.
 pub struct MicPicker {
     configured: Option<String>,
     inputs: Vec<InputDevice>,
-    /// Device names; the list has the system default before them.
-    names: Vec<String>,
+    choices: Vec<MicChoice>,
     list: List,
     /// True once the user moves the selection, so a late refresh keeps their cursor.
     moved: bool,
@@ -223,38 +299,78 @@ impl MicPicker {
     pub fn new(cx: &Cx) -> Self {
         let configured = cx.settings().device.filter(|s| !devices::is_default_spec(s));
         let mut picker =
-            MicPicker { configured, inputs: Vec::new(), names: Vec::new(), list: List::default(), moved: false };
+            MicPicker { configured, inputs: Vec::new(), choices: Vec::new(), list: List::default(), moved: false };
         picker.set_inputs(&cx.inputs, true);
         cx.refresh_inputs();
         picker
     }
 
+    fn disconnected(&self) -> Option<&str> {
+        match self.choices.first() {
+            Some(MicChoice::Missing(spec)) => Some(spec),
+            _ => None,
+        }
+    }
+
+    /// Show these devices. The cursor goes to the configured one with `select_configured`, else it
+    /// stays on what it was on, if that is still there.
     fn set_inputs(&mut self, inputs: &[InputDevice], select_configured: bool) {
-        let prev = self.list.selected.checked_sub(1).and_then(|i| self.names.get(i).cloned());
-        let chosen = self.configured.as_deref().and_then(|spec| devices::find(spec, inputs)).map(|d| d.id);
+        let spec = self.configured.as_deref();
+        let find = |inputs| spec.and_then(|spec| devices::find(spec, inputs));
+        let chosen = find(inputs);
+        let configured = match (spec, chosen) {
+            (None, _) => MicChoice::Default,
+            (Some(_), Some(d)) => MicChoice::Device(d.name.clone()),
+            (Some(spec), None) => MicChoice::Missing(spec.to_string()),
+        };
+        let selected = self.choices.get(self.list.selected).filter(|_| !select_configured).cloned();
+        let was_configured = find(&self.inputs).is_some_and(|d| selected == Some(MicChoice::Device(d.name.clone())));
+        let missing = spec.filter(|_| chosen.is_none());
+
         let mark = |mine: bool| styled(if mine { "● " } else { "  " }, bold().fg(Color::Green));
         let system = inputs.iter().find(|d| d.is_default).map_or("none", |d| &d.name);
-        let first = vec![Line::from(vec![
-            mark(self.configured.is_none()),
-            "System default ".into(),
-            styled(format!("({system})"), dim()),
-        ])];
-        let devices = inputs.iter().map(|d| vec![Line::from(vec![mark(chosen == Some(d.id)), d.name.clone().into()])]);
+
+        let mut choices = Vec::with_capacity(inputs.len() + 1 + usize::from(missing.is_some()));
+        let mut rows = Vec::with_capacity(choices.capacity());
+
+        if let Some(spec) = missing {
+            choices.push(MicChoice::Missing(spec.to_string()));
+            rows.push(vec![Line::from(vec![
+                styled("● ", bold().fg(Color::Yellow)),
+                spec.to_string().into(),
+                styled("  (not connected)", dim()),
+            ])]);
+        }
+
+        let mut default_spans =
+            vec![mark(self.configured.is_none()), "System default ".into(), styled(format!("({system})"), dim())];
+        if missing.is_some() {
+            default_spans.push(styled("  · in use", dim()));
+        }
+        choices.push(MicChoice::Default);
+        rows.push(vec![Line::from(default_spans)]);
+
+        for d in inputs {
+            choices.push(MicChoice::Device(d.name.clone()));
+            rows.push(vec![Line::from(vec![mark(chosen.is_some_and(|c| c.id == d.id)), d.name.clone().into()])]);
+        }
+
+        self.list.set(rows);
+        self.list.selected = next_selection(&choices, &configured, selected.as_ref(), was_configured);
         self.inputs = inputs.to_vec();
-        self.names = inputs.iter().map(|d| d.name.clone()).collect();
-        self.list.set(std::iter::once(first).chain(devices).collect());
-        self.list.selected = if select_configured {
-            inputs.iter().position(|d| chosen == Some(d.id)).map_or(0, |i| i + 1)
-        } else {
-            prev.and_then(|name| self.names.iter().position(|n| *n == name).map(|i| i + 1)).unwrap_or(0)
-        };
+        self.choices = choices;
     }
 }
 
 impl Screen for MicPicker {
     fn draw(&mut self, c: &mut Canvas, area: Rect, _cx: &Cx) {
-        let hint = "Bluetooth headset mics often drop to low quality; the built-in mic is usually better.";
-        let body = frame(c, area, "Choose the microphone", hint);
+        let hint = match self.disconnected() {
+            Some(spec) => {
+                format!("Using system default while '{spec}' is disconnected; it switches back when reconnected.")
+            }
+            None => "Bluetooth headset mics often drop to low quality; the built-in mic is usually better.".into(),
+        };
+        let body = frame(c, area, "Choose the microphone", &hint);
         self.list.draw(c, body, true);
     }
 
@@ -268,8 +384,12 @@ impl Screen for MicPicker {
                     self.moved = true;
                 }
                 if reply == Reply::Activated {
-                    let name = self.list.selected.checked_sub(1).and_then(|i| self.names.get(i));
-                    cx.dismiss(Outcome::Mic(name.cloned()));
+                    match self.choices.get(self.list.selected) {
+                        Some(MicChoice::Missing(_)) => cx.close(),
+                        Some(MicChoice::Default) => cx.dismiss(Outcome::Mic(None)),
+                        Some(MicChoice::Device(name)) => cx.dismiss(Outcome::Mic(Some(name.clone()))),
+                        None => {}
+                    }
                 }
             }
         }
@@ -290,6 +410,8 @@ impl Screen for MicPicker {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, mpsc};
+
     use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
 
     use super::super::testing::{FakeSystem, Rig, Setup, dashboard, input_device, model};
@@ -388,6 +510,41 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_while_loading_leaves_the_shortlist() {
+        for (kind, key) in [(Kind::Stt, "m"), (Kind::Cleanup, "C")] {
+            let mut rig = with_models(stt(), Source::Live);
+            let system = rig.system.clone();
+            let _hangs = lock(&system.models); // so that only the panicking load answers
+            rig.press(&[key]);
+            rig.sees("loading models from OpenRouter…");
+
+            let (tx, rx) = mpsc::channel();
+            let mailbox = Mailbox { tx, wake: Arc::new(|| {}) };
+            let load = std::panic::AssertUnwindSafe(|| load_models(&mailbox, kind, || panic!("on purpose")));
+            assert!(std::panic::catch_unwind(load).is_err());
+            rx.try_iter().for_each(|message| rig.app.send(message));
+            rig.app.pump();
+            rig.sees_not("loading models");
+            rig.sees("(offline:");
+            rig.sees("could not load the models: stopped unexpectedly");
+            let models = catalog::curated(kind);
+            rig.sees(&format!("★ {}  ?  default, {}", models[0].0, models[0].1));
+            rig.press(&["down", "enter"]);
+            let s = rig.settings();
+            assert_eq!(if kind == Kind::Stt { s.model } else { s.cleanup_model }, models[1].0);
+        }
+    }
+
+    #[test]
+    fn a_load_that_works_says_nothing_else() {
+        let (tx, rx) = mpsc::channel();
+        let mailbox = Mailbox { tx, wake: Arc::new(|| {}) };
+        load_models(&mailbox, Kind::Stt, || (stt(), Source::Live));
+        let sent: Vec<Message> = rx.try_iter().collect();
+        assert!(matches!(&sent[..], [Message::Models(Kind::Stt, models, Source::Live)] if *models == stt()));
+    }
+
+    #[test]
     fn cleanup_models_and_the_note_when_cleanup_is_off() {
         let mut rig = with_models(vec![curated("google/gemini-4-hydrogen")], Source::StaleCache);
         rig.press(&["C"]);
@@ -453,16 +610,92 @@ mod tests {
     }
 
     #[test]
-    fn a_microphone_that_is_away_is_not_marked() {
+    fn a_microphone_that_is_away_is_kept_on_enter_and_tracks_reconnection() {
+        let mut rig = mic(Some("AirPods"));
+        rig.size = (80, 24);
+        rig.press(&["d"]);
+        rig.sees("▸ ● AirPods  (not connected)");
+        rig.sees("    System default (MacBook Air Microphone)  · in use");
+        rig.sees("Using system default while 'AirPods' is disconnected");
+
+        // Enter on the disconnected row keeps the configured mic without overwriting config.
+        rig.press(&["enter"]);
+        rig.sees_not("Choose the microphone");
+        assert_eq!(rig.settings().device.as_deref(), Some("AirPods"));
+        assert_eq!(rig.saved("device"), None);
+
+        // Re-open, move to System default, then hot-plug AirPods: focus stays on System default.
+        rig.press(&["d", "down"]);
+        rig.sees("▸   System default (MacBook Air Microphone)  · in use");
+        let with_airpods = vec![
+            input_device("MacBook Air Microphone", true),
+            input_device("USB Mic", false),
+            input_device("AirPods", false),
+        ];
+        *lock(&rig.system.inputs) = with_airpods.clone();
+        rig.app.send(Message::Inputs(99, with_airpods));
+        rig.app.pump();
+        rig.sees("▸   System default (MacBook Air Microphone)");
+        rig.sees("  ● AirPods");
+        rig.sees_not("(not connected)");
+
+        // Choosing System default explicitly switches away from AirPods.
+        rig.press(&["enter"]);
+        assert_eq!(rig.settings().device, None);
+        assert_eq!(rig.saved("device").as_deref(), Some("\"default\""));
+
+        // Re-test with AirPods disconnected: clicking USB Mic switches cleanly, and reconnecting
+        // before moving keeps AirPods focused.
         let mut rig = mic(Some("AirPods"));
         rig.press(&["d"]);
-        rig.sees("▸   System default");
-        rig.sees_not("● ");
-        rig.press(&["esc"]);
-        assert_eq!(rig.settings().device.as_deref(), Some("AirPods"));
-        rig.press(&["d"]);
+        let with_airpods = vec![
+            input_device("MacBook Air Microphone", true),
+            input_device("USB Mic", false),
+            input_device("AirPods", false),
+        ];
+        rig.app.send(Message::Inputs(99, with_airpods));
+        rig.app.pump();
+        rig.sees("▸ ● AirPods");
         rig.click("USB Mic");
         assert_eq!(rig.settings().device.as_deref(), Some("USB Mic"));
+    }
+
+    #[test]
+    fn the_cursor_keeps_its_microphone_when_devices_change() {
+        let device = |name: &str| MicChoice::Device(name.into());
+        let missing = || MicChoice::Missing("AirPods".into());
+        let here = [MicChoice::Default, device("Built-in"), device("AirPods")];
+        let away = [missing(), MicChoice::Default, device("Built-in")];
+        for (choices, configured, selected, was_configured, row, why) in [
+            (&here, device("AirPods"), None, false, 2, "not moved: the configured one"),
+            (&away, missing(), None, false, 0, "not moved: the configured one, though away"),
+            (&here, MicChoice::Default, None, false, 0, "not moved: nothing configured"),
+            (&here, device("AirPods"), Some(missing()), false, 2, "connected again"),
+            (&away, missing(), Some(missing()), false, 0, "still away"),
+            (&away, missing(), Some(MicChoice::Default), false, 1, "the default stays"),
+            (&away, missing(), Some(device("Built-in")), false, 2, "a device that is still there"),
+            (&away, missing(), Some(device("AirPods")), true, 0, "the configured one went away"),
+            (&away, missing(), Some(device("USB Mic")), false, 1, "another one went away"),
+            (&here, device("Built-in"), Some(device("USB Mic")), true, 0, "the setting now means another device"),
+        ] {
+            assert_eq!(next_selection(choices, &configured, selected.as_ref(), was_configured), row, "{why}");
+        }
+    }
+
+    #[test]
+    fn unplugging_the_selected_microphone_keeps_the_cursor_only_on_the_configured_one() {
+        let builtin = input_device("MacBook Air Microphone", true);
+        for (keys, row) in [
+            (["up", "down"], "▸ ● USB Mic  (not connected)"), // moved, and back on it
+            (["up", "up"], "▸   System default"),
+        ] {
+            let mut rig = mic(Some("USB Mic"));
+            rig.press(&["d"]);
+            rig.press(&keys);
+            rig.app.send(Message::Inputs(99, vec![builtin.clone()]));
+            rig.app.pump();
+            rig.sees(row);
+        }
     }
 
     #[test]

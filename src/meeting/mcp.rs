@@ -336,7 +336,7 @@ mod tests {
 
     use super::*;
     use crate::config::Config;
-    use crate::meeting::query::{Snippet, Turn};
+    use crate::meeting::query::{MeetingState, Snippet, Turn};
     use crate::meeting::store;
 
     struct FakeBackend {
@@ -352,7 +352,7 @@ mod tests {
                     title: Some("Sync".into()),
                     started: "2026-12-22T09:00:00".into(),
                     ended: Some("2026-12-22T09:10:00".into()),
-                    state: "done".into(),
+                    state: MeetingState::Done,
                     duration_s: 600.0,
                     summary_status: Some("ok".into()),
                     updated: Some("2026-12-22T09:11:00+00:00".into()),
@@ -428,7 +428,7 @@ mod tests {
                 id: row.id.clone(),
                 title: row.title.clone(),
                 started: row.started.clone(),
-                state: row.state.clone(),
+                state: row.state,
                 summary_status: row.summary_status.clone(),
                 updated: row.updated.clone(),
                 summary: Some("Parking discussed.".into()),

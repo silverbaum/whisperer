@@ -1,5 +1,6 @@
 //! Small helpers shared by several modules.
 
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
@@ -170,8 +171,27 @@ impl Timer {
     }
 }
 
+thread_local! {
+    /// How many `guarded` calls this thread is in.
+    static GUARDED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether a panic on this thread now would be caught by `guarded`. For panic hooks, which run before
+/// anything is unwound.
+pub fn in_guarded() -> bool {
+    GUARDED.get() > 0
+}
+
 /// Run `step`; Err is a panic's message. A bug in one step must not take the rest down.
 pub fn guarded<T>(step: impl FnOnce() -> T) -> Result<T, String> {
+    struct Depth;
+    impl Drop for Depth {
+        fn drop(&mut self) {
+            GUARDED.set(GUARDED.get() - 1);
+        }
+    }
+    GUARDED.set(GUARDED.get() + 1);
+    let _depth = Depth;
     catch_unwind(AssertUnwindSafe(step)).map_err(|panic| {
         let text = panic.downcast_ref::<&str>().map(|s| s.to_string());
         text.or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_else(|| "internal error".into())
@@ -361,6 +381,21 @@ mod tests {
         .join();
         assert!(m.is_poisoned());
         assert_eq!(*lock(&m), 20);
+    }
+
+    #[test]
+    fn in_guarded_follows_nesting_panics_and_threads() {
+        assert!(!in_guarded());
+        let outer = guarded(|| {
+            assert!(in_guarded());
+            assert_eq!(guarded(in_guarded), Ok(true));
+            assert_eq!(guarded(|| panic!("inner")), Err::<(), _>("inner".into()));
+            assert!(in_guarded(), "still in the outer one");
+            assert!(!std::thread::spawn(in_guarded).join().unwrap(), "another thread's panics aren't caught here");
+            panic!("outer")
+        });
+        assert_eq!(outer, Err::<(), _>("outer".into()));
+        assert!(!in_guarded());
     }
 
     #[test]

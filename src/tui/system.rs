@@ -42,6 +42,8 @@ pub trait System: Send + Sync {
     fn meeting(&self, on_event: Box<dyn Fn(SessionEvent) + Send + Sync>) -> Box<dyn MeetingControl>;
     /// Write a meeting's summary again; blocks. (Whether it worked, the last thing it said.)
     fn summarize(&self, meeting_id: &str) -> (bool, String);
+    /// Retry failed chunks and rewrite transcript and summary; blocks.
+    fn finalize(&self, meeting_id: &str) -> (bool, String);
 }
 
 /// The meeting recorder, as the dashboard uses it (see `MeetingSession`).
@@ -136,5 +138,8 @@ impl System for LiveSystem {
     }
     fn summarize(&self, meeting_id: &str) -> (bool, String) {
         session::summarize(meeting_id)
+    }
+    fn finalize(&self, meeting_id: &str) -> (bool, String) {
+        session::finalize(meeting_id)
     }
 }

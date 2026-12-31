@@ -15,7 +15,7 @@ use crate::config::Config;
 use crate::engine::tests::{FakeMic, FakeWorld, usage};
 use crate::engine::{self, Dictation, Event, Phase, Settings};
 use crate::history::History;
-use crate::meeting::session::{SessionEvent, State};
+use crate::meeting::session::{MessageLevel, SessionEvent, State};
 use crate::openrouter::{ApiError, Transcript};
 use crate::permissions::Permission;
 use crate::util::lock;
@@ -337,10 +337,92 @@ fn a_notification_goes_away_when_clicked_or_in_time() {
     r.engine(notice("click me", false));
     r.click("click me");
     r.sees_not("click me");
+    r.engine(notice("first notice", false));
+    r.engine(notice("second notice", false));
+    r.sees("ctrl+g Dismiss");
+    r.press(&["ctrl+g"]);
+    r.sees_not("second notice");
+    r.sees("first notice");
+    r.press(&["ctrl+g"]);
+    r.sees_not("first notice");
     r.app.send(Message::Notify(Toast::new(Severity::Info, "short-lived", 0.02)));
     r.press(&["tab"]);
     r.sees("short-lived");
     r.wait(|r| !r.screen().contains("short-lived"));
+}
+
+#[test]
+fn modal_notifications_stay_in_the_bottom_strip_without_covering_or_shifting_buttons() {
+    let mut r = dashboard();
+    r.size = (80, 24);
+    r.press(&["s", "backtab"]);
+    let save_row_before = r.lines().iter().position(|l| l.contains("Save")).unwrap();
+
+    // Arriving notifications render in the strip above the footer and leave Save unmoved and clickable.
+    r.engine(notice("background failure one", false));
+    r.engine(notice("background failure two", false));
+    let lines = r.lines();
+    assert_eq!(lines.iter().position(|l| l.contains("Save")), Some(save_row_before));
+    assert!(lines[22].contains("▌ background failure two"), "{:?}", lines[22]);
+    assert!(lines[22].contains("(+1) ctrl+g dismiss"), "{:?}", lines[22]);
+    assert!(lines[23].contains("ctrl+s Save"), "{:?}", lines[23]);
+
+    // Ctrl+G dismisses the newest toast without closing the modal or typing into fields.
+    r.press(&["ctrl+g"]);
+    r.sees("Changes are saved to config.toml.");
+    r.sees_not("background failure two");
+    r.sees("▌ background failure one");
+    r.sees("ctrl+g dismiss");
+
+    // Clicking the strip dismisses the remaining toast; clicking Save still works even while a toast is up.
+    r.click("background failure one");
+    r.sees_not("background failure one");
+    r.engine(notice("another background notice", false));
+    r.sees("▌ another background notice");
+    r.click("Save");
+    r.sees_not("Changes are saved to config.toml.");
+}
+
+#[test]
+fn a_long_notification_can_be_read_over_a_modal_at_80x24() {
+    let words: Vec<String> = (0..30).map(|i| format!("word{i:02}")).collect(); // 209 characters
+    let long = words.join(" ");
+    // The settings scroll to their buttons; the speakers' buttons are always there.
+    for (keys, box_text, button) in [
+        (&["s", "backtab"][..], "Changes are saved to config.toml.", "Save"),
+        (&["h", "enter", "s"], "Who is who?", "Save"),
+        (&["h", "x"], "Delete this meeting?", "y Delete"),
+    ] {
+        let mut r = Setup::default().start(|c, _| {
+            super::meetings::tests::meeting(c, "Budget", 0, None);
+        });
+        r.size = (80, 24);
+        r.press(keys);
+        r.sees(box_text);
+        let before = r.lines();
+        r.engine(notice(&long, false));
+        let lines = r.lines();
+        let strip: Vec<&String> = lines.iter().filter(|l| l.starts_with("▌ ")).collect();
+        assert!((2..=4).contains(&strip.len()), "{lines:#?}");
+        for word in &words {
+            assert!(strip.iter().any(|l| l.contains(word)), "{word}: {lines:#?}");
+        }
+        assert_eq!(lines[23], before[23], "the footer stays");
+        // The whole box, with its buttons, is above the strip.
+        let bottom = lines.iter().rposition(|l| l.contains('╯') && !l.starts_with('▌')).unwrap();
+        let at = lines.iter().position(|l| l.contains(button)).unwrap();
+        assert!(at < bottom && bottom < 23 - strip.len(), "{lines:#?}");
+
+        // A click anywhere on it dismisses it, and everything is back where it was.
+        r.click("word29");
+        assert_eq!(r.lines(), before);
+        r.engine(notice(&long, false));
+        r.press(&["ctrl+g"]);
+        assert_eq!(r.lines(), before);
+        r.engine(notice(&long, false));
+        r.click(button);
+        r.wait(|r| !r.screen().contains(box_text));
+    }
 }
 
 // ---------------------------------------------------------------- history
@@ -652,7 +734,7 @@ fn stopping_a_meeting_takes_a_second_press() {
     r.sees("writing the meeting's transcript");
     r.press(&["M"]);
     r.sees("The last meeting is still being written");
-    r.meeting(State::Finishing, SessionEvent::Finished { name: "Budget".into(), you_open: true });
+    r.meeting(State::Finishing, SessionEvent::Finished { name: "Budget".into(), you_open: true, ok: true });
     r.meeting(State::Idle, SessionEvent::Exited { code: Some(0), finished: true, detail: String::new() });
     r.sees_not("writing the meeting's transcript");
     r.sees("Budget is saved; h shows the meetings.");
@@ -681,6 +763,31 @@ fn discarding_a_meeting_takes_a_second_press() {
 }
 
 #[test]
+fn meeting_messages_keep_their_severity_and_only_errors_replace_the_exit_error() {
+    for (level, severity) in [
+        (MessageLevel::Info, Severity::Info),
+        (MessageLevel::Warning, Severity::Warning),
+        (MessageLevel::Error, Severity::Error),
+    ] {
+        let mut r = meeting_started();
+        let detail = "missing audio";
+        r.meeting(State::Recording, SessionEvent::Message { text: detail.into(), level });
+        r.sees(detail);
+        let toast = r.app.toasts().last().unwrap();
+        assert_eq!(toast.title.as_deref(), Some("Meeting"));
+        assert_eq!(toast.severity, severity);
+
+        r.meeting(State::Idle, SessionEvent::Exited { code: Some(1), finished: false, detail: detail.into() });
+        let levels: Vec<_> = r.app.toasts().iter().filter(|t| t.text == detail).map(|t| t.severity).collect();
+        if severity == Severity::Error {
+            assert_eq!(levels, [Severity::Error]);
+        } else {
+            assert_eq!(levels, [severity, Severity::Error]);
+        }
+    }
+}
+
+#[test]
 fn a_meeting_that_fails_says_why_once() {
     let mut r = dashboard();
     r.press(&["M"]);
@@ -691,12 +798,65 @@ fn a_meeting_that_fails_says_why_once() {
     r.click(detail);
 
     r.press(&["M"]);
-    r.meeting(State::Starting, SessionEvent::Message(detail.into()));
+    r.meeting(State::Starting, SessionEvent::Message { text: detail.into(), level: MessageLevel::Error });
+    r.meeting(State::Starting, SessionEvent::Message { text: "late warning".into(), level: MessageLevel::Warning });
     r.meeting(State::Idle, SessionEvent::Exited { code: Some(1), finished: false, detail: detail.into() });
     assert_eq!(r.screen().matches(detail).count(), 1);
+    r.click(detail);
+    r.press(&["M"]);
+    r.meeting(State::Idle, SessionEvent::Exited { code: Some(1), finished: false, detail: detail.into() });
+    r.sees(detail); // an earlier recording's error cannot suppress this one
     r.press(&["M"]);
     r.meeting(State::Idle, SessionEvent::Exited { code: None, finished: false, detail: String::new() });
     r.sees("the recorder stopped (exit a signal)");
+}
+
+#[test]
+fn cancelling_a_starting_meeting_does_not_look_like_an_error() {
+    let mut r = dashboard();
+    r.press(&["M"]);
+    r.sees("starting the meeting recorder…");
+    r.sees("shift+m cancels");
+    r.press(&["M"]);
+    r.sees("Press shift+m again to cancel starting the meeting");
+    r.press(&["M"]);
+    r.sees("stopping the meeting recorder…");
+    r.sees_not("writing the meeting's transcript");
+    r.meeting(State::Finishing, SessionEvent::Cancelled);
+    r.meeting(State::Idle, SessionEvent::Exited { code: Some(1), finished: true, detail: String::new() });
+    r.sees("Stopped before recording started");
+    let toast = r.app.toasts().iter().find(|t| t.text == "Stopped before recording started").unwrap();
+    assert_eq!(toast.severity, Severity::Info);
+    assert!(!r.app.toasts().iter().any(|t| t.severity == Severity::Error));
+}
+
+#[test]
+fn a_meeting_finished_with_errors_warns_and_shows_the_error_once() {
+    let mut r = meeting_started();
+    let error = "could not save meta.json: disk full";
+    r.meeting(State::Finishing, SessionEvent::Message { text: error.into(), level: MessageLevel::Error });
+    let err = r.app.toasts().last().unwrap();
+    assert_eq!(err.severity, Severity::Error);
+    assert_eq!(err.text, error);
+    r.meeting(State::Finishing, SessionEvent::Finished { name: "Sync".into(), you_open: false, ok: false });
+    r.meeting(State::Idle, SessionEvent::Exited { code: Some(1), finished: true, detail: error.into() });
+    let fin = r.app.toasts().last().unwrap();
+    assert_eq!(fin.severity, Severity::Warning);
+    assert!(fin.text.contains("Sync is saved with errors; h shows details."));
+    assert_eq!(r.app.toasts().iter().filter(|t| t.severity == Severity::Error).count(), 1);
+}
+
+#[test]
+fn changing_mic_or_settings_during_a_meeting_says_the_meeting_keeps_its_own() {
+    let mut r = meeting_started();
+    r.press(&["d", "down", "down", "enter"]);
+    assert_eq!(r.app.toasts().last().unwrap().text, "Microphone: AirPods (current meeting keeps its microphone)");
+    r.sees("current meeting keeps its");
+    r.press(&["s"]);
+    r.type_text("fi");
+    r.press(&["ctrl+s"]);
+    assert_eq!(r.app.toasts().last().unwrap().text, "Settings saved (active meeting keeps its settings)");
+    r.sees("Settings saved (active meeting keeps its settings)");
 }
 
 #[test]

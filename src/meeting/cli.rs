@@ -3,28 +3,30 @@
 use std::io::{self, BufRead, BufReader, IsTerminal, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use chrono::{Local, NaiveDate, NaiveDateTime, TimeDelta, Timelike};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeDelta, Timelike};
 use regex::Regex;
 use serde_json::{Value, json};
 
-use super::capture::{self, Capture, Health, OnBuffer, SckCapture};
+use super::capture::{self, Capture, End, Health, LiveCapture, OnBuffer, UNRESPONSIVE};
 use super::chunker::{Chunker, ChunkerOptions};
 use super::cleanup::{self, CleanRequest};
 use super::pipeline::{Pipeline, SharedMeeting, Status};
+use super::query::{self, Attention, FixAction};
+use super::session::MessageLevel::{self, Error, Info, Warning};
 use super::speakers::{self, words};
 use super::store::{self, ChunkStatus, Meeting};
 use super::summary::{self, SummaryRequest};
-use super::{Chunks, Pair, Side, labels, query, voices};
+use super::{Chunks, Pair, Side, labels, voices};
 use crate::config::{Config, ConfigError, Paths};
 use crate::credentials::Credentials;
 use crate::devices::{self, InputDevice};
 use crate::openrouter::{Api, DiarizeRequest, Remote, usage_cost};
 use crate::permissions::{self, Permission};
 use crate::sounds::{self, Sound};
-use crate::util::{guarded, lock, py_repr, write_atomic};
+use crate::util::{guarded, in_guarded, lock, py_repr, write_atomic};
 use crate::world::instance_lock;
 
 const STATUS_EVERY: Duration = Duration::from_secs(2);
@@ -148,6 +150,9 @@ enum Action {
 pub fn run(config: &Config, args: MeetingsArgs) -> i32 {
     let action = args.action.unwrap_or(Action::List { since: None });
     let events = matches!(action, Action::Start { events: true, .. });
+    if events {
+        hide_caught_panics();
+    }
     let control = Arc::new(Control::default());
     let tty = io::stdout().is_terminal();
     let console = Arc::new(Console::new(Box::new(write_stdout), tty, events, control.clone()));
@@ -158,6 +163,17 @@ pub fn run(config: &Config, args: MeetingsArgs) -> i32 {
     runner.meetings(action)
 }
 
+/// Whoever catches a panic with `guarded` reports it in an event; on stderr it would look like a crash
+/// to the front end. Others are printed as before.
+fn hide_caught_panics() {
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        if !in_guarded() {
+            print(panic);
+        }
+    }));
+}
+
 // ---------------------------------------------------------------- stopping
 
 /// What signals and the lifeline on stdin ask of a recording. They only change this; the loop and
@@ -166,6 +182,8 @@ pub fn run(config: &Config, args: MeetingsArgs) -> i32 {
 struct Control {
     asked: Mutex<Asked>,
     woken: Condvar,
+    /// Set together with `Asked::stop`, for the capture: the loop may notice only much later.
+    end: End,
     /// The terminal or front end is gone: nothing more is written.
     gone: AtomicBool,
     /// The meeting's folder, while there is one.
@@ -207,19 +225,19 @@ impl Control {
             libc::SIGTERM if asked.prompting => {
                 asked.skip_prompt = true;
                 asked.terminated = true;
-                asked.stop = true;
+                self.end(&mut asked);
                 Act::Nothing
             }
             libc::SIGINT if asked.stop => Act::Quit,
             libc::SIGINT => {
-                asked.stop = true;
+                self.end(&mut asked);
                 Act::SayFinishing
             }
             // Logout, shutdown, `kill`: finish; asked twice, quit now.
             libc::SIGTERM if asked.terminated => Act::Quit,
             libc::SIGTERM => {
                 asked.terminated = true;
-                asked.stop = true;
+                self.end(&mut asked);
                 Act::Nothing
             }
             libc::SIGHUP => {
@@ -234,15 +252,20 @@ impl Control {
     }
 
     fn stop(&self) {
-        lock(&self.asked).stop = true;
+        self.end(&mut lock(&self.asked));
         self.woken.notify_all();
+    }
+
+    fn end(&self, asked: &mut Asked) {
+        self.end.now();
+        asked.stop = true;
     }
 
     /// Stop and keep nothing; too late once the recording was told to stop.
     fn discard(&self) {
         let mut asked = lock(&self.asked);
         asked.discard |= !asked.stop;
-        asked.stop = true;
+        self.end(&mut asked);
         drop(asked);
         self.woken.notify_all();
     }
@@ -400,12 +423,12 @@ fn watch(paths: &Paths, control: &Arc<Control>, console: &Arc<Console>, events: 
         Act::SayFinishing => say.say("finishing… (Ctrl-C again to quit now)"),
         Act::Detach => detach_std(),
         Act::Quit => {
-            say.say(&theirs.abandon(&paths));
+            say.report(Error, &theirs.abandon(&paths)); // unfinished
             std::process::exit(130);
         }
     });
     if let Err(e) = caught {
-        console.say(&format!("warning: could not handle signals: {e}"));
+        console.report(Warning, &format!("warning: could not handle signals: {e}"));
     }
     if events {
         let control = control.clone();
@@ -415,7 +438,7 @@ fn watch(paths: &Paths, control: &Arc<Control>, console: &Arc<Console>, events: 
             }
         });
         if let Err(e) = spawned {
-            console.say(&format!("warning: could not watch stdin: {e}"));
+            console.report(Warning, &format!("warning: could not watch stdin: {e}"));
         }
     }
 }
@@ -445,8 +468,19 @@ impl Console {
     }
 
     fn say(&self, message: &str) {
+        self.report(Info, message);
+    }
+
+    /// Text says how bad it is in words ("warning: "), if at all; events have the level instead.
+    fn report(&self, level: MessageLevel, message: &str) {
         if self.events {
-            return self.event(json!({"event": "message", "text": message}));
+            let message = message.strip_prefix("warning: ").unwrap_or(message);
+            let level = match level {
+                Info => "info",
+                Warning => "warning",
+                Error => "error",
+            };
+            return self.event(json!({"event": "message", "level": level, "text": message}));
         }
         if self.control.gone() {
             return;
@@ -589,7 +623,7 @@ fn min_chunk_s(max_s: f64) -> f64 {
 }
 
 fn clock(seconds: f64) -> String {
-    let s = seconds as u64;
+    let s = seconds.max(0.0) as u64;
     let (m, s) = (s / 60, s % 60);
     if m < 100 { format!("{m}:{s:02}") } else { format!("{}:{:02}:{s:02}", m / 60, m % 60) }
 }
@@ -607,8 +641,11 @@ fn now() -> NaiveDateTime {
     Local::now().naive_local()
 }
 
-fn save_meta(meeting: &Meeting, out: &mut dyn FnMut(&str)) -> bool {
-    store::save_meta(meeting).inspect_err(|e| out(&format!("warning: could not save meta.json: {e}"))).is_ok()
+/// Where the passes over a meeting say what went wrong, and how bad it is.
+type Report<'a> = &'a mut dyn FnMut(MessageLevel, &str);
+
+fn save_meta(meeting: &Meeting, out: Report) -> bool {
+    store::save_meta(meeting).inspect_err(|e| out(Error, &format!("warning: could not save meta.json: {e}"))).is_ok()
 }
 
 fn has_speech(transcript: &str) -> bool {
@@ -622,12 +659,12 @@ fn summarize_into(
     transcript: &str,
     options: &FinalizeOptions,
     remote: &dyn Remote,
-    out: &mut dyn FnMut(&str),
+    out: Report,
 ) -> bool {
     if !has_speech(transcript) {
         // Nothing said: don't pay for a call.
         meeting.summary_status = Some("failed: no speech transcribed".into());
-        out("no speech was transcribed; skipped the summary");
+        out(Error, "no speech was transcribed; skipped the summary");
         return false;
     }
     let request = SummaryRequest {
@@ -657,7 +694,7 @@ fn summarize_into(
         }
         Err(e) => {
             meeting.summary_status = Some(format!("failed: {e}"));
-            out(&format!("summary failed: {e} (retry with `whisperer meetings summarize N`)"));
+            out(Error, &format!("summary failed: {e} (retry with `whisperer meetings summarize {}`)", meeting.id));
             false
         }
     }
@@ -671,7 +708,7 @@ fn clean_into(
     model: &str,
     options: &FinalizeOptions,
     remote: &dyn Remote,
-    out: &mut dyn FnMut(&str),
+    out: Report,
 ) -> Option<String> {
     let request = CleanRequest {
         model,
@@ -691,16 +728,20 @@ fn clean_into(
     };
     if let Some(why) = failure {
         meeting.cleanup_status = Some(format!("failed: {why}"));
-        out(&format!(
-            "transcript cleanup failed: {why}; kept transcript.md as it was (retry with `whisperer meetings clean N`)"
-        ));
+        out(
+            Warning,
+            &format!(
+                "transcript cleanup failed: {why}; kept transcript.md as it was (retry with `whisperer meetings clean {}`)",
+                meeting.id
+            ),
+        );
         return None;
     }
     meeting.cleanup_model = Some(model.to_owned());
     if result.kept > 0 {
         let note = format!("{} of {} turns kept as transcribed ({problem})", result.kept, result.turns);
         meeting.cleanup_status = Some(format!("partial: {note}"));
-        out(&format!("transcript cleanup: {note}"));
+        out(Warning, &format!("transcript cleanup: {note}"));
     } else {
         meeting.cleanup_status = Some("ok".into());
     }
@@ -739,12 +780,7 @@ fn raw_transcript(meeting: &Meeting) -> String {
 }
 
 fn why_missing(chunk: &store::ChunkMeta) -> &str {
-    chunk.error.as_deref().filter(|e| !e.is_empty()).unwrap_or(match chunk.status {
-        ChunkStatus::Open => "open",
-        ChunkStatus::Pending => "pending",
-        ChunkStatus::Done => "done",
-        ChunkStatus::Failed => "failed",
-    })
+    chunk.error.as_deref().filter(|e| !e.is_empty()).unwrap_or(chunk.status.as_str())
 }
 
 /// Re-transcribe chunks that are not done (from their audio on disk), merge speakers, write
@@ -756,6 +792,11 @@ pub fn finalize(
     remote: &Arc<dyn Remote>,
     out: &mut dyn FnMut(&str),
 ) -> i32 {
+    finalize_reporting(meeting, options, remote, &mut |_, message| out(message))
+}
+
+/// `finalize`, telling how bad each message is: an error if it is why the result is 1.
+fn finalize_reporting(meeting: &mut Meeting, options: &FinalizeOptions, remote: &Arc<dyn Remote>, out: Report) -> i32 {
     let mut ok = true;
     if meeting.ended.is_none() && !meeting.chunks.is_empty() {
         // A crashed run never recorded its length or end.
@@ -769,7 +810,7 @@ pub fn finalize(
     }
     let todo: Vec<i64> = meeting.chunks.iter().filter(|c| c.status != ChunkStatus::Done).map(|c| c.index).collect();
     if !todo.is_empty() {
-        out(&format!("transcribing {} chunk(s) again…", todo.len()));
+        out(Info, &format!("transcribing {} chunk(s) again…", todo.len()));
         let shared: SharedMeeting = Arc::new(Mutex::new(meeting.clone()));
         let pipe = Pipeline::new(shared.clone(), remote.clone(), options.diarize_request());
         for index in todo {
@@ -777,19 +818,22 @@ pub fn finalize(
         }
         pipe.join();
         if pipe.status().keyterms_refused {
-            out(&format!("{} {KEYTERMS_REFUSED}", options.model));
+            out(Warning, &format!("{} {KEYTERMS_REFUSED}", options.model));
         }
         *meeting = lock(&shared).clone();
     }
     for c in &meeting.chunks {
         if c.status != ChunkStatus::Done {
             ok = false;
-            out(&format!(
-                "chunk {} ({}) is missing from the transcript: {}",
-                c.index,
-                clock(c.offset_s),
-                why_missing(c)
-            ));
+            out(
+                Error,
+                &format!(
+                    "chunk {} ({}) is missing from the transcript: {}",
+                    c.index,
+                    clock(c.offset_s),
+                    why_missing(c)
+                ),
+            );
         }
     }
     let segments = labels::segments(meeting);
@@ -803,9 +847,10 @@ pub fn finalize(
         }
         Err(e) => {
             // Never lose the transcript over this.
-            out(&format!(
-                "could not match the speakers by voice ({e}); going by what they say, which is less reliable"
-            ));
+            out(
+                Warning,
+                &format!("could not match the speakers by voice ({e}); going by what they say, which is less reliable"),
+            );
             let merge =
                 speakers::reconcile(&segments, &sides, &options.summary_model, &options.data_policy, remote.as_ref());
             meeting.cost_summary += usage_cost(&merge.usage).unwrap_or(0.0);
@@ -813,13 +858,13 @@ pub fn finalize(
         }
     };
     if !merged {
-        out("speaker merge failed; kept per-chunk labels");
+        out(Warning, "speaker merge failed; kept per-chunk labels");
     }
     let before = std::mem::replace(&mut meeting.speakers, speaker_map(&segments, &mapping));
     labels::carry_over(meeting, &before);
     let mut transcript = labels::render(meeting);
     if let Err(e) = write_atomic(&meeting.transcript_path(), transcript.as_bytes()) {
-        out(&format!("warning: could not write transcript.md: {e}"));
+        out(Error, &format!("warning: could not write transcript.md: {e}"));
         ok = false;
     }
     meeting.cleanup_model = None;
@@ -833,11 +878,11 @@ pub fn finalize(
         ok &= summarize_into(meeting, &transcript, options, remote.as_ref(), out);
     } else {
         meeting.summary_status = Some("failed: no speech in the transcript".into());
-        out("no speech was transcribed; skipped the summary");
+        out(Error, "no speech was transcribed; skipped the summary");
         ok = false;
     }
     if let Err(e) = write_atomic(&meeting.raw_transcript_path(), raw_transcript(meeting).as_bytes()) {
-        out(&format!("warning: could not write transcript.raw.md: {e}"));
+        out(Error, &format!("warning: could not write transcript.raw.md: {e}"));
         ok = false;
     }
     ok &= save_meta(meeting, out);
@@ -846,13 +891,30 @@ pub fn finalize(
 
 // ---------------------------------------------------------------- status line
 
-fn problems(st: &Status, stall_s: f64, health: &Health, skew_dropped: u64) -> Vec<String> {
+/// When the recording started, and now.
+type Span = (Instant, Instant);
+
+fn problems(st: &Status, (started, now): Span, health: &Health, skew_dropped: u64) -> Vec<String> {
     let mut found = vec![];
     if let Some(error) = st.error.as_deref().filter(|e| !e.is_empty()) {
         found.push(format!("error: {error}"));
     }
-    if stall_s >= STALL_AFTER_S {
-        found.push(format!("no audio for {}s", stall_s as u64));
+    // Side and seconds within 19 columns: the dashboard has no room for more in an 80-column terminal.
+    for (name, channel) in [("mic", &health.mic), ("app", &health.system)] {
+        let stall_s = now.saturating_duration_since(channel.last_buffer.unwrap_or(started)).as_secs_f64();
+        if stall_s >= STALL_AFTER_S {
+            let why = channel.problem.as_ref().map(|p| format!(" ({p})")).unwrap_or_default();
+            found.push(format!("no {name} audio: {}s{why}", stall_s as u64));
+        } else if let Some(problem) = channel.problem.as_deref().filter(|p| p.starts_with(UNRESPONSIVE)) {
+            // Other problems can wait for that; with this one no device is opened again.
+            found.push(format!("{name}: {problem}"));
+        }
+    }
+    if health.deaf {
+        found.push(format!("apps are silent (check {})", Permission::ScreenRecording.name()));
+    }
+    if health.mute {
+        found.push("mic silent (muted?)".into());
     }
     if health.callback_errors > 0 {
         found.push(format!("capture errors: {} (last: {})", health.callback_errors, health.callback_error));
@@ -863,7 +925,146 @@ fn problems(st: &Status, stall_s: f64, health: &Health, skew_dropped: u64) -> Ve
     found
 }
 
-fn status_line(elapsed: f64, st: &Status, stall_s: f64, health: &Health, skew_dropped: u64) -> String {
+/// Compact warning labels for the dashboard's narrow meeting bar. The fixed ones take at most 16 columns,
+/// "no mic audio: 3600s" takes 19; one with a larger number is wider, and the bar of an 80-column
+/// terminal may cut it. Full reasons are delivered via one-shot Warning message events.
+fn bar_problems(st: &Status, (started, now): Span, health: &Health, skew_dropped: u64) -> Vec<String> {
+    let mut found = vec![];
+    if st.error.as_deref().is_some_and(|e| !e.is_empty()) {
+        found.push("chunk error".into());
+    }
+    for (name, channel) in [("mic", &health.mic), ("app", &health.system)] {
+        let stall_s = now.saturating_duration_since(channel.last_buffer.unwrap_or(started)).as_secs_f64();
+        if stall_s >= STALL_AFTER_S {
+            found.push(format!("no {name} audio: {}s", stall_s as u64));
+        } else if channel.problem.as_deref().is_some_and(|p| p.starts_with(UNRESPONSIVE)) {
+            found.push(format!("{name} unresponsive"));
+        }
+    }
+    if health.deaf {
+        found.push("apps silent".into());
+    }
+    if health.mute {
+        found.push("mic muted?".into());
+    }
+    if health.callback_errors > 0 {
+        let s = if health.callback_errors == 1 { "" } else { "s" };
+        found.push(format!("{} capture error{s}", health.callback_errors));
+    }
+    if skew_dropped > 0 {
+        found.push(format!("{:.1}s audio dropped", skew_dropped as f64 / 16000.0));
+    }
+    found
+}
+
+/// The problem there is now, unless it was `seen` the last time. Once it is gone, the same one is new again.
+fn newly<'a>(seen: &mut Option<String>, now: Option<&'a str>) -> Option<&'a str> {
+    if seen.as_deref() == now {
+        return None;
+    }
+    *seen = now.map(str::to_owned);
+    now
+}
+
+/// What has been told of what is wrong with a recording, so that each problem is told when it begins and
+/// not at every look. Without `events` the status line shows them all; only `deaf` needs advice, too.
+struct RecordingAlerts {
+    events: bool,
+    host: fn() -> &'static str,
+    started: Instant,
+    /// As of the last look.
+    deaf: bool,
+    mute: bool,
+    /// Of the microphone and of the system audio.
+    problems: [Option<String>; 2],
+    callback_error: Option<String>,
+    /// How many errors of the pipeline and of the chunker have been seen.
+    chunk_errors: [u64; 2],
+}
+
+impl RecordingAlerts {
+    fn new(events: bool, host: fn() -> &'static str, started: Instant) -> Self {
+        RecordingAlerts {
+            events,
+            host,
+            started,
+            deaf: false,
+            mute: false,
+            problems: [None, None],
+            callback_error: None,
+            chunk_errors: [0, 0],
+        }
+    }
+
+    /// What is new in the capture's health.
+    fn of_health(&mut self, health: &Health, now: Instant) -> Vec<String> {
+        let mut new = vec![];
+        if health.deaf && !self.deaf {
+            new.push(deaf_advice((self.host)()));
+        }
+        self.deaf = health.deaf;
+        if !self.events {
+            return new;
+        }
+        if health.mute && !self.mute {
+            new.push("microphone is silent (muted, or closed lid?)".into());
+        }
+        self.mute = health.mute;
+        let sides = [("microphone", &health.mic), ("system audio", &health.system)];
+        for ((label, channel), seen) in sides.into_iter().zip(&mut self.problems) {
+            let quiet_for = now.saturating_duration_since(channel.last_buffer.unwrap_or(self.started));
+            let stalled = quiet_for.as_secs_f64() >= STALL_AFTER_S;
+            let problem = channel.problem.as_deref();
+            let active = problem.filter(|p| !p.is_empty() && (stalled || p.starts_with(UNRESPONSIVE)));
+            if let Some(problem) = newly(seen, active) {
+                new.push(format!("{label}: {problem}"));
+            }
+        }
+        // One that comes back is not told again: `callback_error` stays when the errors stop.
+        let error = Some(health.callback_error.as_str()).filter(|e| health.callback_errors > 0 && !e.is_empty());
+        if error.is_some()
+            && let Some(error) = newly(&mut self.callback_error, error)
+        {
+            new.push(format!("capture error: {error}"));
+        }
+        new
+    }
+
+    /// What is new of the pipeline's and the chunker's errors: how many there have been, and the latest.
+    /// Counted because another chunk can fail in the same words.
+    fn of_chunks(&mut self, pipeline: (u64, Option<&str>), chunker: (u64, Option<&str>)) -> Vec<String> {
+        if !self.events {
+            return vec![];
+        }
+        let mut new = vec![];
+        for ((count, latest), seen) in [pipeline, chunker].into_iter().zip(&mut self.chunk_errors) {
+            if count > *seen
+                && let Some(error) = latest.filter(|e| !e.is_empty())
+            {
+                new.push(format!("chunk error: {error}"));
+            }
+            *seen = count;
+        }
+        new
+    }
+}
+
+/// What to do about `Health::deaf`. For while it is so and for afterwards.
+fn deaf_advice(host: &str) -> String {
+    format!(
+        "only silence came from other apps, although one was playing. If you could hear it, macOS kept it from \
+         {host}: System Settings → Privacy & Security → {} (or System Audio Recording Only). If {host} is on there, \
+         remove it with − and add it again.",
+        Permission::ScreenRecording.name()
+    )
+}
+
+fn not_connected(mic: &str) -> String {
+    format!("{mic} isn't connected; using the system default until it is")
+}
+
+fn status_line(st: &Status, span: Span, health: &Health, skew_dropped: u64) -> String {
+    let elapsed = span.1.saturating_duration_since(span.0).as_secs_f64();
     let mut line = format!("recording {} · chunks {} done, {} pending", clock(elapsed), st.done, st.pending);
     if st.failed > 0 {
         line.push_str(&format!(", {} failed", st.failed));
@@ -876,7 +1077,7 @@ fn status_line(elapsed: f64, st: &Status, stall_s: f64, health: &Health, skew_dr
         let text: String = words(text).collect::<Vec<_>>().join(" ").chars().take(60).collect();
         line.push_str(&format!(" · last {}s ago: \"{text}\"", age as u64));
     }
-    for problem in problems(st, stall_s, health, skew_dropped) {
+    for problem in problems(st, span, health, skew_dropped) {
         line.push_str(" · ");
         line.push_str(&problem);
     }
@@ -937,7 +1138,10 @@ fn set_you(meeting: &mut Meeting, chosen: &[String], out: &mut dyn FnMut(&str)) 
     match labels::assign(meeting, Some(you), &names) {
         Ok(true) => true,
         Ok(false) => {
-            out("transcript.md has been edited, so its labels stay; `whisperer meetings clean N` writes it again");
+            out(&format!(
+                "transcript.md has been edited, so its labels stay; `whisperer meetings clean {}` writes it again",
+                meeting.id
+            ));
             true
         }
         Err(e) => {
@@ -956,8 +1160,7 @@ const HELP: [(&str, &str, &str); 12] = [
         "record microphone + system audio until Ctrl-C, then write the transcript and summary.",
         "Records your microphone and the system audio until Ctrl-C, transcribing with speaker labels \
          in chunks as it goes. When you stop it merges speakers, writes transcript.md (LLM-cleaned) \
-         and summary.md. Costs one STT request per chunk plus the speaker-merge, cleanup and summary calls. \
-         FaceTime calls: only your side is recorded, because macOS doesn't pass on their audio.",
+         and summary.md. Costs one STT request per chunk plus the speaker-merge, cleanup and summary calls.",
     ),
     (
         "list",
@@ -1109,8 +1312,8 @@ fn list(paths: &Paths, since: Option<&str>, out: &mut dyn FnMut(&str)) -> i32 {
             continue;
         }
         let seconds = query::length_s(m) as u64;
-        let note = query::attention(m).map_or_else(String::new, |(note, action)| match action {
-            Some(action) => format!("  ({note}: `whisperer meetings {action} {i}`)"),
+        let note = query::attention(m).map_or_else(String::new, |Attention { note, action }| match action {
+            Some(action) => format!("  ({note}: `whisperer meetings {} {i}`)", action.as_str()),
             None => format!("  ({note})"),
         });
         let line = format!(
@@ -1240,11 +1443,29 @@ struct Runner<'a> {
     checkpoint_every: Duration,
 }
 
-/// Put the length and end of the recording into the meeting.
-fn save_end(meeting: &SharedMeeting, started: Instant) -> io::Result<()> {
+/// A meeting while it is recorded.
+struct Recording {
+    /// As it was created; `shared` has what came since.
+    meeting: Meeting,
+    shared: SharedMeeting,
+    pipe: Arc<Pipeline>,
+    chunker: Arc<Mutex<Chunker>>,
+    /// Of the loudest buffer since the last level event.
+    level: Arc<Mutex<f32>>,
+    /// When the first sample was recorded: opening the second device may take seconds, in which the first
+    /// already delivers.
+    began: Arc<OnceLock<Instant>>,
+    capture: Box<dyn Capture>,
+    sounds_on: bool,
+}
+
+/// Put the length and end of the recording into the meeting: up to `end`, however long ago that was.
+fn save_end(meeting: &SharedMeeting, started: Instant, end: &End) -> io::Result<()> {
+    let ended = end.instant().unwrap_or_else(Instant::now);
+    let wall = end.wall().map_or_else(now, |t| DateTime::<Local>::from(t).naive_local());
     let mut meeting = lock(meeting);
-    meeting.duration_s = started.elapsed().as_secs_f64();
-    meeting.ended = Some(isoformat(now()));
+    meeting.duration_s = ended.saturating_duration_since(started).as_secs_f64();
+    meeting.ended = Some(isoformat(wall));
     store::save_meta(&meeting)
 }
 
@@ -1254,7 +1475,7 @@ impl<'a> Runner<'a> {
         let (problems, warnings) = (api.clone(), api.clone());
         let credentials = Credentials::live(config.env.clone());
         let cache_dir = config.paths.cache_dir.clone();
-        let theirs = control.clone();
+        let (theirs, end) = (control.clone(), control.end.clone());
         let ask: Option<Ask> =
             io::stdin().is_terminal().then(|| Box::new(move |q: &str| ask_terminal(&theirs, q)) as Ask);
         let tick = Duration::from_millis(if console.events { 100 } else { 200 });
@@ -1265,7 +1486,7 @@ impl<'a> Runner<'a> {
             control,
             key: Box::new(move || credentials.get()),
             ask,
-            capture: Box::new(|on_buffer, mic| Box::new(SckCapture::new(on_buffer, mic))),
+            capture: Box::new(move |on_buffer, mic| Box::new(LiveCapture::new(on_buffer, mic, end.clone()))),
             available: capture::available,
             granted: Box::new(permissions::granted),
             request: Box::new(permissions::request),
@@ -1284,14 +1505,22 @@ impl<'a> Runner<'a> {
         self.console.say(message);
     }
 
+    fn warn(&self, message: &str) {
+        self.console.report(Warning, message);
+    }
+
+    fn fail(&self, message: &str) {
+        self.console.report(Error, message);
+    }
+
     fn settings(&self) -> Option<Settings> {
-        Settings::load(self.config).inspect_err(|e| self.say(&e.0)).ok()
+        Settings::load(self.config).inspect_err(|e| self.fail(&e.0)).ok()
     }
 
     fn api_key(&self) -> bool {
         let found = (self.key)().is_some_and(|k| !k.is_empty());
         if !found {
-            self.say("no OpenRouter API key: run `whisperer key set`");
+            self.fail("no OpenRouter API key: run `whisperer key set`");
         }
         found
     }
@@ -1333,12 +1562,12 @@ impl<'a> Runner<'a> {
             }
             Action::Summary { .. } | Action::Transcript { .. } => {
                 let (path, fix) = match action {
-                    Action::Summary { .. } => (meeting.summary_path(), "summarize"),
-                    _ => (meeting.transcript_path(), "finalize"),
+                    Action::Summary { .. } => (meeting.summary_path(), FixAction::Summarize),
+                    _ => (meeting.transcript_path(), FixAction::Finalize),
                 };
                 let Ok(text) = std::fs::read_to_string(&path) else {
                     let file = path.file_name().unwrap_or_default().to_string_lossy();
-                    out(&format!("{} has no {file} yet; try `whisperer meetings {fix} {n}`", meeting.id));
+                    out(&format!("{} has no {file} yet; try `whisperer meetings {} {n}`", meeting.id, fix.as_str()));
                     return 1;
                 };
                 out(text.trim_end_matches('\n'));
@@ -1398,6 +1627,7 @@ impl<'a> Runner<'a> {
     fn change(&mut self, action: Action, mut meeting: Meeting, n: &str) -> i32 {
         let console = self.console.clone();
         let out = &mut |m: &str| console.say(m);
+        let report = &mut |level, m: &str| console.report(level, m);
         match &action {
             Action::You { speaker, .. } => {
                 if meeting.speakers.is_empty() || !meeting.transcript_path().exists() {
@@ -1450,8 +1680,8 @@ impl<'a> Runner<'a> {
                 }
                 let transcript = labels::render(&meeting);
                 let remote = self.remote.as_ref();
-                let done = clean_into(&mut meeting, &transcript, &cfg.cleanup_model, &cfg.options, remote, out);
-                let saved = save_meta(&meeting, out);
+                let done = clean_into(&mut meeting, &transcript, &cfg.cleanup_model, &cfg.options, remote, report);
+                let saved = save_meta(&meeting, report);
                 if done.is_some() {
                     out(&format!("saved to {}", meeting.transcript_path().display()));
                 }
@@ -1466,8 +1696,8 @@ impl<'a> Runner<'a> {
                     ));
                     return 1;
                 };
-                let done = summarize_into(&mut meeting, &transcript, &cfg.options, self.remote.as_ref(), out);
-                let saved = save_meta(&meeting, out);
+                let done = summarize_into(&mut meeting, &transcript, &cfg.options, self.remote.as_ref(), report);
+                let saved = save_meta(&meeting, report);
                 if done {
                     out(&format!("saved to {}", meeting.summary_path().display()));
                 }
@@ -1479,44 +1709,65 @@ impl<'a> Runner<'a> {
     /// `meetings start`: checks, lock, recording, finishing, then the questions.
     fn start(&mut self, title: Option<&str>, device: Option<&str>) -> i32 {
         if !(self.available)() {
-            self.say("meetings need macOS 15 or newer");
+            self.fail("meetings need macOS 15 or newer");
             return 1;
         }
-        for needed in [Permission::ScreenRecording, Permission::Microphone] {
-            if !(self.granted)(needed) {
-                self.say(&format!(
-                    "{}: System Settings → Privacy & Security → {}, then run `whisperer meetings start` again \
-                     (restart the terminal if it keeps failing)",
-                    permissions::summary((self.host)(), &[needed]),
-                    needed.name()
-                ));
-                (self.request)(needed);
-                return 1;
-            }
+        if let Some(rc) = self.called_off() {
+            return rc;
         }
         let Some(cfg) = self.settings() else { return 1 };
-        if !self.api_key() {
-            return 1;
-        }
-        let options = &cfg.options;
-        if let Some(problem) = (self.model_problem)(&options.model, &options.data_policy) {
-            self.say(&problem);
-            return 1;
-        }
-        if let Some(warning) = (self.summary_warning)(&options.summary_model, &options.data_policy) {
-            self.say(&warning);
-        }
         let running = match instance_lock(self.config, "meeting.lock") {
             Ok(Some(held)) => held,
             Ok(None) => {
-                self.say("another meeting is already running");
+                self.fail("another meeting is already running");
                 return 1;
             }
             Err(e) => {
-                self.say(&format!("could not lock meeting.lock: {e}"));
+                self.fail(&format!("could not lock meeting.lock: {e}"));
                 return 1;
             }
         };
+        if !self.api_key() {
+            return 1;
+        }
+        // Only for a meeting that can start: checking may create a tap, and what is missing opens System
+        // Settings.
+        let missing = [Permission::ScreenRecording, Permission::Microphone].into_iter().find(|&p| !(self.granted)(p));
+        if let Some(rc) = self.called_off() {
+            return rc;
+        }
+        if let Some(needed) = missing {
+            let setting = match needed {
+                Permission::ScreenRecording => format!("{} (or System Audio Recording Only)", needed.name()),
+                _ => needed.name().into(),
+            };
+            let retry =
+                if self.console.events { "press shift+m again" } else { "run `whisperer meetings start` again" };
+            self.fail(&format!(
+                "{}: System Settings → Privacy & Security → {setting}, then {retry} \
+                 (restart the terminal if it keeps failing)",
+                permissions::summary((self.host)(), &[needed]),
+            ));
+            (self.request)(needed);
+            return 1;
+        }
+        // These ask OpenRouter, which can take seconds.
+        let options = &cfg.options;
+        let problem = (self.model_problem)(&options.model, &options.data_policy);
+        if let Some(rc) = self.called_off() {
+            return rc;
+        }
+        if let Some(problem) = problem {
+            self.fail(&problem);
+            return 1;
+        }
+        let warning = (self.summary_warning)(&options.summary_model, &options.data_policy);
+        if let Some(rc) = self.called_off() {
+            return rc;
+        }
+        if let Some(warning) = warning {
+            self.warn(&warning);
+        }
         let (rc, meeting) = self.record(title, &cfg, device);
         drop(running);
         // Everything is written and unlocked; the name can wait for the user.
@@ -1526,41 +1777,55 @@ impl<'a> Runner<'a> {
             self.console.event(json!({
                 "event": "finished", "id": meeting.id, "name": shown_name(&meeting),
                 "you_open": meeting.you.is_none() && !on_mic(&meeting).is_empty(),
+                "ok": rc == 0,
             }));
             return rc;
         }
         let name = self.name(&meeting, shown_name(&meeting));
         match store::load_meta(&meeting.path) {
             Ok(meeting) => self.ask_you(meeting),
-            Err(e) => self.say(&format!("warning: could not read meta.json: {e}")),
+            Err(e) => self.warn(&format!("warning: could not read meta.json: {e}")),
         }
         let n = number(&self.config.paths, &meeting.id).map_or("?".into(), |n| n.to_string());
         self.say(&format!("saved as meeting {n}: {name} (saved to {})", meeting.path.display()));
         rc
     }
 
-    /// The UID of the microphone to record (None for the system default) and its name.
-    fn microphone(&self, spec: Option<&str>) -> (Option<String>, Option<String>) {
+    /// Told to stop before there was a recording: the exit code.
+    fn called_off(&self) -> Option<i32> {
+        if self.control.discarded() {
+            self.console.event(json!({"event": "discarded"}));
+            return Some(0);
+        }
+        self.control.stopped().then(|| {
+            if self.console.events {
+                self.console.event(json!({"event": "cancelled"}));
+            } else {
+                self.fail("stopped before recording started");
+            }
+            1
+        })
+    }
+
+    /// The microphone to record (None for the system default): a missing one is taken when it comes.
+    /// Then the names of the chosen one, if it is connected, and of the one to be used first.
+    fn microphone(&self, spec: Option<&str>) -> (Option<String>, Option<String>, Option<String>) {
         let found = (self.inputs)();
         let spec = spec.filter(|s| !devices::is_default_spec(s));
         let chosen = spec.and_then(|s| devices::find(s, &found));
         if let (Some(spec), None) = (spec, chosen) {
-            self.say(&format!("{spec} isn't connected; using the system default"));
+            self.warn(&not_connected(spec));
         }
         let used = chosen.or_else(|| found.iter().find(|d| d.is_default));
-        (chosen.map(|d| d.uid.clone()).filter(|u| !u.is_empty()), used.map(|d| d.name.clone()))
+        let mic = chosen.map(|d| d.uid.as_str()).filter(|u| !u.is_empty()).or(spec);
+        (mic.map(str::to_owned), chosen.map(|d| d.name.clone()), used.map(|d| d.name.clone()))
     }
 
     /// Record until told to stop, then finalize. The meeting is None if none was kept.
     fn record(&mut self, title: Option<&str>, cfg: &Settings, device: Option<&str>) -> (i32, Option<Meeting>) {
         // Ctrl-C during the checks: no meeting folder yet.
-        if self.control.discarded() {
-            self.console.event(json!({"event": "discarded"}));
-            return (0, None);
-        }
-        if self.control.stopped() {
-            self.say("stopped before recording started");
-            return (1, None);
+        if let Some(rc) = self.called_off() {
+            return (rc, None);
         }
         let config = self.config;
         let read = || {
@@ -1569,42 +1834,85 @@ impl<'a> Runner<'a> {
         let (sounds_on, max_s, saved_device) = match read() {
             Ok(values) => values,
             Err(e) => {
-                self.say(&e.0);
+                self.fail(&e.0);
                 return (1, None);
             }
         };
         let device = device.filter(|d| !d.is_empty()).map(str::to_owned).or(saved_device);
-        let (mic_uid, mic_name) = self.microphone(device.as_deref());
-        let events = self.console.events;
-        if let Some(name) = mic_name.as_deref().filter(|n| !n.is_empty() && !events) {
-            self.say(&format!("microphone: {name}"));
-        }
+        let (mic, chosen, used) = self.microphone(device.as_deref());
         let options = &cfg.options;
-        let created = store::create(&config.paths, now(), title, &options.model, &options.summary_model);
-        let meeting = match created {
+        let meeting = match store::create(&config.paths, now(), title, &options.model, &options.summary_model) {
             Ok(meeting) => meeting,
             Err(e) => {
-                self.say(&format!("could not create the meeting folder: {e}"));
+                self.fail(&format!("could not create the meeting folder: {e}"));
                 return (1, None);
             }
         };
         let _held = store::acquire(&meeting)
-            .inspect_err(|e| self.say(&format!("warning: could not lock the meeting: {e}")))
+            .inspect_err(|e| self.warn(&format!("warning: could not lock the meeting: {e}")))
             .ok()
             .flatten();
         *lock(&self.control.meeting) = Some(meeting.clone());
+
+        let mut rec = self.recording(meeting, options, max_s as f64, mic, sounds_on);
+        let fallback = match rec.capture.start() {
+            Ok(fallback) => fallback,
+            Err(e) => {
+                self.give_up(&rec, &e);
+                return (1, None);
+            }
+        };
+        let opened = rec.capture.microphone();
+        self.sound(&rec, Sound::Start);
+        let started = rec.began.get().copied().unwrap_or_else(Instant::now);
+        let mic_name = self.microphone_in_use(fallback, opened, device.as_deref(), chosen, used);
+        self.announce(&rec, started, mic_name.as_deref());
+
+        let mut alerts = RecordingAlerts::new(self.console.events, self.host, started);
+        let capture_error = guarded(|| self.watch_recording(&rec, started, &mut alerts)).unwrap_or_else(|e| {
+            self.warn(&format!("warning: panic: {e}; finishing with what was recorded"));
+            None
+        });
+        // Also when nobody asked for it. Closing the devices can take seconds, which aren't part of it.
+        self.control.end.now();
+        if self.control.discarded() {
+            return (self.discard(&mut rec, capture_error.as_deref()), None);
+        }
+        self.console.event(json!({"event": "finishing"}));
+        self.save_recording(&mut rec, started, capture_error.as_deref());
+        if alerts.deaf {
+            // Whoever was on a call wasn't looking at the terminal, and now is.
+            self.warn(&deaf_advice((self.host)()));
+        }
+        let lost = self.report_losses(&rec, &options.model);
+        self.finish(&rec, options, lost)
+    }
+
+    /// Everything a recording needs, with nothing opened yet.
+    fn recording(
+        &mut self,
+        meeting: Meeting,
+        options: &FinalizeOptions,
+        max_s: f64,
+        mic: Option<String>,
+        sounds_on: bool,
+    ) -> Recording {
         let shared: SharedMeeting = Arc::new(Mutex::new(meeting.clone()));
         let pipe = Arc::new(Pipeline::new(shared.clone(), self.remote.clone(), options.diarize_request()));
-        let max_s = max_s as f64;
         let submit = pipe.clone();
         let chunker = Arc::new(Mutex::new(Chunker::new(
             ChunkerOptions { min_s: min_chunk_s(max_s), max_s, ..Default::default() },
             Box::new(move |chunk| submit.submit(chunk)),
         )));
-        // Of the loudest buffer since the last level event.
         let level = Arc::new(Mutex::new(0.0f32));
-        let (feed, loudest) = (chunker.clone(), level.clone());
+        let began = Arc::new(OnceLock::new());
+        let events = self.console.events;
+        let (feed, loudest, first) = (chunker.clone(), level.clone(), began.clone());
         let on_buffer: OnBuffer = Box::new(move |channel, samples, pts| {
+            first.get_or_init(|| {
+                let (now, length) = (Instant::now(), samples.len() as f64 / f64::from(capture::SAMPLE_RATE));
+                now.checked_sub(Duration::from_secs_f64(length)).unwrap_or(now)
+            });
             if events && !samples.is_empty() {
                 let power = samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32;
                 let mut loudest = lock(&loudest);
@@ -1612,158 +1920,211 @@ impl<'a> Runner<'a> {
             }
             lock(&feed).feed(channel, samples, pts);
         });
-        let mut capture = (self.capture)(on_buffer, mic_uid);
-        let play = |sound| {
-            if sounds_on && let Err(e) = guarded(|| (self.play)(sound)) {
-                self.say(&format!("warning: panic: {e}"));
-            }
-        };
-        if let Err(e) = capture.start() {
-            pipe.join();
-            if let Err(e) = store::delete(&meeting) {
-                self.say(&format!("warning: could not remove the empty meeting: {e}"));
-            }
-            *lock(&self.control.meeting) = None;
-            play(Sound::Error);
-            self.say(&format!("could not start capturing: {e}"));
-            return (1, None);
-        }
-        play(Sound::Start);
-        let started = Instant::now();
-        let (theirs, end) = (chunker.clone(), shared.clone());
-        *lock(&self.control.salvage) = Some(Box::new(move || {
-            lock(&theirs).flush();
-            let _ = save_end(&end, started);
-        }));
-        self.console.event(json!({"event": "started", "id": meeting.id, "microphone": mic_name}));
+        let capture = (self.capture)(on_buffer, mic);
+        Recording { meeting, shared, pipe, chunker, level, began, capture, sounds_on }
+    }
 
-        let watched = guarded(|| {
-            let (mut next_status, mut next_save) = (started + self.status_every, started + self.checkpoint_every);
-            while !self.control.stopped() {
-                self.control.wait(self.tick);
-                if events {
-                    let level = f64::from(std::mem::take(&mut *lock(&level)));
-                    self.console.event(json!({"event": "level", "level": (level * 1e4).round_ties_even() / 1e4}));
-                }
-                let health = capture.health();
-                if let Some(error) = health.error.as_deref().filter(|e| !e.is_empty()) {
-                    self.say(&format!("capture stopped: {error}; finishing with what was recorded"));
-                    break;
-                }
-                let now = Instant::now();
-                if now >= next_save {
-                    let snapshot = lock(&chunker).snapshot();
-                    if let Some(chunk) = snapshot {
-                        pipe.checkpoint(chunk);
-                    }
-                    next_save = now + self.checkpoint_every;
-                }
-                if now >= next_status {
-                    let mut st = pipe.status();
-                    let skew_dropped = {
-                        let chunker = lock(&chunker);
-                        if st.error.is_none() {
-                            st.error = chunker.last_error.clone();
-                        }
-                        chunker.skew_dropped
-                    };
-                    let stall = now.saturating_duration_since(health.last_buffer.unwrap_or(started)).as_secs_f64();
-                    let elapsed = now.duration_since(started).as_secs_f64();
-                    if events {
-                        let warning = problems(&st, stall, &health, skew_dropped).join(" · ");
-                        self.console.event(json!({
-                            "event": "status", "elapsed_s": (elapsed * 10.0).round_ties_even() / 10.0,
-                            "done": st.done, "pending": st.pending, "failed": st.failed, "lost": st.lost,
-                            "excerpt": st.excerpt, "warning": (!warning.is_empty()).then_some(warning),
-                        }));
-                    } else {
-                        self.console.status(&status_line(elapsed, &st, stall, &health, skew_dropped));
-                    }
-                    next_status = now + self.status_every; // not one for each that a stall made us miss
-                }
-            }
-        });
-        if let Err(e) = watched {
-            self.say(&format!("warning: panic: {e}; finishing with what was recorded"));
+    fn sound(&self, rec: &Recording, sound: Sound) {
+        if rec.sounds_on
+            && let Err(e) = guarded(|| (self.play)(sound))
+        {
+            self.warn(&format!("warning: panic: {e}"));
         }
-        if self.control.discarded() {
+    }
+
+    /// The capture didn't start: leave no meeting behind.
+    fn give_up(&self, rec: &Recording, why: &str) {
+        rec.pipe.join();
+        self.remove_empty(&rec.meeting);
+        self.sound(rec, Sound::Error);
+        self.fail(&format!("could not start capturing: {why}"));
+    }
+
+    fn remove_empty(&self, meeting: &Meeting) {
+        if let Err(e) = store::delete(meeting) {
+            self.warn(&format!("warning: could not remove the empty meeting: {e}"));
+        }
+        *lock(&self.control.meeting) = None;
+    }
+
+    /// The name of the microphone that is recorded, once the capture has started. Warns if it isn't the
+    /// one that was asked for. `chosen` and `used` are what `microphone` found before.
+    fn microphone_in_use(
+        &self,
+        fallback: Option<String>,
+        opened: Option<String>,
+        device: Option<&str>,
+        chosen: Option<String>,
+        used: Option<String>,
+    ) -> Option<String> {
+        if let Some(why) = fallback {
+            let wanted = chosen.as_deref().or(device).unwrap_or("the chosen microphone");
+            self.warn(&format!("{wanted} can't be opened ({why}); using the system default until it can"));
+            return opened.or_else(|| (self.inputs)().into_iter().find(|d| d.is_default).map(|d| d.name));
+        }
+        if opened.is_none() {
+            return used;
+        }
+        // It may have been unplugged since we looked.
+        if let Some(chosen) = chosen.filter(|c| opened.as_ref() != Some(c)) {
+            self.warn(&not_connected(&chosen));
+        }
+        opened
+    }
+
+    /// The recording runs: say so, and from now on save it also when told to quit at once.
+    fn announce(&self, rec: &Recording, started: Instant, mic_name: Option<&str>) {
+        if let Some(name) = mic_name.filter(|n| !n.is_empty() && !self.console.events) {
+            self.say(&format!("microphone: {name}"));
+        }
+        let (chunker, shared, end) = (rec.chunker.clone(), rec.shared.clone(), self.control.end.clone());
+        *lock(&self.control.salvage) = Some(Box::new(move || {
+            lock(&chunker).flush();
+            let _ = save_end(&shared, started, &end);
+        }));
+        self.console.event(json!({"event": "started", "id": rec.meeting.id, "microphone": mic_name}));
+    }
+
+    /// Until told to stop, or the capture ends by itself: then why it did.
+    fn watch_recording(&self, rec: &Recording, started: Instant, alerts: &mut RecordingAlerts) -> Option<String> {
+        let (mut next_status, mut next_save) = (started + self.status_every, started + self.checkpoint_every);
+        while !self.control.stopped() {
+            self.control.wait(self.tick);
+            if self.console.events {
+                let level = f64::from(std::mem::take(&mut *lock(&rec.level)));
+                self.console.event(json!({"event": "level", "level": (level * 1e4).round_ties_even() / 1e4}));
+            }
+            let health = rec.capture.health();
+            if let Some(error) = health.error.as_deref().filter(|e| !e.is_empty()) {
+                self.warn(&format!("capture stopped: {error}; finishing with what was recorded"));
+                return Some(error.to_owned());
+            }
+            let now = Instant::now();
+            for warning in alerts.of_health(&health, now) {
+                self.warn(&warning);
+            }
+            if now >= next_save {
+                let snapshot = lock(&rec.chunker).snapshot();
+                if let Some(chunk) = snapshot {
+                    rec.pipe.checkpoint(chunk);
+                }
+                next_save = now + self.checkpoint_every;
+            }
+            if now >= next_status {
+                self.show_status(rec, (started, now), &health, alerts);
+                next_status = now + self.status_every; // not one for each that a stall made us miss
+            }
+        }
+        None
+    }
+
+    fn show_status(&self, rec: &Recording, span: Span, health: &Health, alerts: &mut RecordingAlerts) {
+        let mut st = rec.pipe.status();
+        let (chunker_errors, chunker_error, skew_dropped) = {
+            let chunker = lock(&rec.chunker);
+            (chunker.errors, chunker.last_error.clone(), chunker.skew_dropped)
+        };
+        for warning in alerts.of_chunks((st.errors, st.error.as_deref()), (chunker_errors, chunker_error.as_deref())) {
+            self.warn(&warning);
+        }
+        st.error = st.error.or(chunker_error);
+        if !self.console.events {
+            return self.console.status(&status_line(&st, span, health, skew_dropped));
+        }
+        let elapsed = span.1.saturating_duration_since(span.0).as_secs_f64();
+        let warning = bar_problems(&st, span, health, skew_dropped).join(" · ");
+        self.console.event(json!({
+            "event": "status", "elapsed_s": (elapsed * 10.0).round_ties_even() / 10.0,
+            "done": st.done, "pending": st.pending, "failed": st.failed, "lost": st.lost,
+            "excerpt": st.excerpt, "warning": (!warning.is_empty()).then_some(warning),
+        }));
+    }
+
+    /// Close the devices. `known`: the error that has been told.
+    fn close(&self, capture: &mut dyn Capture, known: Option<&str>) {
+        capture.stop();
+        let error = capture.health().error.filter(|e| !e.is_empty());
+        if let Some(error) = error.filter(|e| known != Some(e)) {
+            self.warn(&format!("warning: {error}"));
+        }
+    }
+
+    /// Delete the recording instead of finishing it: the exit code.
+    fn discard(&self, rec: &mut Recording, capture_error: Option<&str>) -> i32 {
+        lock(&self.control.salvage).take();
+        if let Err(e) = guarded(|| self.close(rec.capture.as_mut(), capture_error)) {
+            self.warn(&format!("warning: panic: {e}"));
+        }
+        rec.pipe.abandon();
+        self.sound(rec, Sound::Stop);
+        *lock(&self.control.meeting) = None;
+        if let Err(e) = store::delete(&rec.meeting) {
+            self.fail(&format!("could not delete the discarded meeting: {e}"));
+            return 1;
+        }
+        self.console.event(json!({"event": "discarded"}));
+        0
+    }
+
+    /// Get everything on disk and transcribed. A failing step must not skip the rest: keep what was
+    /// recorded. The end is saved before the wait for the last transcriptions.
+    fn save_recording(&self, rec: &mut Recording, started: Instant, capture_error: Option<&str>) {
+        let warn_panic = |e| self.warn(&format!("warning: panic: {e}"));
+        guarded(|| self.close(rec.capture.as_mut(), capture_error)).unwrap_or_else(warn_panic);
+        guarded(|| lock(&rec.chunker).flush()).unwrap_or_else(warn_panic);
+        match guarded(|| save_end(&rec.shared, started, &self.control.end)) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => self.warn(&format!("warning: could not save meta.json: {e}")),
+            Err(e) => warn_panic(e),
+        }
+        guarded(|| {
+            // All is on disk: quitting during the wait must not move the end of the meeting.
             lock(&self.control.salvage).take();
-            if let Err(e) = guarded(|| capture.stop()) {
-                self.say(&format!("warning: panic: {e}"));
-            }
-            pipe.abandon();
-            play(Sound::Stop);
-            *lock(&self.control.meeting) = None;
-            if let Err(e) = store::delete(&meeting) {
-                self.say(&format!("could not delete the discarded meeting: {e}"));
-                return (1, None);
-            }
-            self.console.event(json!({"event": "discarded"}));
-            return (0, None);
-        }
-        self.console.event(json!({"event": "finishing"}));
-        // A failing step must not skip the rest: keep what was recorded. The end is noted before the
-        // wait for the last transcriptions, which isn't part of the meeting.
-        let steps: [&mut dyn FnMut() -> io::Result<()>; 4] = [
-            &mut || {
-                capture.stop();
-                Ok(())
-            },
-            &mut || {
-                lock(&chunker).flush();
-                Ok(())
-            },
-            &mut || save_end(&shared, started),
-            &mut || {
-                // All is on disk: quitting during the wait must not move the end of the meeting.
-                lock(&self.control.salvage).take();
-                pipe.join();
-                Ok(())
-            },
-        ];
-        for step in steps {
-            match guarded(step) {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => self.say(&format!("warning: could not save meta.json: {e}")),
-                Err(e) => self.say(&format!("warning: panic: {e}")),
-            }
-        }
-        play(Sound::Stop);
+            rec.pipe.join();
+        })
+        .unwrap_or_else(warn_panic);
+        self.sound(rec, Sound::Stop);
         if self.console.inplace() {
             self.say(""); // end the in-place status line
         }
-        let status = pipe.status();
+    }
+
+    /// Say what went wrong with the chunks. Whether the audio of any is lost.
+    fn report_losses(&self, rec: &Recording, model: &str) -> bool {
+        let status = rec.pipe.status();
         if status.keyterms_refused {
-            self.say(&format!("{} {KEYTERMS_REFUSED}", options.model));
+            self.warn(&format!("{model} {KEYTERMS_REFUSED}"));
         }
-        if let Some(e) = lock(&chunker).last_error.clone() {
-            self.say(&format!("warning: a chunk could not be saved ({e})"));
-        } else if status.lost > 0 {
-            let e = status.error.as_deref().unwrap_or("chunk audio missing");
-            self.say(&format!("warning: a chunk could not be saved ({e})"));
+        let lost = status.lost > 0;
+        let refused = lock(&rec.chunker).last_error.clone();
+        if let Some(e) = refused.or(status.lost_error) {
+            // With one lost the meeting counts as failed, see `finish`.
+            let level = if lost { Error } else { Warning };
+            self.console.report(level, &format!("warning: a chunk could not be saved ({e})"));
         }
-        let lost = status.lost;
-        let mut meeting = lock(&shared).clone();
+        lost
+    }
+
+    /// Finalize what was recorded, if anything was.
+    fn finish(&self, rec: &Recording, options: &FinalizeOptions, lost: bool) -> (i32, Option<Meeting>) {
+        let mut meeting = lock(&rec.shared).clone();
         if meeting.chunks.is_empty() {
-            if let Err(e) = store::delete(&meeting) {
-                self.say(&format!("warning: could not remove the empty meeting: {e}"));
-            }
-            *lock(&self.control.meeting) = None;
-            self.say("nothing was recorded; removed the empty meeting");
+            self.remove_empty(&meeting);
+            self.fail("nothing was recorded; removed the empty meeting");
             return (1, None);
         }
-        let console = self.console.clone();
-        let rc = guarded(|| finalize(&mut meeting, options, &self.remote, &mut |m| console.say(m)));
+        let report = &mut |level, m: &str| self.console.report(level, m);
+        let rc = guarded(|| finalize_reporting(&mut meeting, options, &self.remote, report));
         let mut rc = rc.unwrap_or_else(|e| {
-            self.say(&format!(
+            self.fail(&format!(
                 "warning: panic: {e}; the audio is kept, `whisperer meetings finalize {}` tries again",
                 meeting.id
             ));
             // What finalize had not saved yet is not to be trusted.
-            meeting = lock(&shared).clone();
+            meeting = lock(&rec.shared).clone();
             1
         });
-        if lost > 0 && rc == 0 {
+        if lost && rc == 0 {
             rc = 1; // a chunk's final audio never reached disk: never report success
         }
         // Finished: quitting during the questions has nothing to say about it.
@@ -1793,7 +2154,7 @@ impl<'a> Runner<'a> {
             Err(e) => Err(e),
         };
         if let Err(e) = saved {
-            self.say(&format!("warning: could not save the name: {e}"));
+            self.warn(&format!("warning: could not save the name: {e}"));
         }
         answer.to_owned()
     }
@@ -1829,8 +2190,9 @@ impl<'a> Runner<'a> {
         let Some(cfg) = self.settings() else { return };
         match std::fs::read_to_string(meeting.transcript_path()) {
             Ok(transcript) => {
-                summarize_into(&mut meeting, &transcript, &cfg.options, self.remote.as_ref(), out);
-                save_meta(&meeting, out);
+                let report = &mut |level, m: &str| console.report(level, m);
+                summarize_into(&mut meeting, &transcript, &cfg.options, self.remote.as_ref(), report);
+                save_meta(&meeting, report);
             }
             Err(e) => out(&format!("warning: could not read transcript.md: {e}")),
         }
@@ -1846,7 +2208,8 @@ mod tests {
     use super::*;
     use crate::audio;
     use crate::config::Value as Setting;
-    use crate::meeting::capture::Health;
+    use crate::meeting::capture::tests::Fake as FakeMac;
+    use crate::meeting::capture::{ChannelHealth, Health};
     use crate::meeting::chunker::{Channel, Chunk};
     use crate::openrouter::{ApiError, ChatRequest, Diarized, Segment, Usage};
 
@@ -1922,40 +2285,53 @@ mod tests {
 
     type Script = Box<dyn FnMut(&Control) -> Health + Send>;
 
-    /// Delivers `audio` seconds when started; the script then runs once per look at its health.
+    /// Delivers `Setup::audio` when started; the script then runs once per look at its health.
     struct FakeCapture {
         on_buffer: OnBuffer,
-        audio: usize,
         /// Shared with the rig, since `health` takes &self.
         script: Arc<Mutex<Script>>,
         control: Arc<Control>,
-        fail_start: Option<String>,
-        panic_on_stop: bool,
+        setup: Setup,
+        stopped: bool,
     }
 
     impl Capture for FakeCapture {
-        fn start(&mut self) -> Result<(), String> {
-            if let Some(e) = &self.fail_start {
+        fn start(&mut self) -> Result<Option<String>, String> {
+            if let Some(e) = &self.setup.fail_start {
                 return Err(e.clone());
             }
-            for i in 0..self.audio {
+            for i in 0..self.setup.audio {
                 (self.on_buffer)(Channel::System, &[0.1; 16000], i as f64);
             }
-            Ok(())
+            Ok(self.setup.fallback.take())
         }
         fn stop(&mut self) {
-            assert!(!self.panic_on_stop, "stream already gone");
+            assert!(!self.setup.panic_on_stop, "stream already gone");
+            std::thread::sleep(self.setup.stop_takes);
+            self.stopped = true;
         }
         fn health(&self) -> Health {
+            if self.stopped {
+                return Health { error: self.setup.error_after_stop.clone(), ..Health::default() };
+            }
             (lock(&self.script))(&self.control)
+        }
+        fn microphone(&self) -> Option<String> {
+            self.setup.opened.clone()
         }
     }
 
     #[derive(Clone)]
     struct Setup {
+        /// Seconds.
         audio: usize,
         fail_start: Option<String>,
+        fallback: Option<String>,
+        /// The microphone the capture says it opened.
+        opened: Option<String>,
         panic_on_stop: bool,
+        stop_takes: Duration,
+        error_after_stop: Option<String>,
     }
 
     struct Rig {
@@ -1990,7 +2366,15 @@ mod tests {
                 config,
                 text: Default::default(),
                 control: Default::default(),
-                setup: Setup { audio: 1, fail_start: None, panic_on_stop: false },
+                setup: Setup {
+                    audio: 1,
+                    fail_start: None,
+                    fallback: None,
+                    opened: None,
+                    panic_on_stop: false,
+                    stop_takes: Duration::ZERO,
+                    error_after_stop: None,
+                },
                 mics: Default::default(),
                 played: Default::default(),
                 asked: Default::default(),
@@ -2017,11 +2401,10 @@ mod tests {
                     lock(&mics).push(mic);
                     Box::new(FakeCapture {
                         on_buffer,
-                        audio: setup.audio,
                         script: script.clone(),
                         control: control.clone(),
-                        fail_start: setup.fail_start.clone(),
-                        panic_on_stop: setup.panic_on_stop,
+                        setup: setup.clone(),
+                        stopped: false,
                     })
                 }),
                 available: || true,
@@ -2176,13 +2559,14 @@ mod tests {
         let m = rig.only();
         assert_eq!((m.title.as_deref(), m.summary_status.as_deref()), (Some("Sync"), Some("ok")));
         assert!(m.ended.is_some());
+        assert!(m.duration_s >= 1.0, "from its first buffer, not from when all devices were open");
         assert!(read(m.transcript_path()).contains("Hello there."));
         assert_eq!(m.cleanup_status.as_deref(), Some("ok"));
         assert!(read(m.summary_path()).starts_with("## Summary"));
         assert_eq!(m.speakers, [("c1:0".to_string(), "Speaker 1".to_string())]);
         assert!((m.cost_summary - 0.002).abs() < 1e-9 && m.cost_stt == 0.01);
         let text = rig.text();
-        assert!(text.contains("microphone: AirPods\n") && text.contains("recording 0:00 · chunks "), "{text}");
+        assert!(text.contains("microphone: AirPods\n") && text.contains("recording 0:01 · chunks "), "{text}");
         assert!(text.ends_with(&format!("saved as meeting 1: Sync (saved to {})\n", m.path.display())), "{text}");
         assert_eq!(*lock(&rig.played), [Sound::Start, Sound::Stop]);
     }
@@ -2195,8 +2579,8 @@ mod tests {
             (
                 |r| r.granted = Box::new(|p| p != Permission::ScreenRecording),
                 "iTerm needs Screen & System Audio Recording (meeting recording): System Settings → Privacy & \
-                 Security → Screen & System Audio Recording, then run `whisperer meetings start` again (restart the \
-                 terminal if it keeps failing)",
+                 Security → Screen & System Audio Recording (or System Audio Recording Only), then run `whisperer \
+                 meetings start` again (restart the terminal if it keeps failing)",
             ),
             (|r| r.granted = Box::new(|p| p != Permission::Microphone), "iTerm needs Microphone (recording): "),
             (|r| r.key = Box::new(|| None), "no OpenRouter API key: run `whisperer key set`"),
@@ -2235,6 +2619,110 @@ mod tests {
         drop(held);
     }
 
+    /// A runner that notes which models it looks up.
+    fn noting_lookups<'a>(rig: &'a Rig, events: bool) -> (Runner<'a>, Arc<Mutex<Vec<&'static str>>>) {
+        let looked = Arc::new(Mutex::new(vec![]));
+        let mut runner = rig.runner_with(Arc::default(), events, stop_at_once());
+        let (meeting, summary) = (looked.clone(), looked.clone());
+        runner.model_problem = Box::new(move |_, _| {
+            lock(&meeting).push("meeting");
+            None
+        });
+        runner.summary_warning = Box::new(move |_, _| {
+            lock(&summary).push("summary");
+            None
+        });
+        (runner, looked)
+    }
+
+    #[test]
+    fn models_are_only_looked_up_for_a_meeting_that_can_start() {
+        let rig = Rig::new();
+        let held = instance_lock(&rig.config, "meeting.lock").unwrap();
+        let (mut runner, looked) = noting_lookups(&rig, false);
+        assert_eq!(runner.start(None, None), 1);
+        assert_eq!((rig.take(), lock(&looked).len()), (vec!["another meeting is already running".into()], 0));
+        drop(held);
+        assert_eq!(runner.start(None, None), 0);
+        assert_eq!(*lock(&looked), ["meeting", "summary"]);
+
+        let stopped = r#"{"event":"cancelled"}"#;
+        type Ask = fn(&Control);
+        for (ask, rc, said) in
+            [(Control::stop as Ask, 1, stopped), (Control::discard as Ask, 0, r#"{"event":"discarded"}"#)]
+        {
+            let rig = Rig::new();
+            ask(&rig.control);
+            let (mut runner, looked) = noting_lookups(&rig, true);
+            assert_eq!(runner.start(None, None), rc);
+            assert_eq!((rig.take(), lock(&looked).len()), (vec![said.to_string()], 0));
+
+            // While the first one is looked up, whatever comes of that.
+            let rig = Rig::new();
+            let (mut runner, looked) = noting_lookups(&rig, true);
+            let control = rig.control.clone();
+            runner.model_problem = Box::new(move |_, _| {
+                ask(&control);
+                Some("no ZDR endpoint".into())
+            });
+            assert_eq!(runner.start(None, None), rc);
+            assert_eq!((rig.take(), lock(&looked).len()), (vec![said.to_string()], 0));
+            assert!(rig.all().is_empty() && lock(&rig.mics).is_empty());
+        }
+    }
+
+    #[test]
+    fn permissions_are_only_checked_for_a_meeting_that_can_start() {
+        let rig = Rig::new();
+        let refusing = || {
+            let checked = Arc::new(Mutex::new(vec![]));
+            let (granted, requested) = (checked.clone(), checked.clone());
+            let mut runner = rig.runner(&Arc::default());
+            runner.granted = Box::new(move |_| {
+                lock(&granted).push("checked");
+                false
+            });
+            runner.request = Box::new(move |_| lock(&requested).push("requested"));
+            (runner, checked)
+        };
+        let held = instance_lock(&rig.config, "meeting.lock").unwrap();
+        let (mut runner, checked) = refusing();
+        assert_eq!(runner.start(None, None), 1);
+        assert_eq!((rig.take(), lock(&checked).len()), (vec!["another meeting is already running".into()], 0));
+        drop(held);
+
+        assert_eq!(runner.start(None, None), 1);
+        assert_eq!(*lock(&checked), ["checked", "requested"]);
+        rig.take();
+
+        // Called off while they are checked: System Settings stays closed.
+        let control = rig.control.clone();
+        let (mut runner, checked) = refusing();
+        runner.granted = Box::new(move |_| {
+            control.stop();
+            false
+        });
+        assert_eq!(runner.start(None, None), 1);
+        assert_eq!((rig.take(), lock(&checked).len()), (vec!["stopped before recording started".into()], 0));
+
+        let (mut runner, checked) = refusing(); // and before
+        assert_eq!(runner.start(None, None), 1);
+        assert_eq!((rig.take(), lock(&checked).len()), (vec!["stopped before recording started".into()], 0));
+    }
+
+    #[test]
+    fn a_meeting_called_off_during_the_summary_check_says_nothing_about_it() {
+        let rig = Rig::new();
+        let mut runner = rig.runner_with(Arc::default(), true, stop_at_once());
+        let control = rig.control.clone();
+        runner.summary_warning = Box::new(move |_, _| {
+            control.stop();
+            Some("no ZDR for the summary".into())
+        });
+        assert_eq!(runner.start(None, None), 1);
+        assert_eq!(rig.take(), [r#"{"event":"cancelled"}"#]);
+    }
+
     #[test]
     fn nothing_is_kept_when_nothing_was_recorded() {
         let mut rig = Rig::new();
@@ -2270,6 +2758,43 @@ mod tests {
         assert!(text.contains("warning: panic: stream already gone\n"));
         let m = rig.only();
         assert!(m.ended.is_some() && m.summary_status.as_deref() == Some("ok"));
+    }
+
+    #[test]
+    fn devices_that_do_not_close_are_told_once() {
+        let late = "CoreAudio didn't close the microphone in time";
+        let discard: Script = Box::new(|control| {
+            control.discard();
+            Health::default()
+        });
+        let failed: Script = Box::new(move |_| Health { error: Some(late.into()), ..Health::default() });
+        for (script, own_line) in [(stop_at_once(), 1), (discard, 1), (failed, 0)] {
+            let mut rig = Rig::new();
+            rig.setup.error_after_stop = Some(late.into());
+            assert_eq!(rig.runner_with(Arc::default(), true, script).start(None, None), 0);
+            assert_eq!(rig.text().matches(late).count(), 1, "{}", rig.text());
+            assert_eq!(said(&rig, "warning").iter().filter(|m| *m == late).count(), own_line);
+        }
+    }
+
+    #[test]
+    fn the_meeting_ends_when_the_recording_does_not_when_the_devices_are_closed() {
+        let failed: Script = Box::new(|_| Health { error: Some("gone".into()), ..Health::default() });
+        for script in [stop_at_once(), failed] {
+            let mut rig = Rig::new();
+            rig.setup.stop_takes = Duration::from_millis(300);
+            let began = Instant::now();
+            assert_eq!(rig.runner_with(Arc::default(), false, script).start(None, None), 0);
+            let others = (began.elapsed() - rig.setup.stop_takes).as_secs_f64();
+            let m = rig.only();
+            // The one second of audio came at once, and counts from its first sample.
+            assert!((1.0..=1.0 + others).contains(&m.duration_s), "{} {others}", m.duration_s);
+            let parse = |t: &str| NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f").unwrap();
+            let end = DateTime::<Local>::from(rig.control.end.wall().unwrap()).naive_local();
+            let off = parse(m.ended.as_deref().unwrap()) - end;
+            assert!(off.abs() < TimeDelta::milliseconds(1), "{off}");
+            assert!(now() - end >= TimeDelta::milliseconds(290));
+        }
     }
 
     #[test]
@@ -2358,23 +2883,89 @@ mod tests {
     }
 
     #[test]
+    fn nothing_recorded_after_the_request_to_stop_is_kept_even_during_startup() {
+        let asks: [fn(&Arc<Control>) -> Act; 5] = [
+            |c| {
+                c.stop();
+                Act::Nothing
+            },
+            |c| c.signal(libc::SIGINT),
+            |c| c.signal(libc::SIGTERM),
+            |c| c.signal(libc::SIGHUP),
+            |c| follow_lifeline(&b"stop\n"[..], c),
+        ];
+        for (n, ask) in asks.into_iter().enumerate() {
+            for before in [0, 8000] {
+                let (rig, fake) = (Rig::new(), Arc::new(Fake::default()));
+                let mut runner = rig.runner(&fake);
+                let control = rig.control.clone();
+                runner.capture = Box::new(move |on_buffer, mic| {
+                    let theirs = control.clone();
+                    let mac = FakeMac::asked_while_opening(before, move || {
+                        ask(&theirs);
+                    });
+                    Box::new(LiveCapture::with(mac, on_buffer, mic, control.end.clone()))
+                });
+                runner.start(None, None);
+                let kept: Vec<f64> = rig.all().iter().flat_map(|m| &m.chunks).map(|c| c.duration_s).collect();
+                let expected = if before > 0 { vec![0.5] } else { vec![] };
+                assert_eq!((&kept, lock(&fake.chunks).len()), (&expected, expected.len()), "{n}: {}", rig.text());
+            }
+        }
+    }
+
+    #[test]
     fn a_stall_is_not_followed_by_a_burst_of_status_lines() {
         let rig = Rig::new();
         let mut look = 0;
         let script: Script = Box::new(move |control| {
             look += 1;
-            match look {
-                1 => std::thread::sleep(Duration::from_millis(900)),
-                6 => control.stop(),
-                _ => {}
+            if look == 8 {
+                control.stop();
             }
             Health::default()
         });
         let mut runner = rig.runner_with(Arc::default(), false, script);
-        runner.status_every = Duration::from_millis(200);
+        // The recording began with the first sample of the second of audio delivered at once, so at the
+        // first look ten lines have been missed: enough for one at each look, if they were made up for.
+        runner.status_every = Duration::from_millis(100);
+        let began = Instant::now();
         assert_eq!(runner.start(None, None), 0);
+        let due = began.elapsed().as_millis() as usize / 100; // on a slow machine
         let lines = rig.text().matches("recording 0:0").count();
-        assert!((1..=2).contains(&lines), "{}", rig.text());
+        assert!((1..=1 + due).contains(&lines), "{due}: {}", rig.text());
+    }
+
+    #[test]
+    fn a_recording_without_any_app_audio_names_the_permission_at_once_and_at_the_end() {
+        let advice = "If iTerm is on there, remove it with − and add it again.";
+        let pane = "macOS kept it from iTerm: System Settings → Privacy & Security → Screen & System Audio Recording \
+                    (or System Audio Recording Only).";
+        // Whether it is deaf at each look; the last one is when the recording ends.
+        for (looks, events, said) in [
+            (vec![false, true, true, true], false, 2),
+            (vec![false, true, true, true], true, 2),
+            (vec![true, false, false], false, 1), // it was only late
+            (vec![false, false], false, 0),
+        ] {
+            let rig = Rig::new();
+            let mut left = looks.clone().into_iter();
+            let script: Script = Box::new(move |control| {
+                let deaf = left.next().unwrap();
+                if left.len() == 0 {
+                    control.stop();
+                }
+                Health { deaf, ..Health::default() }
+            });
+            assert_eq!(rig.runner_with(Arc::default(), events, script).start(None, None), 0);
+            let text = rig.text();
+            assert_eq!((text.matches(advice).count(), text.matches(pane).count()), (said, said), "{looks:?}: {text}");
+            if said == 2 {
+                let (first, last) = (text.find(advice).unwrap(), text.rfind(advice).unwrap());
+                let silent = text.find(if events { "apps silent" } else { "apps are silent (check" }).unwrap();
+                assert!(first < silent && silent < last, "{text}");
+            }
+        }
     }
 
     #[test]
@@ -2445,8 +3036,8 @@ mod tests {
         for (saved, flag, uid, said) in [
             (Some("MacBook Air Microphone"), None, Some("uid-built-in"), "MacBook Air Microphone"),
             (Some("MacBook Air Microphone"), Some("airpods"), Some("uid-airpods"), "AirPods"),
-            (None, None, None, "AirPods"),            // follows the system default
-            (Some("USB mic"), None, None, "AirPods"), // unplugged
+            (None, None, None, "AirPods"), // follows the system default
+            (Some("USB mic"), None, Some("USB mic"), "AirPods"), // unplugged, for now
         ] {
             let rig = Rig::new();
             if let Some(saved) = saved {
@@ -2455,9 +3046,65 @@ mod tests {
             assert_eq!(rig.runner(&Arc::default()).start(None, flag), 0);
             assert_eq!(lock(&rig.mics)[0].as_deref(), uid);
             assert!(rig.text().contains(&format!("microphone: {said}\n")));
-            let missing = "USB mic isn't connected; using the system default";
+            let missing = "USB mic isn't connected; using the system default until it is";
             assert_eq!(rig.text().contains(missing), saved == Some("USB mic"));
         }
+    }
+
+    #[test]
+    fn a_chosen_microphone_that_cannot_be_opened_is_told_and_the_one_in_use_named() {
+        let mut rig = Rig::new();
+        rig.setup.fallback = Some("in use".into());
+        let mut runner = rig.runner_with(Arc::default(), true, stop_at_once());
+        assert_eq!(runner.start(None, Some("MacBook Air Microphone")), 0);
+        let events = events(&rig);
+        let said = "MacBook Air Microphone can't be opened (in use); using the system default until it can";
+        assert!(events.iter().any(|e| e["event"] == "message" && e["text"] == said), "{events:?}");
+        let started = events.iter().find(|e| e["event"] == "started").unwrap();
+        assert_eq!(started["microphone"], "AirPods");
+    }
+
+    #[test]
+    fn the_microphone_that_was_really_opened_is_named() {
+        let gone = "MacBook Air Microphone isn't connected; using the system default until it is";
+        let busy = "MacBook Air Microphone can't be opened (in use); using the system default until it can";
+        for (device, opened, fallback, warned) in [
+            (Some("macbook"), "USB mic", None, vec![gone]), // unplugged since we looked
+            (Some("macbook"), "USB mic", Some("in use"), vec![busy]),
+            (Some("macbook"), "MacBook Air Microphone", None, vec![]),
+            (None, "USB mic", None, vec![]), // the system default changed
+        ] {
+            let mut rig = Rig::new();
+            (rig.setup.opened, rig.setup.fallback) = (Some(opened.into()), fallback.map(str::to_owned));
+            assert_eq!(rig.runner_with(Arc::default(), true, stop_at_once()).start(None, device), 0);
+            let events = events(&rig);
+            let started = events.iter().find(|e| e["event"] == "started").unwrap();
+            assert_eq!(started["microphone"], opened);
+            let microphone: Vec<String> =
+                said(&rig, "warning").into_iter().filter(|m| m.contains("system default")).collect();
+            assert_eq!(microphone, warned);
+        }
+    }
+
+    #[test]
+    fn a_microphone_unplugged_before_the_capture_opens_it_is_told() {
+        let rig = Rig::new();
+        let mut runner = rig.runner_with(Arc::default(), true, stop_at_once());
+        runner.inputs =
+            Box::new(|| vec![device(1, "USB mic", "uid-usb", false), device(2, "built-in", "built-in", true)]);
+        let control = rig.control.clone();
+        runner.capture = Box::new(move |on_buffer, mic| {
+            assert_eq!(mic.as_deref(), Some("uid-usb"));
+            // It only has the built-in one.
+            let theirs = control.clone();
+            let mac = FakeMac::asked_while_opening(8000, move || theirs.stop());
+            Box::new(LiveCapture::with(mac, on_buffer, mic, control.end.clone()))
+        });
+        runner.start(None, Some("USB mic"));
+        let events = events(&rig);
+        let started = events.iter().find(|e| e["event"] == "started").unwrap();
+        assert_eq!(started["microphone"], "built-in");
+        assert_eq!(said(&rig, "warning")[0], "USB mic isn't connected; using the system default until it is");
     }
 
     #[test]
@@ -2501,6 +3148,12 @@ mod tests {
         rig.text().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
     }
 
+    /// The messages of this level.
+    fn said(rig: &Rig, level: &str) -> Vec<String> {
+        let messages = events(rig).into_iter().filter(|e| e["event"] == "message" && e["level"] == level);
+        messages.map(|e| e["text"].as_str().unwrap().to_owned()).collect()
+    }
+
     #[test]
     fn events_describe_the_whole_meeting() {
         let rig = Rig::new();
@@ -2515,9 +3168,149 @@ mod tests {
         let keys: Vec<&str> = status.keys().map(String::as_str).collect();
         assert_eq!(keys, ["event", "elapsed_s", "done", "pending", "failed", "lost", "excerpt", "warning"]);
         assert_eq!((&status["done"], &status["excerpt"], &status["warning"]), (&json!(0), &json!(null), &json!(null)));
-        let finished = json!({"event": "finished", "id": m.id, "name": "Budget and hiring", "you_open": false});
+        let finished =
+            json!({"event": "finished", "id": m.id, "name": "Budget and hiring", "you_open": false, "ok": true});
         assert_eq!(events.last(), Some(&finished));
         assert!(!rig.text().contains("saved as meeting"));
+    }
+
+    #[test]
+    fn events_permission_message_names_shift_m_and_audio_only_option() {
+        let rig = Rig::new();
+        let mut runner = rig.runner_with(Arc::default(), true, stop_at_once());
+        runner.granted = Box::new(|p| p != Permission::ScreenRecording);
+        assert_eq!(runner.start(None, None), 1);
+        let errors = said(&rig, "error");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("System Audio Recording Only"), "{errors:?}");
+        assert!(errors[0].contains("press shift+m again"), "{errors:?}");
+        assert!(!errors[0].contains("whisperer meetings start"), "{errors:?}");
+    }
+
+    #[test]
+    fn events_emit_compact_bar_warnings_and_full_one_shot_toasts() {
+        let rig = Rig::new();
+        let mut polls = 0;
+        let script: Script = Box::new(move |control| {
+            polls += 1;
+            if polls == 3 {
+                control.stop();
+            }
+            Health {
+                mute: true,
+                mic: ChannelHealth { last_buffer: Some(Instant::now()), problem: Some(UNRESPONSIVE.into()) },
+                callback_errors: 2,
+                callback_error: "audio comes faster than it can be saved".into(),
+                ..Health::default()
+            }
+        });
+        assert_eq!(rig.runner_with(Arc::default(), true, script).start(None, None), 0);
+        let warnings = said(&rig, "warning");
+        assert_eq!(
+            warnings,
+            [
+                "microphone is silent (muted, or closed lid?)",
+                "microphone: CoreAudio isn't responding",
+                "capture error: audio comes faster than it can be saved",
+            ]
+        );
+        let statuses: Vec<String> = events(&rig)
+            .into_iter()
+            .filter(|e| e["event"] == "status")
+            .filter_map(|e| e["warning"].as_str().map(str::to_owned))
+            .collect();
+        assert!(!statuses.is_empty());
+        for part in statuses[0].split(" · ") {
+            assert!(part.chars().count() <= 16, "bar label too wide for 80 cols: {part:?}");
+        }
+        assert!(statuses[0].contains("mic unresponsive") && statuses[0].contains("mic muted?"), "{statuses:?}");
+    }
+
+    #[test]
+    fn a_problem_that_comes_back_is_told_again_and_a_chunk_error_once() {
+        let rig = Rig::new();
+        let paths = rig.config.paths.clone();
+        let mut look = 0;
+        let script: Script = Box::new(move |control| {
+            look += 1;
+            // The folder of the chunks is out of reach until the last look.
+            let folder = store::list_meetings(&paths)[0].chunk_path(1).parent().unwrap().to_owned();
+            let away = folder.with_extension("away");
+            match look {
+                1 => {
+                    std::fs::rename(&folder, &away).unwrap();
+                    std::fs::write(&folder, "").unwrap();
+                }
+                5 => {
+                    std::fs::remove_file(&folder).unwrap();
+                    std::fs::rename(&away, &folder).unwrap();
+                    control.stop();
+                }
+                _ => {}
+            }
+            if look == 3 {
+                return Health::default(); // all is well for a moment
+            }
+            let silent_since = Instant::now().checked_sub(Duration::from_secs(11)).unwrap();
+            Health {
+                mute: true,
+                mic: ChannelHealth { last_buffer: Some(Instant::now()), problem: Some(UNRESPONSIVE.into()) },
+                system: ChannelHealth { last_buffer: Some(silent_since), problem: Some("no tap".into()) },
+                ..Health::default()
+            }
+        });
+        let mut runner = rig.runner_with(Arc::default(), true, script);
+        runner.checkpoint_every = Duration::ZERO;
+        assert_eq!(runner.start(None, None), 0, "{}", rig.text());
+
+        let (chunk, others): (Vec<_>, Vec<_>) =
+            said(&rig, "warning").into_iter().partition(|w| w.starts_with("chunk error: "));
+        assert_eq!(chunk.len(), 1, "{chunk:?}");
+        assert!(chunk[0].starts_with("chunk error: chunk 1 not saved yet: "), "{chunk:?}");
+        let once = [
+            "microphone is silent (muted, or closed lid?)",
+            "microphone: CoreAudio isn't responding",
+            "system audio: no tap",
+        ];
+        assert_eq!(others, [once, once].concat(), "before and after it was fine");
+        let bar: Vec<Value> =
+            events(&rig).into_iter().filter(|e| e["event"] == "status").map(|e| e["warning"].clone()).collect();
+        let bad = "chunk error · mic unresponsive · no app audio: 11s · mic muted?";
+        assert_eq!(bar, [bad, bad, "chunk error", bad, bad]);
+    }
+
+    #[test]
+    fn a_lost_chunk_is_an_error_at_the_end_and_fails_the_meeting() {
+        let rig = Rig::new();
+        let paths = rig.config.paths.clone();
+        let script: Script = Box::new(move |control| {
+            // The chunks can't be written any more: neither the open one now nor when it is finished.
+            let folder = store::list_meetings(&paths)[0].chunk_path(1).parent().unwrap().to_owned();
+            std::fs::rename(&folder, folder.with_extension("away")).unwrap();
+            std::fs::write(&folder, "").unwrap();
+            control.stop();
+            Health::default()
+        });
+        let mut runner = rig.runner_with(Arc::default(), true, script);
+        runner.checkpoint_every = Duration::ZERO;
+        assert_eq!(runner.start(None, None), 1, "{}", rig.text());
+        let of_chunks = |level| said(&rig, level).into_iter().filter(|m| m.contains("not saved")).collect::<Vec<_>>();
+        let (warnings, errors) = (of_chunks("warning"), of_chunks("error"));
+        assert!(warnings.len() == 1 && warnings[0].starts_with("chunk error: chunk 1 not saved yet: "), "{warnings:?}");
+        let lost = "a chunk could not be saved (chunk 1 not saved: ";
+        assert!(errors.len() == 1 && errors[0].starts_with(lost), "{errors:?}");
+        assert_eq!(events(&rig).last().unwrap()["ok"], json!(false));
+    }
+
+    #[test]
+    fn plain_cli_prints_the_actually_opened_microphone_after_fallback() {
+        let mut rig = Rig::new();
+        rig.setup.fallback = Some("in use".into());
+        rig.setup.opened = Some("AirPods".into());
+        assert_eq!(rig.runner(&Arc::default()).start(None, Some("MacBook Air Microphone")), 0);
+        let text = rig.text();
+        assert!(text.contains("microphone: AirPods\n"), "{text}");
+        assert!(!text.contains("microphone: MacBook Air Microphone\n"), "{text}");
     }
 
     #[test]
@@ -2525,8 +3318,87 @@ mod tests {
         let mut rig = Rig::new();
         rig.setup.fail_start = Some("denied".into());
         assert_eq!(rig.runner_with(Arc::default(), true, stop_at_once()).start(None, None), 1);
-        let expected = json!({"event": "message", "text": "could not start capturing: denied"});
+        let expected = json!({"event": "message", "level": "error", "text": "could not start capturing: denied"});
         assert_eq!(events(&rig), [expected]);
+    }
+
+    #[test]
+    fn messages_say_whether_the_meeting_failed() {
+        let starts = |texts: Vec<String>, expected: &[&str]| {
+            assert_eq!(texts.len(), expected.len(), "{texts:?}");
+            assert!(texts.iter().zip(expected).all(|(t, e)| t.starts_with(e)), "{texts:?}");
+        };
+        // Everything that is only worse than it could be.
+        let mut rig = Rig::new();
+        rig.set("keyterms", Setting::List(vec!["Kovanen".into()]));
+        rig.setup.fallback = Some("in use".into());
+        let fake = Fake { refuse_keyterms: true, clean_reply: Some("?".into()), ..Fake::default() };
+        let script: Script = Box::new(|_| Health { error: Some("gone".into()), ..Health::default() });
+        let mut runner = rig.runner_with(Arc::new(fake), true, script);
+        runner.summary_warning = Box::new(|_, _| Some("no ZDR for the summary".into()));
+        assert_eq!(runner.start(None, Some("macbook")), 0, "{}", rig.text());
+        let warnings = [
+            "no ZDR for the summary",
+            "MacBook Air Microphone can't be opened",
+            "capture stopped: gone",
+            "openai/",
+            "transcript cleanup failed",
+        ];
+        let model = rig.only().model;
+        let warnings = warnings.map(|w| if w == "openai/" { model.as_str() } else { w });
+        starts(said(&rig, "warning"), &warnings);
+        starts(said(&rig, "error"), &[]);
+
+        let rig = Rig::new();
+        let fake = Arc::new(Fake { summary_fails: true, ..Fake::default() });
+        assert_eq!(rig.runner_with(fake.clone(), true, stop_at_once()).start(None, None), 1);
+        starts(said(&rig, "error"), &["summary failed: "]);
+
+        let rig = Rig::new();
+        *lock(&fake.on_summary) = Some(Box::new(|| panic!("summary broke")));
+        assert_eq!(rig.runner_with(fake, true, stop_at_once()).start(None, None), 1);
+        starts(said(&rig, "error"), &["panic: summary broke; the audio is kept"]);
+
+        let mut rig = Rig::new();
+        rig.setup.audio = 0;
+        assert_eq!(rig.runner_with(Arc::default(), true, stop_at_once()).start(None, None), 1);
+        starts(said(&rig, "error"), &["nothing was recorded"]);
+
+        // Chunk 2 can be transcribed again, chunk 3 has no audio.
+        let rig = Rig::new();
+        let (console, remote) = (rig.console(false, true), Arc::new(Fake::default()) as Arc<dyn Remote>);
+        let report = &mut |level, m: &str| console.report(level, m);
+        assert_eq!(finalize_reporting(&mut crashed(&rig), &options(), &remote, report), 1);
+        starts(said(&rig, "info"), &["transcribing 2 chunk(s) again"]);
+        starts(said(&rig, "error"), &["chunk 3 (0:20) is missing"]);
+
+        let rig = Rig::new();
+        let fake = Fake { merge_reply: Some("?".into()), ..Fake::default() };
+        let (console, remote) = (rig.console(false, true), Arc::new(fake) as Arc<dyn Remote>);
+        let report = &mut |level, m: &str| console.report(level, m);
+        assert_eq!(finalize_reporting(&mut all_done(&rig), &options(), &remote, report), 0);
+        starts(said(&rig, "warning"), &["could not match the speakers by voice", "speaker merge failed"]);
+        starts(said(&rig, "error"), &[]);
+    }
+
+    /// The panic hook is the process's, so this runs in one of its own: this test binary again.
+    #[test]
+    fn only_panics_that_nobody_catches_are_printed() {
+        const CHILD: &str = "WHISPERER_PANIC_HOOK_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            hide_caught_panics();
+            assert_eq!(guarded(|| panic!("caught one")), Err::<(), _>("caught one".into()));
+            assert!(std::thread::spawn(|| panic!("loose one")).join().is_err());
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "meeting::cli::tests::only_panics_that_nobody_catches_are_printed", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let (out, err) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success() && out.contains("1 passed"), "{out}{err}");
+        assert!(err.contains("loose one") && !err.contains("caught one"), "{err}");
     }
 
     #[test]
@@ -2740,7 +3612,9 @@ mod tests {
         let (rc, said) = finalized(&mut m, &options(), &fake);
         assert_eq!(rc, 1);
         assert!(said.contains(&"speaker merge failed; kept per-chunk labels".to_string()), "{said:?}");
-        assert!(said.contains(&"summary failed: HTTP 500 (retry with `whisperer meetings summarize N`)".into()));
+        assert!(
+            said.contains(&format!("summary failed: HTTP 500 (retry with `whisperer meetings summarize {}`)", m.id))
+        );
         assert_eq!(m.speaker(1, 0), Some("Speaker c1-1"));
         assert_eq!(store::load_meta(&m.path).unwrap().summary_status.as_deref(), Some("failed: HTTP 500"));
     }
@@ -2816,7 +3690,7 @@ mod tests {
             assert_eq!(pipe.status().lost, 1);
 
             // The recorder saves the end time and in-memory chunk list before finalize.
-            save_end(&meeting, Instant::now()).unwrap();
+            save_end(&meeting, Instant::now(), &End::default()).unwrap();
             let mut m = rig.only();
             assert_eq!(finalized(&mut m, &options(), &fake).0, 1);
             assert!(lock(&fake.chunks).is_empty());
@@ -3203,6 +4077,120 @@ mod tests {
         assert_eq!((min_chunk_s(600.0), min_chunk_s(900.0)), (180.0, 180.0));
         assert_eq!((min_chunk_s(200.0), min_chunk_s(60.0)), (100.0, 30.0));
         assert_eq!((clock(65.9), clock(5999.0), clock(6000.0)), ("1:05".into(), "99:59".into(), "1:40:00".into()));
+        assert_eq!((clock(-1.0), clock(f64::NAN)), ("0:00".into(), "0:00".into()));
+    }
+
+    #[test]
+    fn a_problem_is_new_until_seen_and_again_after_it_was_gone() {
+        let mut seen = None;
+        let told: Vec<_> = [None, Some("a"), Some("a"), Some("b"), None, Some("b")].map(|p| newly(&mut seen, p)).into();
+        assert_eq!(told, [None, Some("a"), None, Some("b"), None, Some("b")]);
+    }
+
+    #[test]
+    fn a_stall_of_an_hour_takes_19_columns_of_the_bar() {
+        let started = Instant::now();
+        let span = (started, started + Duration::from_secs(3600));
+        let labels = bar_problems(&Status::default(), span, &Health::default(), 0);
+        assert_eq!(labels, ["no mic audio: 3600s", "no app audio: 3600s"]);
+        assert!(labels.iter().all(|l| l.len() == 19));
+        // A clock that seems to go backwards must not end the recording.
+        assert!(
+            status_line(&Status::default(), (span.1, started), &Health::default(), 0).starts_with("recording 0:00")
+        );
+    }
+
+    #[test]
+    fn alerts_tell_of_every_failed_chunk_and_of_each_problem_once() {
+        let started = Instant::now();
+        let mut alerts = RecordingAlerts::new(true, || "iTerm", started);
+        let ok = (0, None);
+        assert!(alerts.of_chunks(ok, ok).is_empty());
+        let failed = |n| (n, Some("I/O error: disk full"));
+        let told = ["chunk error: I/O error: disk full"];
+        assert_eq!(alerts.of_chunks(failed(1), ok), told);
+        assert!(alerts.of_chunks(failed(1), ok).is_empty(), "the same one");
+        assert_eq!(alerts.of_chunks(failed(2), ok), told, "another chunk, in the same words");
+        // The chunker's own aren't hidden by an old one of the pipeline.
+        let closed = |n| (n, Some("pipeline is closed"));
+        assert_eq!(alerts.of_chunks(failed(2), closed(1)), ["chunk error: pipeline is closed"]);
+        assert!(alerts.of_chunks(failed(2), closed(1)).is_empty());
+        assert_eq!(alerts.of_chunks(failed(2), closed(2)), ["chunk error: pipeline is closed"]);
+
+        let bad = Health { deaf: true, callback_errors: 1, callback_error: "odd buffer".into(), ..Health::default() };
+        let more = Health { callback_errors: 2, ..bad.clone() };
+        let looks = [&bad, &more, &Health::default(), &bad].map(|h| alerts.of_health(h, started));
+        assert_eq!(
+            looks,
+            [
+                vec![deaf_advice("iTerm"), "capture error: odd buffer".into()],
+                vec![],
+                vec![],
+                vec![deaf_advice("iTerm")]
+            ]
+        );
+        assert!(alerts.deaf);
+
+        // The status line has the rest.
+        let mut plain = RecordingAlerts::new(false, || "iTerm", started);
+        let bad = Health { mute: true, ..bad };
+        assert_eq!(plain.of_health(&bad, started), [deaf_advice("iTerm")]);
+        assert!(plain.of_chunks(failed(1), closed(1)).is_empty());
+    }
+
+    #[test]
+    fn each_problem_has_its_own_label_in_the_bar() {
+        let started = Instant::now();
+        let at = |s| started + Duration::from_secs(s);
+        let channel = |last, problem: Option<&str>| ChannelHealth {
+            last_buffer: Some(at(last)),
+            problem: problem.map(str::to_owned),
+        };
+        let fine = || Health { mic: channel(60, None), system: channel(60, None), ..Health::default() };
+        let labels = |error: Option<&str>, health: &Health, skew_dropped| {
+            let st = Status { error: error.map(str::to_owned), ..Status::default() };
+            bar_problems(&st, (started, at(60)), health, skew_dropped)
+        };
+        assert_eq!(labels(Some("disk full"), &fine(), 0), ["chunk error"]);
+        assert!(labels(Some(""), &fine(), 0).is_empty());
+        assert_eq!(labels(None, &fine(), 24_000), ["1.5s audio dropped"]);
+        let late = format!("{UNRESPONSIVE} (microphone)");
+        for (health, expected) in [
+            (fine(), None),
+            (Health { mic: channel(51, Some("in use")), ..fine() }, None), // 9 s: not yet, and it can wait
+            (Health { mic: channel(50, Some("in use")), ..fine() }, Some("no mic audio: 10s")),
+            (Health { system: channel(48, None), ..fine() }, Some("no app audio: 12s")),
+            (Health { system: ChannelHealth::default(), ..fine() }, Some("no app audio: 60s")), // since the start
+            (Health { mic: channel(60, Some(&late)), ..fine() }, Some("mic unresponsive")),
+            (Health { system: channel(60, Some(UNRESPONSIVE)), ..fine() }, Some("app unresponsive")),
+            (Health { system: channel(50, Some(UNRESPONSIVE)), ..fine() }, Some("no app audio: 10s")),
+            (Health { deaf: true, ..fine() }, Some("apps silent")),
+            (Health { mute: true, ..fine() }, Some("mic muted?")),
+            (Health { callback_errors: 1, ..fine() }, Some("1 capture error")),
+            (Health { callback_errors: 2, ..fine() }, Some("2 capture errors")),
+        ] {
+            assert_eq!(labels(None, &health, 0), Vec::from_iter(expected), "{health:?}");
+        }
+        let all = Health {
+            mic: channel(40, None),
+            system: channel(60, Some(UNRESPONSIVE)),
+            deaf: true,
+            mute: true,
+            callback_errors: 3,
+            ..Health::default()
+        };
+        assert_eq!(
+            labels(Some("disk full"), &all, 16_000),
+            [
+                "chunk error",
+                "no mic audio: 20s",
+                "app unresponsive",
+                "apps silent",
+                "mic muted?",
+                "3 capture errors",
+                "1.0s audio dropped",
+            ]
+        );
     }
 
     #[test]
@@ -3216,15 +4204,52 @@ mod tests {
             error: Some("chunk 4 not saved: disk full".into()),
             ..Default::default()
         };
-        let lossy = Health { callback_errors: 3, callback_error: "odd buffer".into(), ..Health::default() };
-        let line = status_line(65.0, &st, 12.4, &lossy, 32000);
+        let started = Instant::now();
+        let at = |s| started + Duration::from_secs_f64(s);
+        let channel = |last, problem: Option<&str>| ChannelHealth {
+            last_buffer: Some(at(last)),
+            problem: problem.map(str::to_owned),
+        };
+        let lossy = Health {
+            mic: channel(52.6, Some("none is connected")),
+            system: channel(62.0, Some("not shown until it matters")),
+            deaf: true,
+            callback_errors: 3,
+            callback_error: "odd buffer".into(),
+            ..Health::default()
+        };
+        let line = status_line(&st, (started, at(65.0)), &lossy, 32000);
         assert!(!line.contains('\n') && !line.contains('\r'));
         assert!(line.starts_with("recording 1:05 · chunks 1 done, 0 pending, 1 failed, 2 LOST · last 3s ago: \""));
         assert!(line.contains(&format!("\"two lines here {}\" · error: chunk 4", "ä".repeat(45))), "{line}");
         assert!(
-            line.ends_with(" · no audio for 12s · capture errors: 3 (last: odd buffer) · 2.0s of late audio dropped")
+            line.ends_with(
+                " · no mic audio: 12s (none is connected) · \
+                 apps are silent (check Screen & System Audio Recording) · \
+                 capture errors: 3 (last: odd buffer) · 2.0s of late audio dropped"
+            ),
+            "{line}"
         );
-        let fine = status_line(5.0, &Status::default(), 3.0, &Health::default(), 0);
+        let one_sided = Health { mic: channel(65.0, None), ..Health::default() };
+        let line = status_line(&Status::default(), (started, at(65.0)), &one_sided, 0);
+        assert!(line.ends_with("0 pending · no app audio: 65s"), "never any counts from the start: {line}");
+        // Told although both sides still deliver, unlike other problems.
+        let hung = Health {
+            mic: channel(64.9, Some("CoreAudio isn't responding")),
+            system: channel(64.9, Some("no tap")),
+            ..Health::default()
+        };
+        let line = status_line(&Status::default(), (started, at(65.0)), &hung, 0);
+        assert!(line.ends_with("0 pending · mic: CoreAudio isn't responding"), "{line}");
+        let line = status_line(&Status::default(), (started, at(80.0)), &hung, 0);
+        assert!(
+            line.contains(" · no mic audio: 15s (CoreAudio isn't responding) · no app audio: 15s (no tap)"),
+            "{line}"
+        );
+        let muted = Health { mute: true, ..Health::default() };
+        let line = status_line(&Status::default(), (started, at(5.0)), &muted, 0);
+        assert!(line.ends_with("0 pending · mic silent (muted?)"), "{line}");
+        let fine = status_line(&Status::default(), (started, at(5.0)), &Health::default(), 0);
         assert_eq!(fine, "recording 0:05 · chunks 0 done, 0 pending");
     }
 

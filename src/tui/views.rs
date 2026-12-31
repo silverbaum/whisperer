@@ -7,7 +7,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::ui::{bold, cluster_width, clusters, dim, styled, width_of};
+use super::ui::{bold, cluster_width, clusters, cut, dim, styled, width_of};
 use crate::indicator::{SPINNER, level_bar};
 
 const RED: Style = Style::new().fg(Color::Red);
@@ -138,14 +138,28 @@ pub struct MeetingBar {
     pub status: Status,
     pub excerpt: Option<String>,
     pub warning: Option<String>,
+    /// Key hint shown alongside a `Working` label when there is room (e.g. while starting).
+    pub hint: Option<&'static str>,
 }
 
 impl MeetingBar {
     pub fn new() -> Self {
-        MeetingBar { status: Status::new(24), excerpt: None, warning: None }
+        MeetingBar { status: Status::new(24), excerpt: None, warning: None, hint: None }
+    }
+    pub fn starting(&mut self, label: impl Into<String>) {
+        (self.excerpt, self.warning, self.hint) = (None, None, Some("  shift+m cancels"));
+        self.status.working(label, true);
+    }
+    pub fn working(&mut self, label: impl Into<String>, restart: bool) {
+        self.hint = None;
+        self.status.working(label, restart);
+    }
+    pub fn idle(&mut self) {
+        (self.excerpt, self.warning, self.hint) = (None, None, None);
+        self.status.idle();
     }
     pub fn recording(&mut self) {
-        (self.excerpt, self.warning) = (None, None);
+        (self.excerpt, self.warning, self.hint) = (None, None, None);
         self.status.recording();
     }
 
@@ -155,7 +169,14 @@ impl MeetingBar {
         let mut spans = match &self.status.mode {
             Mode::Idle => return None,
             Mode::Working(label) => {
-                return Some(Line::from(vec![spinner(t), Span::raw(format!(" {label} ")), styled(clock(t), dim())]));
+                let mut spans = vec![spinner(t), Span::raw(format!(" {label} ")), styled(clock(t), dim())];
+                if let Some(hint) = self.hint {
+                    let used: usize = spans.iter().map(Span::width).sum();
+                    if used + hint.width() <= width {
+                        spans.push(styled(hint, dim()));
+                    }
+                }
+                return Some(Line::from(spans));
             }
             Mode::Recording => vec![dot(t), Span::raw(format!(" meeting {} ", clock(t)))],
         };
@@ -169,17 +190,15 @@ impl MeetingBar {
         let (text, style) = match (&self.warning, &self.excerpt) {
             (Some(w), _) if !w.is_empty() => (w.as_str(), Style::new().fg(Color::Yellow)),
             (_, Some(e)) if !e.is_empty() => (e.as_str(), Style::new()),
-            _ => ("transcript follows in minutes · FaceTime: only your side", dim()),
+            _ => ("transcript follows in minutes", dim()),
         };
         let room = width.saturating_sub(used);
-        // Half of the hint says nothing.
-        let text = match quiet {
-            true => {
-                [text, "FaceTime: only your side"].into_iter().find(|t| t.width() <= room).unwrap_or("").to_string()
-            }
-            false => tail(text, room),
-        };
-        spans.push(styled(text, style));
+        let warned = self.warning.as_deref().is_some_and(|w| !w.is_empty());
+        match (warned, quiet) {
+            (true, _) => spans.extend(cut(&Line::from(styled(text, style)), room)),
+            (_, true) if text.width() > room => {} // half of the hint says nothing
+            _ => spans.push(styled(tail(text, room), style)),
+        }
         spans.push(styled(keys, dim()));
         Some(Line::from(spans))
     }
@@ -251,16 +270,44 @@ mod tests {
         assert!(bar.line(80).is_none());
         bar.recording();
         assert!(bar.line(140).unwrap().to_string().contains("transcript follows in minutes"));
-        assert!(
-            bar.line(110).unwrap().to_string().ends_with("FaceTime: only your side  shift+m stops · shift+x discards")
-        );
         assert!(bar.line(80).unwrap().to_string().ends_with("│   shift+m stops · shift+x discards"));
         bar.excerpt = Some("we agreed on Friday".into());
         assert!(bar.line(80).unwrap().to_string().ends_with("we agreed on Friday  shift+m stops"));
-        bar.warning = Some("the microphone is silent".into());
-        assert!(bar.line(80).unwrap().to_string().contains("microphone is silent"));
-        assert!(bar.line(60).unwrap().width() <= 60);
-        bar.status.working("writing…", true);
+        // The labels of `bar_problems` in meeting/cli.rs.
+        for label in [
+            "no mic audio: 3600s",
+            "no app audio: 3600s",
+            "mic unresponsive",
+            "app unresponsive",
+            "apps silent",
+            "mic muted?",
+            "chunk error",
+            "1 capture error",
+            "3 capture errors",
+            "2.0s audio dropped",
+        ] {
+            bar.warning = Some(label.into());
+            // After an hour the clock takes two of the 80 columns.
+            let line = bar.line(78).unwrap().to_string();
+            assert!(line.ends_with(&format!(" {label}  shift+m stops")), "{line}");
+            // With another problem after it, the first is still whole.
+            bar.warning = Some(format!("{label} · 12.5s audio dropped"));
+            let line = bar.line(78).unwrap().to_string();
+            assert!(line.contains(label) && line.ends_with("…  shift+m stops"), "{line}");
+            assert!(!line.contains("Friday"), "{line}");
+            assert!(bar.line(78).unwrap().width() <= 78);
+        }
+        // Narrower, the warning is cut from its end and the key stays.
+        bar.warning = Some("no mic audio: 3600s · apps silent".into());
+        let line = bar.line(70).unwrap();
+        assert!(line.width() <= 70 && line.to_string().contains(" no mic"), "{line}");
+        assert!(line.to_string().ends_with("…  shift+m stops"), "{line}");
+        let line = bar.line(60).unwrap();
+        assert!(line.width() <= 60 && line.to_string().ends_with("shift+m stops"), "{line}");
+        bar.starting("starting the meeting recorder…");
+        assert!(bar.line(80).unwrap().to_string().ends_with("00:00  shift+m cancels"));
+        assert!(bar.line(40).unwrap().width() <= 40);
+        bar.working("writing…", true);
         assert!(bar.line(80).unwrap().to_string().ends_with(" writing… 00:00"));
     }
 }

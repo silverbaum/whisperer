@@ -12,11 +12,27 @@ use super::ui::{
 };
 use super::widgets::{Button, Switch, TextInput};
 use super::{Cx, Message, Outcome, Pick, Screen};
-use crate::config::{DEFAULT_MEETING_SUMMARY_MODEL, Value};
+use crate::config::{DEFAULT_MEETING_MODEL, DEFAULT_MEETING_SUMMARY_MODEL, Value};
 
 const CLEANUP: &str = "meeting_cleanup";
-const MODELS: [&str; 2] = ["meeting_cleanup_model", "meeting_summary_model"];
-const PICKS: [Pick; 2] = [Pick::MeetingCleanup, Pick::MeetingSummary];
+
+struct ModelSetting {
+    key: &'static str,
+    pick: Pick,
+    /// None: the cleanup model of dictation.
+    default: Option<&'static str>,
+}
+
+const MODELS: [ModelSetting; 3] = [
+    ModelSetting { key: "meeting_model", pick: Pick::MeetingTranscription, default: Some(DEFAULT_MEETING_MODEL) },
+    ModelSetting { key: "meeting_cleanup_model", pick: Pick::MeetingCleanup, default: None },
+    ModelSetting {
+        key: "meeting_summary_model",
+        pick: Pick::MeetingSummary,
+        default: Some(DEFAULT_MEETING_SUMMARY_MODEL),
+    },
+];
+
 const INSTRUCTIONS: &str = "meeting_summary_instructions";
 const HELP: &str = "To name speakers: h, open a meeting, then s.\nChanges apply from the next meeting.";
 
@@ -32,7 +48,7 @@ enum Id {
 
 struct Widgets {
     cleanup: Switch,
-    buttons: [Button; 2],
+    buttons: [Button; 3],
     instructions: TextInput,
     cancel: Button,
     save: Button,
@@ -42,11 +58,12 @@ impl Widgets {
     fn rows(&mut self) -> Vec<Row<'_, Id>> {
         let cancel = widget_cell(Constraint::Length(self.cancel.width()), Id::Cancel, &mut self.cancel);
         let save = widget_cell(Constraint::Length(self.save.width()), Id::Save, &mut self.save);
-        let [cleanup_model, summary_model] = &mut self.buttons;
+        let [stt_model, cleanup_model, summary_model] = &mut self.buttons;
         vec![
+            field("Transcription model", Id::Model(0), stt_model),
             field("Clean up transcript", Id::Cleanup, &mut self.cleanup),
-            field("Cleanup model", Id::Model(0), cleanup_model),
-            field("Summary model", Id::Model(1), summary_model),
+            field("Cleanup model", Id::Model(1), cleanup_model),
+            field("Summary model", Id::Model(2), summary_model),
             field("Summary instructions", Id::Instructions, &mut self.instructions),
             text(Text::styled(HELP, dim())).gap(1),
             row(vec![cancel, save]).right().gap(1),
@@ -59,9 +76,9 @@ pub struct MeetingSettingsScreen {
     w: Widgets,
     /// What was in effect when this was opened.
     cleanup: bool,
-    old_models: [Option<String>; 2],
+    old_models: [Option<String>; 3],
     instructions: Option<String>,
-    models: [Option<String>; 2],
+    models: [Option<String>; 3],
 }
 
 impl MeetingSettingsScreen {
@@ -77,9 +94,8 @@ impl MeetingSettingsScreen {
                 None
             })
         };
-        let mut models = MODELS.map(&mut read);
         // The default is no setting of its own.
-        models[1] = models[1].take().filter(|m| m != DEFAULT_MEETING_SUMMARY_MODEL);
+        let models = MODELS.map(|m| read(m.key).filter(|model| Some(model.as_str()) != m.default));
         let instructions = read(INSTRUCTIONS);
         if let Some(e) = problem {
             cx.mailbox.send(Message::Notify(Toast::new(Severity::Error, e.0, 10.0)));
@@ -95,14 +111,14 @@ impl MeetingSettingsScreen {
             save: Button::primary("Save"),
         };
         let old_models = models.clone();
-        MeetingSettingsScreen { form: Form::new(Id::Cleanup), w, cleanup, old_models, instructions, models }
+        MeetingSettingsScreen { form: Form::new(Id::Model(0)), w, cleanup, old_models, instructions, models }
     }
 
     /// What each model falls back to when it has no setting of its own.
     fn follow(i: usize, cx: &Cx) -> String {
-        match i {
-            0 => format!("same as dictation ({})", cx.settings().cleanup_model),
-            _ => format!("default ({DEFAULT_MEETING_SUMMARY_MODEL})"),
+        match MODELS[i].default {
+            Some(model) => format!("default ({model})"),
+            None => format!("same as dictation ({})", cx.settings().cleanup_model),
         }
     }
 
@@ -117,7 +133,7 @@ impl MeetingSettingsScreen {
         if let Some(first) = follow.get_mut(..1) {
             first.make_ascii_uppercase();
         }
-        let picker = ModelPicker::new(cx, PICKS[i], self.models[i].as_deref(), Some(follow));
+        let picker = ModelPicker::new(cx, MODELS[i].pick, self.models[i].as_deref(), Some(follow));
         cx.push(picker);
     }
 
@@ -126,9 +142,9 @@ impl MeetingSettingsScreen {
         if self.w.cleanup.on != self.cleanup {
             changes.push((CLEANUP, Some(Value::Bool(self.w.cleanup.on))));
         }
-        for ((key, new), old) in MODELS.into_iter().zip(&self.models).zip(&self.old_models) {
+        for ((setting, new), old) in MODELS.iter().zip(&self.models).zip(&self.old_models) {
             if new != old {
-                changes.push((key, new.clone().map(Value::Str)));
+                changes.push((setting.key, new.clone().map(Value::Str)));
             }
         }
         let instructions = typed(&self.w.instructions, self.instructions.as_deref());
@@ -173,7 +189,7 @@ impl Screen for MeetingSettingsScreen {
 
     fn outcome(&mut self, outcome: &Outcome, _cx: &mut Cx) {
         let Outcome::Model(pick, model) = outcome else { return };
-        if let Some(i) = PICKS.iter().position(|p| p == pick) {
+        if let Some(i) = MODELS.iter().position(|m| m.pick == *pick) {
             self.models[i].clone_from(model);
         }
     }
@@ -205,11 +221,13 @@ mod tests {
     #[test]
     fn only_changed_keys_are_saved() {
         let mut rig = open(|_| {});
+        rig.sees(&format!("default ({DEFAULT_MEETING_MODEL})"));
         rig.sees("● on");
         rig.sees("same as dictation (chat/model)");
         rig.sees("default (anthropic/claude-sonnet-5.6)");
-        rig.press(&["space", "ctrl+s"]);
+        rig.press(&["tab", "space", "ctrl+s"]);
         assert_eq!(rig.saved("meeting_cleanup").unwrap(), "false");
+        assert_eq!(rig.saved("meeting_model"), None);
         assert_eq!(rig.saved("meeting_summary_model"), None);
         rig.sees("Meeting settings saved");
         rig.sees("Changes are saved to config.toml."); // back on Settings
@@ -218,12 +236,38 @@ mod tests {
     #[test]
     fn nothing_changed_just_closes() {
         let mut rig = open(|c| {
+            c.set_value("meeting_model", Some(&Value::Str(DEFAULT_MEETING_MODEL.into()))).unwrap();
             c.set_value("meeting_summary_model", Some(&Value::Str(DEFAULT_MEETING_SUMMARY_MODEL.into()))).unwrap();
             c.set_value(INSTRUCTIONS, Some(&Value::Str("lyhyesti ".into()))).unwrap();
         });
         rig.press(&["ctrl+s"]);
         rig.sees_not("Meeting settings");
         assert_eq!(rig.saved(INSTRUCTIONS).unwrap(), "\"lyhyesti \"");
+    }
+
+    #[test]
+    fn transcription_model_can_be_picked_and_reset_to_default() {
+        let mut rig = open(|_| {});
+        rig.press(&["enter"]);
+        rig.wait_for("in use");
+        rig.sees("Choose the meeting transcription model");
+        rig.sees("meetings need a diarizing model");
+        rig.sees(&format!("● Default ({DEFAULT_MEETING_MODEL})"));
+        rig.type_text("hydrogen");
+        rig.press(&["enter"]);
+        rig.sees(HYDROGEN);
+        rig.press(&["ctrl+s"]);
+        assert_eq!(rig.saved("meeting_model").unwrap(), format!("\"{HYDROGEN}\""));
+
+        // Re-open and reset back to default.
+        rig.click("cleanup and summary");
+        rig.sees(HYDROGEN);
+        rig.press(&["enter"]);
+        rig.wait_for("in use");
+        rig.press(&["up", "up", "up", "enter"]);
+        rig.sees(&format!("default ({DEFAULT_MEETING_MODEL})"));
+        rig.press(&["ctrl+s"]);
+        assert_eq!(rig.saved("meeting_model"), None);
     }
 
     #[test]
@@ -250,7 +294,7 @@ mod tests {
     #[test]
     fn the_cleanup_model_can_follow_dictation_again() {
         let mut rig = open(|c| c.set_value("meeting_cleanup_model", Some(&Value::Str(HYDROGEN.into()))).unwrap());
-        rig.press(&["tab", "enter"]);
+        rig.press(&["tab", "tab", "enter"]);
         rig.wait_for("in use");
         rig.sees("Choose the cleanup model");
         rig.sees("Same as dictation (chat/model)");

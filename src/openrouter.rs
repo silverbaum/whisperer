@@ -449,7 +449,7 @@ impl Api {
         Some(format!(
             "warning: {base} has no zero-data-retention endpoint (data_policy = zdr), so the summary \
              will probably fail; pick another meeting_summary_model or relax data_policy \
-             (the transcript is kept either way, and `whisperer meetings summarize N` retries)"
+             (the transcript is kept either way, and `whisperer meetings summarize latest` retries)"
         ))
     }
 

@@ -65,6 +65,8 @@ impl MeetingControl for Arc<FakeMeeting> {
 
 type OnCheckKey = Box<dyn FnOnce(&str) -> KeyCheck + Send>;
 type OnCheckUpdate = Box<dyn FnOnce() -> Result<Check, UpdateError> + Send>;
+/// Gets the meeting's id. Runs once, in place of the canned result, and may block or panic.
+type OnMeetingJob = Box<dyn FnOnce(&str) -> (bool, String) + Send>;
 
 /// Everything is granted and works unless a test changes a field.
 pub struct FakeSystem {
@@ -87,7 +89,11 @@ pub struct FakeSystem {
     pub installed: Mutex<Result<String, UpdateError>>,
     pub meeting: Arc<FakeMeeting>,
     pub summary: Mutex<(bool, String)>,
+    pub on_summarize: Mutex<Option<OnMeetingJob>>,
     pub summarized: Mutex<Vec<String>>,
+    pub finalize_result: Mutex<(bool, String)>,
+    pub on_finalize: Mutex<Option<OnMeetingJob>>,
+    pub finalized: Mutex<Vec<String>>,
 }
 
 pub fn input_device(name: &str, is_default: bool) -> InputDevice {
@@ -131,7 +137,11 @@ impl Default for FakeSystem {
                 on_event: Mutex::default(),
             }),
             summary: Mutex::new((true, String::new())),
+            on_summarize: Mutex::default(),
             summarized: Mutex::default(),
+            finalize_result: Mutex::new((true, String::new())),
+            on_finalize: Mutex::default(),
+            finalized: Mutex::default(),
         }
     }
 }
@@ -194,7 +204,19 @@ impl System for FakeSystem {
     }
     fn summarize(&self, meeting_id: &str) -> (bool, String) {
         lock(&self.summarized).push(meeting_id.into());
+        let hook = lock(&self.on_summarize).take();
+        if let Some(f) = hook {
+            return f(meeting_id);
+        }
         lock(&self.summary).clone()
+    }
+    fn finalize(&self, meeting_id: &str) -> (bool, String) {
+        lock(&self.finalized).push(meeting_id.into());
+        let hook = lock(&self.on_finalize).take();
+        if let Some(f) = hook {
+            return f(meeting_id);
+        }
+        lock(&self.finalize_result).clone()
     }
 }
 

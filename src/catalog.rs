@@ -71,9 +71,10 @@ impl Kind {
     }
 }
 
-const STT: [(&str, &str); 4] = [
+const STT: [(&str, &str); 5] = [
     ("microsoft/mai-transcribe-2.5", "fast · masks profanity"),
     ("elevenlabs/scribe-v3", "accurate backup for MAI"),
+    ("cohere/transcribe-2-nano", "English only · fast and cheap"),
     ("mistralai/voxtral-small-transcribe-3-1", "weak on mixed EN/FI"),
     ("nvidia/parakeet-tdt-0.6b-v3", "dirt cheap · weak Finnish"),
 ];

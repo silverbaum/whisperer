@@ -31,7 +31,12 @@ pub struct Status {
     pub excerpt: Option<String>,
     /// Chunks that could not even be saved (their audio is gone).
     pub lost: usize,
+    /// Why the last of them couldn't.
+    pub lost_error: Option<String>,
+    /// The latest failure to save anything, whether or not it was made good since.
     pub error: Option<String>,
+    /// How many there have been: a higher count is a new failure, also with the same text.
+    pub errors: u64,
     pub keyterms_refused: bool,
 }
 
@@ -62,7 +67,18 @@ struct State {
     excerpt: Option<String>,
     last_done: Option<Instant>,
     lost: usize,
+    lost_error: Option<String>,
     error: Option<String>,
+    errors: u64,
+    /// Why the open chunk can't be saved, while that is so.
+    checkpoint_error: Option<String>,
+}
+
+impl State {
+    fn fail(&mut self, error: String) {
+        self.errors += 1;
+        self.error = Some(error);
+    }
 }
 
 struct Shared {
@@ -93,7 +109,7 @@ impl Shared {
                 Ok(Err(e)) => format!("I/O error: {e}"),
                 Err(panic) => format!("panic: {panic}"),
             };
-            lock(&self.state).error = Some(error);
+            lock(&self.state).fail(error);
         }
     }
 
@@ -197,7 +213,10 @@ impl Pipeline {
             excerpt: None,
             last_done: None,
             lost: 0,
+            lost_error: None,
             error: None,
+            errors: 0,
+            checkpoint_error: None,
         };
         let shared = Arc::new(Shared {
             meeting,
@@ -213,7 +232,7 @@ impl Pipeline {
         match spawned {
             Ok(handle) => Pipeline { shared, queue: Mutex::new(Some(sender)), worker: Mutex::new(Some(handle)) },
             Err(e) => {
-                lock(&shared.state).error = Some(format!("could not start the transcription thread: {e}"));
+                lock(&shared.state).fail(format!("could not start the transcription thread: {e}"));
                 Pipeline { shared, queue: Mutex::new(None), worker: Mutex::new(None) }
             }
         }
@@ -240,7 +259,9 @@ impl Pipeline {
             Err(e) => {
                 let mut state = lock(&self.shared.state);
                 state.lost += 1;
-                state.error = Some(format!("chunk {} not saved: {e}", chunk.index));
+                let error = format!("chunk {} not saved: {e}", chunk.index);
+                state.lost_error = Some(error.clone());
+                state.fail(error);
             }
         }
         Ok(())
@@ -256,9 +277,14 @@ impl Pipeline {
             }
             store::save_chunk(&self.shared.meeting, &chunk, ChunkStatus::Open)
         };
-        if let Err(e) = saved {
-            // Nothing is lost yet: the audio is still in memory.
-            lock(&self.shared.state).error = Some(format!("chunk {} not saved yet: {e}", chunk.index));
+        // Nothing is lost yet: the audio is still in memory. Trying again and again is one failure.
+        let error = saved.err().map(|e| format!("chunk {} not saved yet: {e}", chunk.index));
+        let mut state = lock(&self.shared.state);
+        if state.checkpoint_error != error {
+            state.checkpoint_error = error.clone();
+            if let Some(error) = error {
+                state.fail(error);
+            }
         }
     }
 
@@ -300,7 +326,9 @@ impl Pipeline {
             last_age_s: state.last_done.map(|t| t.elapsed().as_secs_f64()),
             excerpt: state.excerpt.clone(),
             lost: state.lost,
+            lost_error: state.lost_error.clone(),
             error: state.error.clone(),
+            errors: state.errors,
             keyterms_refused: state.keyterms_refused,
         }
     }
@@ -554,6 +582,29 @@ mod tests {
     }
 
     #[test]
+    fn the_same_failure_with_another_chunk_is_counted_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let meeting = shared(&dir);
+        let folder = lock(&meeting).path.clone();
+        let p = Pipeline::new(meeting, says(vec![]), request());
+        fs::remove_dir_all(folder).unwrap(); // nothing can be recorded in it
+        let failed = |index| {
+            p.retry(index);
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while p.status().errors < index as u64 && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            p.status()
+        };
+        let (first, second) = (failed(1), failed(2));
+        p.join();
+        assert!(first.error.as_deref().is_some_and(|e| e.starts_with("I/O error: ")), "{first:?}");
+        assert_eq!(first.error, second.error);
+        assert_eq!((first.errors, second.errors), (1, 2));
+        assert_eq!((second.lost, second.lost_error), (0, None), "no audio is lost");
+    }
+
+    #[test]
     fn a_transcription_is_kept_when_meta_json_cannot_be_written() {
         let dir = tempfile::tempdir().unwrap();
         let meeting = shared(&dir);
@@ -654,13 +705,20 @@ mod tests {
         fs::create_dir_all(path.join("meta.json").join("not empty")).unwrap();
         assert_eq!(p.submit(chunk(1, 0.0)), Ok(())); // never fails
         let s = p.status();
-        assert_eq!(s.lost, 1);
-        assert!(s.error.is_some_and(|e| e.starts_with("chunk 1 not saved:")));
+        assert_eq!((s.lost, s.errors), (1, 1));
+        assert!(s.error.as_deref().is_some_and(|e| e.starts_with("chunk 1 not saved:")));
+        assert_eq!(s.lost_error, s.error);
+        p.checkpoint(chunk(2, 1.0));
+        let later = p.status();
+        assert!(later.error.is_some_and(|e| e.starts_with("chunk 2 not saved yet:")));
+        assert_eq!((later.errors, &later.lost_error), (2, &s.lost_error), "still why chunk 1 is lost");
         fs::remove_dir_all(path.join("meta.json")).unwrap();
         store::save_meta(&lock(&meeting)).unwrap();
         p.submit(chunk(2, 1.0)).unwrap();
         p.join();
         assert_eq!(reload(&meeting).chunks[0].status, ChunkStatus::Done);
+        let end = p.status();
+        assert_eq!((end.lost, end.lost_error), (1, s.lost_error), "known until the end");
     }
 
     #[test]
@@ -694,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_checkpoint_only_reports() {
+    fn a_failed_checkpoint_only_reports_and_once_until_one_works() {
         let dir = tempfile::tempdir().unwrap();
         let meeting = shared(&dir);
         let path = lock(&meeting).path.clone();
@@ -702,9 +760,19 @@ mod tests {
         fs::remove_file(path.join("meta.json")).unwrap();
         fs::create_dir_all(path.join("meta.json").join("not empty")).unwrap();
         p.checkpoint(chunk(1, 0.0));
+        p.checkpoint(chunk(1, 0.0));
         let s = p.status();
+        assert!(s.error.as_deref().is_some_and(|e| e.starts_with("chunk 1 not saved yet:")));
+        assert_eq!((s.errors, s.lost, &s.lost_error), (1, 0, &None));
+
+        fs::remove_dir_all(path.join("meta.json")).unwrap();
+        p.checkpoint(chunk(1, 0.0));
+        assert_eq!(p.status().errors, 1);
+        fs::remove_file(path.join("meta.json")).unwrap();
+        fs::create_dir_all(path.join("meta.json").join("not empty")).unwrap();
+        p.checkpoint(chunk(1, 0.0));
         p.join();
-        assert!(s.error.is_some_and(|e| e.starts_with("chunk 1 not saved yet:")) && s.lost == 0);
+        assert_eq!((p.status().errors, p.status().error), (2, s.error), "failing again is new");
     }
 
     #[test]

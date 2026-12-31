@@ -15,6 +15,7 @@ pub mod session;
 pub mod speakers;
 pub mod store;
 pub mod summary;
+pub mod tap;
 pub mod voices;
 
 use std::collections::BTreeMap;

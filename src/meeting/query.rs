@@ -14,7 +14,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use regex::Regex;
 use serde::Serialize;
 
-use super::store::{self, ChunkStatus, Meeting};
+use super::store::{self, ChunkStatus, Meeting, StepStatus};
 use crate::config::Paths;
 use crate::util::plural;
 
@@ -28,13 +28,59 @@ impl std::fmt::Display for QueryError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MeetingState {
+    Recording,
+    /// Recorded, and being transcribed, cleaned or summarized.
+    Processing,
+    Done,
+    /// The recording ended without being finished, e.g. in a crash.
+    Incomplete,
+}
+
+impl MeetingState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MeetingState::Recording => "recording",
+            MeetingState::Processing => "processing",
+            MeetingState::Done => "done",
+            MeetingState::Incomplete => "incomplete",
+        }
+    }
+}
+
+/// The `whisperer meetings` action that fixes a meeting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FixAction {
+    Finalize,
+    Summarize,
+}
+
+impl FixAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FixAction::Finalize => "finalize",
+            FixAction::Summarize => "summarize",
+        }
+    }
+}
+
+/// What is unfinished about a meeting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attention {
+    pub note: String,
+    /// None: nothing to do, or nothing yet.
+    pub action: Option<FixAction>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MeetingRow {
     pub id: String,
     pub title: Option<String>,
     pub started: String,
     pub ended: Option<String>,
-    pub state: String,
+    pub state: MeetingState,
     pub duration_s: f64,
     pub summary_status: Option<String>,
     pub updated: Option<String>,
@@ -66,7 +112,7 @@ pub struct Notes {
     pub id: String,
     pub title: Option<String>,
     pub started: String,
-    pub state: String,
+    pub state: MeetingState,
     pub summary_status: Option<String>,
     pub updated: Option<String>,
     pub summary: Option<String>,
@@ -125,19 +171,17 @@ fn resolve_id_in<'a>(found: &'a [Meeting], spec: &str) -> Result<&'a Meeting, Qu
     }
 }
 
-fn state_with_busy(m: &Meeting, busy: bool) -> &'static str {
+fn state_with_busy(m: &Meeting, busy: bool) -> MeetingState {
     let ended = m.ended.as_deref().is_some_and(|s| !s.is_empty());
-    if busy {
-        if ended { "processing" } else { "recording" }
-    } else if ended {
-        "done"
-    } else {
-        "incomplete"
+    match (busy, ended) {
+        (true, false) => MeetingState::Recording,
+        (true, true) => MeetingState::Processing,
+        (false, true) => MeetingState::Done,
+        (false, false) => MeetingState::Incomplete,
     }
 }
 
-/// recording / processing / done / incomplete
-pub fn state(m: &Meeting) -> &'static str {
+pub fn state(m: &Meeting) -> MeetingState {
     state_with_busy(m, store::busy(m))
 }
 
@@ -161,30 +205,26 @@ pub fn length_s(m: &Meeting) -> f64 {
     m.chunks.iter().map(|c| c.offset_s + c.duration_s).reduce(f64::max).unwrap_or(0.0)
 }
 
-fn attention_with_busy(m: &Meeting, busy: bool) -> Option<(String, Option<&'static str>)> {
-    let now = state_with_busy(m, busy);
-    if now == "recording" || now == "processing" {
-        return Some((now.into(), None));
-    }
-    if now == "incomplete" {
-        return Some(("unfinished".into(), Some("finalize")));
+fn attention_with_busy(m: &Meeting, busy: bool) -> Option<Attention> {
+    let some = |note: &str, action| Some(Attention { note: note.into(), action });
+    match state_with_busy(m, busy) {
+        now @ (MeetingState::Recording | MeetingState::Processing) => return some(now.as_str(), None),
+        MeetingState::Incomplete => return some("unfinished", Some(FixAction::Finalize)),
+        MeetingState::Done => {}
     }
     let missing = m.chunks.iter().filter(|c| c.status != ChunkStatus::Done).count();
     if missing > 0 {
-        return Some((format!("{missing} part{} not transcribed", plural(missing)), Some("finalize")));
+        return some(&format!("{missing} part{} not transcribed", plural(missing)), Some(FixAction::Finalize));
     }
-    let summary_status = m.summary_status.as_deref().unwrap_or("");
-    if summary_status.starts_with("failed: no speech") {
-        return Some(("no speech".into(), None));
+    match m.summary_state() {
+        StepStatus::Failed(why) if why.starts_with("no speech") => some("no speech", None),
+        StepStatus::Failed(_) => some("no summary", Some(FixAction::Summarize)),
+        _ => None,
     }
-    if summary_status.starts_with("failed") {
-        return Some(("no summary".into(), Some("summarize")));
-    }
-    None
 }
 
-/// What is unfinished about a meeting and the `whisperer meetings` action that fixes it.
-pub fn attention(m: &Meeting) -> Option<(String, Option<&'static str>)> {
+/// What is unfinished about a meeting and how to fix it; None if nothing is.
+pub fn attention(m: &Meeting) -> Option<Attention> {
     attention_with_busy(m, store::busy(m))
 }
 
@@ -284,7 +324,7 @@ fn meetings_in(
             title: m.title.clone(),
             started: m.started.clone(),
             ended: m.ended.clone(),
-            state: state_with_busy(m, is_busy(m)).to_string(),
+            state: state_with_busy(m, is_busy(m)),
             duration_s: m.duration_s,
             summary_status: m.summary_status.clone(),
             updated: meeting_updated(m),
@@ -458,7 +498,7 @@ fn transcript_in(
         QueryError(format!(
             "meeting {} has no transcript (state: {}, summary_status: {status})",
             m.id,
-            state_with_busy(m, is_busy(m)),
+            state_with_busy(m, is_busy(m)).as_str(),
         ))
     })?;
     Ok(transcript_of(m, &text, start_s, end_s, speaker))
@@ -513,14 +553,14 @@ fn notes_of(m: &Meeting, busy: bool) -> Notes {
         id: m.id.clone(),
         title: m.title.clone(),
         started: m.started.clone(),
-        state: state_with_busy(m, busy).to_string(),
+        state: state_with_busy(m, busy),
         summary_status: m.summary_status.clone(),
         updated: meeting_updated(m),
         summary: None,
         action_items: vec![],
         transcript_available: readable(&m.transcript_path()),
     };
-    if m.summary_status.as_deref() != Some("ok") {
+    if m.summary_state() != StepStatus::Ok {
         return base;
     }
     let Ok(text) = read_lossy(&m.summary_path()) else {
@@ -890,6 +930,18 @@ Second line.
 - [x] Email the team
 ";
 
+    fn needs(note: &str, action: Option<FixAction>) -> Option<Attention> {
+        Some(Attention { note: note.into(), action })
+    }
+
+    #[test]
+    fn states_are_serialized_as_they_are_shown() {
+        use MeetingState::{Done, Incomplete, Processing, Recording};
+        for state in [Recording, Processing, Done, Incomplete] {
+            assert_eq!(serde_json::to_value(state).unwrap(), state.as_str());
+        }
+    }
+
     #[test]
     fn meetings_fields_filters_and_limit() {
         let tmp = tempfile::tempdir().unwrap();
@@ -907,7 +959,7 @@ Second line.
 
         let rows = meetings_in(&list, |_| false, None, None, 20).unwrap();
         assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec![b.id.as_str(), a.id.as_str()]);
-        assert_eq!(rows[0].state, "done");
+        assert_eq!(rows[0].state, MeetingState::Done);
         assert!(rows[0].updated.is_none());
         assert!(rows[1].updated.is_some());
 
@@ -965,10 +1017,10 @@ Second line.
             None,
             true,
         );
-        assert_eq!(state_with_busy(&rec, true), "recording");
-        assert_eq!(state_with_busy(&crashed, false), "incomplete");
-        assert_eq!(state_with_busy(&busy_done, true), "processing");
-        assert_eq!(state_with_busy(&done, false), "done");
+        assert_eq!(state_with_busy(&rec, true), MeetingState::Recording);
+        assert_eq!(state_with_busy(&crashed, false), MeetingState::Incomplete);
+        assert_eq!(state_with_busy(&busy_done, true), MeetingState::Processing);
+        assert_eq!(state_with_busy(&done, false), MeetingState::Done);
 
         let list = [rec.clone(), crashed.clone()];
         assert_eq!(resolve_id_in(&list, &crashed.id).unwrap().id, crashed.id);
@@ -1147,7 +1199,7 @@ Second line.
         assert_eq!(out.summary.as_deref(), Some("First line.\nSecond line."));
         assert_eq!(out.action_items, vec!["Book the parking — Speaker 1 (00:12)", "Email the team"]);
         assert!(out.updated.is_some());
-        assert_eq!(out.state, "done");
+        assert_eq!(out.state, MeetingState::Done);
         assert!(!out.transcript_available);
 
         // "None recorded." filtered out.
@@ -1476,22 +1528,22 @@ Second line.
         ];
         assert_eq!(display_name(&m), "We shipped it.");
         assert_eq!(length_s(&m), 42.0);
-        assert_eq!(attention_with_busy(&m, false), Some(("unfinished".into(), Some("finalize"))));
-        assert_eq!(attention_with_busy(&m, true), Some(("recording".into(), None)));
+        assert_eq!(attention_with_busy(&m, false), needs("unfinished", Some(FixAction::Finalize)));
+        assert_eq!(attention_with_busy(&m, true), needs("recording", None));
 
         m.ended = Some("x".into());
-        assert_eq!(attention_with_busy(&m, true), Some(("processing".into(), None)));
-        assert_eq!(attention_with_busy(&m, false), Some(("1 part not transcribed".into(), Some("finalize"))));
+        assert_eq!(attention_with_busy(&m, true), needs("processing", None));
+        assert_eq!(attention_with_busy(&m, false), needs("1 part not transcribed", Some(FixAction::Finalize)));
 
         m.chunks[1].status = ChunkStatus::Pending;
-        assert_eq!(attention_with_busy(&m, false), Some(("2 parts not transcribed".into(), Some("finalize"))));
+        assert_eq!(attention_with_busy(&m, false), needs("2 parts not transcribed", Some(FixAction::Finalize)));
 
         m.chunks[0].status = ChunkStatus::Done;
         m.chunks[1].status = ChunkStatus::Done;
         m.summary_status = Some("failed: no speech".into());
-        assert_eq!(attention_with_busy(&m, false), Some(("no speech".into(), None)));
+        assert_eq!(attention_with_busy(&m, false), needs("no speech", None));
         m.summary_status = Some("failed: HTTP 500".into());
-        assert_eq!(attention_with_busy(&m, false), Some(("no summary".into(), Some("summarize"))));
+        assert_eq!(attention_with_busy(&m, false), needs("no summary", Some(FixAction::Summarize)));
         m.summary_status = Some("ok".into());
         assert_eq!(attention_with_busy(&m, false), None);
 
@@ -1522,11 +1574,11 @@ Second line.
         let lock = store::acquire(&b).unwrap().unwrap();
         let rows = meetings(&cfg.paths, None, None, 20).unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].state, "recording");
-        assert_eq!(rows[1].state, "done");
+        assert_eq!(rows[0].state, MeetingState::Recording);
+        assert_eq!(rows[1].state, MeetingState::Done);
         drop(lock);
-        assert_eq!(state(&b), "incomplete");
-        assert_eq!(attention(&b), Some(("unfinished".into(), Some("finalize"))));
+        assert_eq!(state(&b), MeetingState::Incomplete);
+        assert_eq!(attention(&b), needs("unfinished", Some(FixAction::Finalize)));
 
         let page = transcript(&cfg.paths, &a.id, Some(9.0), Some(60.0), None).unwrap();
         assert_eq!(page.turns.len(), 2);

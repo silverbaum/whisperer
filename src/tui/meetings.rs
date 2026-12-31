@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use chrono::NaiveDateTime;
-use crossterm::event::{KeyEvent, MouseButton, MouseEventKind};
+use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Text};
@@ -18,8 +18,9 @@ use super::views::clock;
 use super::widgets::{List, ScrollText};
 use super::{Cx, Mailbox, Message, Outcome, Screen};
 use crate::config::Paths;
-use crate::meeting::store::{self, Meeting};
-use crate::meeting::{labels, query};
+use crate::meeting::labels;
+use crate::meeting::query::{self, Attention, FixAction};
+use crate::meeting::store::{self, ChunkStatus, Meeting, StepStatus};
 use crate::util::plural;
 
 fn yellow() -> Style {
@@ -31,22 +32,37 @@ fn started(m: &Meeting) -> String {
     m.started.chars().take(16).collect::<String>().replace('T', " ")
 }
 
+/// The meeting's name, or `fallback` if it has none.
+pub(super) fn name_or(m: &Meeting, fallback: &str) -> String {
+    let name = query::display_name(m);
+    if name.is_empty() { fallback.into() } else { name }
+}
+
+/// The key of the button that was clicked, if one was.
+fn clicked(buttons: &[(Rect, &'static str)], mouse: &MouseEvent) -> Option<KeyEvent> {
+    if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+        return None;
+    }
+    let at = Position::new(mouse.column, mouse.row);
+    buttons.iter().find(|(area, _)| area.contains(at)).and_then(|(_, key)| parse_key(key))
+}
+
 fn cost(m: &Meeting) -> String {
     format!("${:.2}", m.cost())
 }
 
 fn cleaned_by(m: &Meeting) -> String {
-    let status = m.cleanup_status.as_deref().unwrap_or("");
+    let status = m.cleanup_state();
     if let Some(model) = m.cleanup_model.as_deref().filter(|c| !c.is_empty()) {
-        let partly = if status.starts_with("partial") { "partly " } else { "" };
-        format!("{partly}cleaned up by {model}")
-    } else if status.starts_with("failed") {
-        "cleanup failed".into()
-    } else if status.is_empty() {
-        "not cleaned up".into()
-    } else {
-        "cleaned up (model not recorded)".into()
+        let partly = if matches!(status, StepStatus::Partial(_)) { "partly " } else { "" };
+        return format!("{partly}cleaned up by {model}");
     }
+    match status {
+        StepStatus::None => "not cleaned up",
+        StepStatus::Ok | StepStatus::Partial(_) => "cleaned up (model not recorded)",
+        StepStatus::Failed(_) => "cleanup failed",
+    }
+    .into()
 }
 
 // ---------------------------------------------------------------- the list
@@ -70,9 +86,8 @@ impl MeetingsScreen {
         let current = self.meetings.get(self.table.selected).map(|m| m.id.clone());
         self.meetings = store::list_meetings(paths);
         let row = |m: &Meeting| {
-            let name = Some(query::display_name(m)).filter(|n| !n.is_empty()).unwrap_or_else(|| "(no name)".into());
-            let mut name = Line::from(name);
-            if let Some((note, _)) = query::attention(m) {
+            let mut name = Line::from(name_or(m, "(no name)"));
+            if let Some(Attention { note, .. }) = query::attention(m) {
                 name.push_span(styled(format!("  {note}"), yellow()));
             }
             vec![started(m).into(), clock(query::length_s(m)).into(), cost(m).into(), name]
@@ -91,7 +106,8 @@ impl MeetingsScreen {
 
     fn details(&self, cx: &mut Cx) {
         if let Some(meeting) = self.meetings.get(self.table.selected) {
-            cx.push(MeetingDetails::new(meeting.clone()));
+            let busy = cx.is_meeting_busy(&meeting.id);
+            cx.push(MeetingDetails::new(meeting.clone(), busy));
         }
     }
 }
@@ -142,11 +158,21 @@ impl Screen for MeetingsScreen {
     }
 }
 
+/// Whether something else is writing to the meeting, which the user is told then. A job of ours
+/// counts from its start: its process takes the meeting's lock only a moment later.
+fn refuse_busy(meeting: &Meeting, cx: &mut Cx) -> bool {
+    let busy = cx.is_meeting_busy(&meeting.id) || store::busy(meeting);
+    if busy {
+        cx.notify(Severity::Warning, "This meeting is still being recorded or written", 4.0);
+    }
+    busy
+}
+
 // ---------------------------------------------------------------- deleting
 
 fn ask_to_delete(meeting: &Meeting, cx: &mut Cx) {
-    if store::busy(meeting) {
-        return cx.notify(Severity::Warning, "This meeting is still being recorded or written", 4.0);
+    if refuse_busy(meeting, cx) {
+        return;
     }
     cx.push(DeleteMeeting { meeting: meeting.clone(), buttons: vec![], deleting: false });
 }
@@ -200,7 +226,7 @@ impl DeleteMeeting {
 impl Screen for DeleteMeeting {
     fn draw(&mut self, c: &mut Canvas, area: Rect, cx: &Cx) {
         let m = &self.meeting;
-        let name = Some(query::display_name(m)).filter(|n| !n.is_empty()).unwrap_or_else(|| "(no name)".into());
+        let name = name_or(m, "(no name)");
         let note =
             if self.deleting { "Deleting…" } else { "Its transcript, summary and audio are deleted for good." };
         let mut text = ScrollText::default();
@@ -225,13 +251,12 @@ impl Screen for DeleteMeeting {
         }
         match input {
             Input::Key(key) => self.key(key, cx),
-            Input::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
-                let at = Position::new(mouse.column, mouse.row);
-                if let Some(key) = self.buttons.iter().find(|(a, _)| a.contains(at)).and_then(|(_, k)| parse_key(k)) {
+            Input::Mouse(mouse) => {
+                if let Some(key) = clicked(&self.buttons, mouse) {
                     self.key(&key, cx);
                 }
             }
-            _ => {}
+            Input::Paste(_) => {}
         }
     }
 
@@ -252,9 +277,81 @@ impl Screen for DeleteMeeting {
     }
 }
 
+// ---------------------------------------------------------------- re-finalizing
+
+/// Whether the meeting already has a finished transcript and summary, so running `finalize` again
+/// would re-run speaker matching, cleanup and summary without any unfinished chunks.
+fn already_finalized(m: &Meeting) -> bool {
+    let ended = m.ended.as_deref().is_some_and(|s| !s.is_empty());
+    ended
+        && m.chunks.iter().all(|c| c.status == ChunkStatus::Done)
+        && m.transcript_path().exists()
+        && m.summary_state() == StepStatus::Ok
+        && m.summary_path().exists()
+        && !matches!(m.cleanup_state(), StepStatus::Failed(_))
+}
+
+/// Asks before re-finalizing a meeting that is already finalized, so an accidental `shift+f`
+/// doesn't spend API tokens re-running speaker matching, cleanup and summary.
+struct ConfirmFinalize {
+    meeting: Meeting,
+    buttons: Vec<(Rect, &'static str)>,
+}
+
+impl ConfirmFinalize {
+    fn key(&mut self, key: &KeyEvent, cx: &mut Cx) {
+        if is_key(key, "esc") || is_key(key, "n") || is_key(key, "q") {
+            cx.close();
+        } else if is_key(key, "F") || is_key(key, "y") {
+            cx.close();
+            if !refuse_busy(&self.meeting, cx) {
+                cx.finalize_meeting(self.meeting.clone());
+            }
+        }
+    }
+}
+
+impl Screen for ConfirmFinalize {
+    fn draw(&mut self, c: &mut Canvas, area: Rect, cx: &Cx) {
+        let m = &self.meeting;
+        let mut text = ScrollText::default();
+        text.set(Text::from(vec![
+            Line::from(styled(name_or(m, "(no name)"), bold())),
+            Line::from(styled(format!("{} · {}", started(m), clock(query::length_s(m))), dim())),
+            Line::default(),
+            Line::from(
+                "Already finalized. Re-finalizing re-runs speaker matching, cleanup and summary (uses API tokens).",
+            ),
+        ]));
+        let width = area.width.min(64);
+        let height = text.height(width.saturating_sub(4)).saturating_add(4).min(area.height);
+        let inside = modal(c, area, width, height, Line::from("Meeting already finalized"));
+        let [body, _, keys] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(1), Constraint::Length(1)]).areas(inside);
+        text.draw(c, body, false);
+        self.buttons = draw_footer(c, keys, &self.bindings(cx));
+    }
+
+    fn input(&mut self, input: &Input, cx: &mut Cx) {
+        match input {
+            Input::Key(key) => self.key(key, cx),
+            Input::Mouse(mouse) => {
+                if let Some(key) = clicked(&self.buttons, mouse) {
+                    self.key(&key, cx);
+                }
+            }
+            Input::Paste(_) => {}
+        }
+    }
+
+    fn bindings(&self, _cx: &Cx) -> Vec<Binding> {
+        vec![Binding { key: "F", shown: "shift+f", what: "Re-finalize" }, binding("esc", "Cancel")]
+    }
+}
+
 // ---------------------------------------------------------------- one meeting
 
-fn keys() -> [Binding; 7] {
+fn keys() -> [Binding; 9] {
     [
         binding("esc", "Close"),
         binding("s", "Name speakers"),
@@ -262,6 +359,8 @@ fn keys() -> [Binding; 7] {
         binding("t", "Open transcript"),
         binding("f", "Show in Finder"),
         binding("y", "Copy summary"),
+        binding("r", "Re-summarize"),
+        Binding { key: "F", shown: "shift+f", what: "Finalize" },
         binding("x", "Delete"),
     ]
 }
@@ -271,11 +370,13 @@ struct MeetingDetails {
     /// summary.md, if there is one to show.
     summary: String,
     body: ScrollText,
+    /// Whether a background finalize/summarize job is currently running for this meeting.
+    busy: bool,
     /// The keys drawn inside the box, for a terminal too narrow to show them all in the footer.
     more_keys: Vec<(Rect, &'static str)>,
 }
 
-fn header(m: &Meeting) -> Vec<Line<'static>> {
+fn header(m: &Meeting, busy: bool) -> Vec<Line<'static>> {
     let mut when = started(m);
     if let Some(ended) = m.ended.as_deref().and_then(|e| e.parse::<NaiveDateTime>().ok()) {
         when += &ended.format("–%H:%M").to_string();
@@ -289,10 +390,9 @@ fn header(m: &Meeting) -> Vec<Line<'static>> {
     };
     let facts = [when, clock(query::length_s(m)), people, cost(m)];
     let facts: Vec<String> = facts.into_iter().filter(|f| !f.is_empty()).collect();
-    let name = Some(query::display_name(m)).filter(|n| !n.is_empty()).unwrap_or_else(|| m.id.clone());
     let models = format!("transcribed by {} · {} · summary by {}", m.model, cleaned_by(m), m.summary_model);
     let mut lines = vec![
-        Line::from(styled(name, bold())),
+        Line::from(styled(name_or(m, &m.id), bold())),
         Line::from(styled(facts.join(" · "), dim())),
         Line::from(styled(models, dim())),
     ];
@@ -303,32 +403,48 @@ fn header(m: &Meeting) -> Vec<Line<'static>> {
         }
         lines.push(line);
     }
-    if let Some((what, action)) = query::attention(m) {
-        let status = m.summary_status.as_deref().unwrap_or("");
-        let reason = if action == Some("summarize") { status.strip_prefix("failed: ").unwrap_or(status) } else { "" };
-        let reason = if reason.is_empty() { String::new() } else { format!(" ({reason})") };
-        lines.push(Line::from(styled(format!("{what}{reason}"), yellow())));
-        if let Some(action) = action {
-            let fix = format!("to fix it, run: whisperer meetings {action} {}", m.id);
-            lines.push(Line::from(styled(fix, yellow())));
-        }
+    if busy {
+        lines.push(Line::from(styled("Processing in background…", Style::new().fg(Color::Cyan))));
+    } else {
+        lines.extend(attention(m).into_iter().map(|line| Line::from(styled(line, yellow()))));
     }
     lines
 }
 
+/// What is wrong with the meeting and how to fix it; empty if nothing is.
+fn attention(m: &Meeting) -> Vec<String> {
+    let Some(Attention { mut note, action }) = query::attention(m) else { return vec![] };
+    let Some(action) = action else { return vec![note] };
+    let shortcut = match action {
+        FixAction::Summarize => "press r to retry summary, or shift+f to finalize",
+        FixAction::Finalize => "press shift+f to finalize",
+    };
+    if action == FixAction::Summarize
+        && let StepStatus::Failed(why) = m.summary_state()
+        && !why.is_empty()
+    {
+        note.push_str(&format!(" ({why})"));
+    }
+    vec![note, format!("{shortcut} (CLI: whisperer meetings {} {})", action.as_str(), m.id)]
+}
+
 impl MeetingDetails {
-    fn new(meeting: Meeting) -> Self {
+    fn new(meeting: Meeting, busy: bool) -> Self {
         let mut details =
-            MeetingDetails { meeting, summary: String::new(), body: ScrollText::default(), more_keys: vec![] };
+            MeetingDetails { meeting, summary: String::new(), body: ScrollText::default(), busy, more_keys: vec![] };
         details.read();
         details
     }
 
     fn read(&mut self) {
         let m = &self.meeting;
-        let text = (m.summary_status.as_deref() == Some("ok")).then(|| std::fs::read(m.summary_path()).ok()).flatten();
+        let text = (m.summary_state() == StepStatus::Ok).then(|| std::fs::read(m.summary_path()).ok()).flatten();
         self.summary = text.map_or(String::new(), |t| String::from_utf8_lossy(&t).trim().to_string());
-        let mut lines = header(m);
+        self.rebuild();
+    }
+
+    fn rebuild(&mut self) {
+        let mut lines = header(&self.meeting, self.busy);
         if !self.summary.is_empty() {
             lines.push(Line::default());
             lines.extend(markdown(&self.summary).lines); // it can quote anything said in the meeting
@@ -336,7 +452,45 @@ impl MeetingDetails {
         self.body.set(Text::from(lines));
     }
 
+    fn set_busy(&mut self, busy: bool) {
+        if busy != self.busy {
+            self.busy = busy;
+            self.rebuild();
+        }
+    }
+
+    /// Ask the dashboard for a background job, and show it at once.
+    fn start_job(&mut self, job: fn(&mut Cx, Meeting), cx: &mut Cx) {
+        self.set_busy(true);
+        job(cx, self.meeting.clone());
+    }
+
+    fn summarize(&mut self, cx: &mut Cx) {
+        if refuse_busy(&self.meeting, cx) {
+            return;
+        }
+        if !self.meeting.transcript_path().exists() {
+            let said = "This meeting has no transcript yet — press shift+f to finalize";
+            return cx.notify(Severity::Warning, said, 5.0);
+        }
+        self.start_job(Cx::summarize_meeting, cx);
+    }
+
+    fn finalize(&mut self, cx: &mut Cx) {
+        if refuse_busy(&self.meeting, cx) {
+            return;
+        }
+        if already_finalized(&self.meeting) {
+            cx.push(ConfirmFinalize { meeting: self.meeting.clone(), buttons: vec![] });
+        } else {
+            self.start_job(Cx::finalize_meeting, cx);
+        }
+    }
+
     fn name_speakers(&self, cx: &mut Cx) {
+        if refuse_busy(&self.meeting, cx) {
+            return;
+        }
         if labels::voices(&self.meeting, 1).is_empty() || !self.meeting.transcript_path().exists() {
             return cx.notify(Severity::Warning, "This meeting has no transcribed speakers yet", 4.0);
         }
@@ -382,6 +536,10 @@ impl MeetingDetails {
             } else {
                 cx.copy(&self.summary, "the summary");
             }
+        } else if is("r") {
+            self.summarize(cx);
+        } else if is("F") {
+            self.finalize(cx);
         } else {
             self.body.input(&Input::Key(*key));
         }
@@ -389,7 +547,8 @@ impl MeetingDetails {
 }
 
 impl Screen for MeetingDetails {
-    fn draw(&mut self, c: &mut Canvas, area: Rect, _cx: &Cx) {
+    fn draw(&mut self, c: &mut Canvas, area: Rect, cx: &Cx) {
+        self.set_busy(cx.is_meeting_busy(&self.meeting.id));
         let keys = keys();
         let mut footer = Canvas::new(Rect::new(0, 0, area.width, 1));
         let all = footer.area();
@@ -406,16 +565,12 @@ impl Screen for MeetingDetails {
     fn input(&mut self, input: &Input, cx: &mut Cx) {
         match input {
             Input::Key(key) => self.key(key, cx),
-            Input::Mouse(mouse) => {
-                let at = Position::new(mouse.column, mouse.row);
-                let down = mouse.kind == MouseEventKind::Down(MouseButton::Left);
-                match self.more_keys.iter().find(|(a, _)| down && a.contains(at)).and_then(|(_, k)| parse_key(k)) {
-                    Some(key) => self.key(&key, cx),
-                    None => {
-                        self.body.input(input);
-                    }
+            Input::Mouse(mouse) => match clicked(&self.more_keys, mouse) {
+                Some(key) => self.key(&key, cx),
+                None => {
+                    self.body.input(input);
                 }
-            }
+            },
             Input::Paste(_) => {}
         }
     }
@@ -426,13 +581,17 @@ impl Screen for MeetingDetails {
         }
     }
 
-    fn message(&mut self, message: &Message, _cx: &mut Cx) {
+    fn message(&mut self, message: &Message, cx: &mut Cx) {
         // Deleted meanwhile: keep what is shown.
-        if matches!(message, Message::MeetingsChanged)
-            && let Ok(meeting) = store::load_meta(&self.meeting.path)
-        {
-            self.meeting = meeting;
-            self.read();
+        if matches!(message, Message::MeetingsChanged | Message::Summarized { .. } | Message::Finalized { .. }) {
+            let busy = cx.is_meeting_busy(&self.meeting.id);
+            if let Ok(meeting) = store::load_meta(&self.meeting.path) {
+                self.meeting = meeting;
+                self.busy = busy;
+                self.read();
+            } else {
+                self.set_busy(busy);
+            }
         }
     }
 
@@ -444,6 +603,8 @@ impl Screen for MeetingDetails {
 #[cfg(test)]
 pub(super) mod tests {
     use std::fs;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use chrono::NaiveDate;
 
@@ -451,6 +612,8 @@ pub(super) mod tests {
     use super::*;
     use crate::config::Config;
     use crate::meeting::session::{SessionEvent, State};
+    use crate::meeting::store::{ChunkMeta, ChunkStatus};
+    use crate::openrouter::Segment;
     use crate::util::lock;
 
     const SUMMARY: &str = "## Summary\nWe agreed on the rent.\n\n## Action items\n- [ ] Call Anna\n";
@@ -463,6 +626,16 @@ pub(super) mod tests {
         m.duration_s = 750.0;
         (m.cost_stt, m.cost_summary, m.cost_cleanup) = (0.02, 0.01, 0.01);
         m.speakers = vec![("c1:0".into(), "Speaker 1".into()), ("c1:1".into(), "Speaker 2".into())];
+        let segment = |speaker| Segment { start: 0.0, end: 2.0, speaker, text: "hi".into() };
+        m.chunks = vec![ChunkMeta {
+            index: 1,
+            offset_s: 0.0,
+            duration_s: 750.0,
+            status: ChunkStatus::Done,
+            error: None,
+            segments: vec![segment(0), segment(1)],
+            sides: Default::default(),
+        }];
         fs::write(m.transcript_path(), "**Speaker 1** (00:00) hi\n").unwrap();
         match summary {
             Some(text) => {
@@ -550,7 +723,7 @@ pub(super) mod tests {
         let mut r = rig(|c| id = meeting(c, "Hiring", 0, None).id);
         r.press(&["h", "enter"]);
         r.sees("no summary (HTTP 500)");
-        r.sees(&format!("to fix it, run: whisperer meetings summarize {id}"));
+        r.sees(&format!("press r to retry summary, or shift+f to finalize (CLI: whisperer meetings summarize {id})"));
         r.press(&["y"]);
         r.sees("There is no summary to copy");
         // The best there is.
@@ -584,7 +757,7 @@ pub(super) mod tests {
         r.press(&["M"]); // works from here too
         assert_eq!(lock(&r.system.meeting.calls).len(), 1);
         let m = meeting(&r.config, "Budget", 0, Some(SUMMARY));
-        r.meeting(State::Idle, SessionEvent::Finished { name: "Budget".into(), you_open: false });
+        r.meeting(State::Idle, SessionEvent::Finished { name: "Budget".into(), you_open: false, ok: true });
         r.wait_for("Meetings · 1 recorded");
 
         // A newer one appears above; the same meeting stays selected.
@@ -663,6 +836,103 @@ pub(super) mod tests {
         r.sees_not("Delete this meeting?");
     }
 
+    /// How many (finalize, summarize) jobs have started.
+    fn jobs(r: &Rig) -> (usize, usize) {
+        (lock(&r.system.finalized).len(), lock(&r.system.summarized).len())
+    }
+
+    #[test]
+    fn a_meeting_with_a_job_refuses_other_work_before_the_job_has_its_lock() {
+        for (job, started, done) in [("F", (1, 0), "Budget: finalized"), ("r", (0, 1), "the summary is rewritten")] {
+            let mut m = None;
+            let mut r = rig(|c| m = Some(meeting(c, "Budget", 0, Some(SUMMARY))));
+            let m = m.unwrap();
+            // The job hangs before it does anything, and nobody holds the meeting's lock.
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let hook = if job == "F" { &r.system.on_finalize } else { &r.system.on_summarize };
+            *lock(hook) = Some(Box::new(move |id| {
+                let _ = entered_tx.send(id.to_owned());
+                let _ = release_rx.recv();
+                (true, String::new())
+            }));
+            r.press(&["h", "enter"]);
+            r.sees_not("Processing in background…");
+            if job == "F" {
+                r.press(&["F", "F"]); // already finalized asks before re-running
+            } else {
+                r.press(&[job]);
+            }
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(5)).unwrap(), m.id);
+            r.sees("Processing in background…");
+            assert!(!store::busy(&m));
+            for key in ["r", "F", "x", "s"] {
+                while !r.app.toasts().is_empty() {
+                    r.press(&["ctrl+g"]);
+                }
+                r.press(&[key]);
+                r.sees("still being recorded or written");
+                r.sees("Processing in background…");
+                r.sees_not("Delete this meeting?");
+                r.sees_not("Meeting already finalized");
+                r.sees_not("Who is who?");
+            }
+            r.press(&["esc", "ctrl+g", "x"]); // from the list
+            r.sees("still being recorded or written");
+            r.sees_not("Delete this meeting?");
+            r.press(&["enter"]); // details opened during the job know of it too
+            r.sees("Processing in background…");
+
+            release_tx.send(()).unwrap();
+            r.wait_for(done);
+            assert_eq!(jobs(&r), started, "{job}");
+            r.sees_not("Processing in background…");
+            r.press(&["s"]);
+            r.sees("Who is who?");
+            r.press(&["esc", "x"]);
+            r.sees("Delete this meeting?");
+        }
+    }
+
+    #[test]
+    fn a_job_that_panics_is_told_and_can_be_tried_again() {
+        for (job, done) in [("F", "Budget: finalized"), ("r", "the summary is rewritten")] {
+            let mut id = String::new();
+            let mut r = rig(|c| id = meeting(c, "Budget", 0, Some(SUMMARY)).id);
+            let hook = if job == "F" { &r.system.on_finalize } else { &r.system.on_summarize };
+            *lock(hook) = Some(Box::new(|_| panic!("this is a test")));
+            r.press(&["h", "enter"]);
+            if job == "F" {
+                r.press(&["F", "F"]);
+            } else {
+                r.press(&[job]);
+            }
+            r.wait_for("Budget: stopped unexpectedly");
+            assert_eq!(r.app.toasts().last().unwrap().severity, Severity::Error);
+            r.sees_not("Processing in background…");
+
+            if job == "F" {
+                r.press(&["F", "F"]);
+            } else {
+                r.press(&[job]);
+            }
+            r.wait_for(done);
+            r.sees_not("Processing in background…");
+            let tried = if job == "F" { &r.system.finalized } else { &r.system.summarized };
+            assert_eq!(*lock(tried), [id.clone(), id]);
+        }
+    }
+
+    #[test]
+    fn speakers_of_a_meeting_in_use_are_not_named() {
+        let mut m = None;
+        let mut r = rig(|c| m = Some(meeting(c, "Budget", 0, Some(SUMMARY))));
+        let _held = store::acquire(&m.unwrap()).unwrap().unwrap();
+        r.press(&["h", "enter", "s"]);
+        r.sees("still being recorded or written");
+        r.sees_not("Who is who?");
+    }
+
     #[test]
     fn details_scroll_and_every_key_can_be_clicked_at_80_columns() {
         let long: String = (0..60).map(|i| format!("- point {i}\n")).collect();
@@ -679,6 +949,108 @@ pub(super) mod tests {
         r.sees("point 59");
         r.click("y Copy summary");
         assert!(lock(&r.world.copied).last().unwrap().contains("point 59"));
+        r.sees("shift+f Finalize");
+        r.sees("r Re-summarize");
+    }
+
+    #[test]
+    fn details_can_finalize_and_resummarize_in_app() {
+        let mut id = String::new();
+        let mut r = rig(|c| id = meeting(c, "Hiring", 0, None).id);
+        *lock(&r.system.finalize_result) = (true, "saved".into());
+        *lock(&r.system.summary) = (false, "HTTP 500".into());
+        r.press(&["h", "enter"]);
+        r.press(&["F"]);
+        r.wait_for("Hiring: finalized");
+        assert_eq!(*lock(&r.system.finalized), [id.clone()]);
+
+        r.press(&["r"]);
+        r.wait_for("Hiring: HTTP 500");
+        assert_eq!(*lock(&r.system.summarized), [id.clone()]);
+
+        // Busy meeting refuses both.
+        let m = store::list_meetings(&r.config.paths).remove(0);
+        let _held = store::acquire(&m).unwrap().unwrap();
+        r.press(&["F"]);
+        r.sees("still being recorded or written");
+        assert_eq!(lock(&r.system.finalized).len(), 1);
+    }
+
+    #[test]
+    fn finalized_meetings_ask_before_refinalizing() {
+        let mut m = None;
+        let mut r = rig(|c| m = Some(meeting(c, "Budget", 0, Some(SUMMARY))));
+        let m = m.unwrap();
+        r.press(&["h", "enter", "F"]);
+        r.sees("Meeting already finalized");
+        r.sees("uses API tokens");
+        // Habitual enter/space must not confirm.
+        r.press(&["enter", "space"]);
+        r.sees("Meeting already finalized");
+        assert!(lock(&r.system.finalized).is_empty());
+
+        // Esc, n, and Cancel all leave it untouched.
+        for cancel in ["esc", "n", "q"] {
+            r.press(&[cancel]);
+            r.sees_not("Meeting already finalized");
+            assert!(lock(&r.system.finalized).is_empty());
+            r.press(&["F"]);
+            r.sees("Meeting already finalized");
+        }
+        r.click("esc Cancel");
+        r.sees_not("Meeting already finalized");
+        assert!(lock(&r.system.finalized).is_empty());
+
+        // Confirming via second shift+f, y, or clicking Re-finalize runs finalize.
+        r.press(&["F", "F"]);
+        r.sees_not("Meeting already finalized");
+        r.wait_for("Budget: finalized");
+        assert_eq!(lock(&r.system.finalized).len(), 1);
+
+        r.press(&["F", "y"]);
+        r.wait(|r| lock(&r.system.finalized).len() == 2);
+
+        r.press(&["F"]);
+        r.click("shift+f Re-finalize");
+        r.wait(|r| lock(&r.system.finalized).len() == 3);
+
+        // If another process takes the lock while the confirmation is open, confirming refuses cleanly.
+        r.press(&["F"]);
+        let _held = store::acquire(&m).unwrap().unwrap();
+        r.press(&["F"]);
+        r.sees_not("Meeting already finalized");
+        r.sees("still being recorded or written");
+        assert_eq!(lock(&r.system.finalized).len(), 3);
+    }
+
+    #[test]
+    fn unfinished_or_failed_meetings_finalize_without_asking() {
+        // Incomplete, failed chunk, failed cleanup, or missing summary all finalize on the first press.
+        for case in ["incomplete", "failed_chunk", "failed_cleanup", "missing_summary"] {
+            let mut r = rig(|c| {
+                let mut m = meeting(c, "Budget", 0, Some(SUMMARY));
+                match case {
+                    "incomplete" => m.ended = None,
+                    "failed_chunk" => m.chunks.push(store::ChunkMeta {
+                        index: 1,
+                        offset_s: 0.0,
+                        duration_s: 10.0,
+                        status: ChunkStatus::Failed,
+                        error: Some("503".into()),
+                        segments: vec![],
+                        sides: Default::default(),
+                    }),
+                    "failed_cleanup" => m.cleanup_status = Some("failed: timeout".into()),
+                    "missing_summary" => fs::remove_file(m.summary_path()).unwrap(),
+                    _ => unreachable!(),
+                }
+                store::save_meta(&m).unwrap();
+            });
+            r.press(&["h", "enter", "F"]);
+            r.sees_not("Meeting already finalized");
+            r.wait_for("Budget: finalized");
+            assert_eq!(lock(&r.system.finalized).len(), 1, "{case}");
+        }
     }
 
     #[test]
@@ -686,8 +1058,8 @@ pub(super) mod tests {
         let mut r = rig(|c| {
             meeting(c, "漢字 👨\u{200d}👩\u{200d}👧 a\u{308}", 0, Some("# Äänestys\n\n| a | b |\n|-|-|\n| 漢 | 1 |"));
         });
-        for keys in [["h"], ["enter"], ["x"]] {
-            r.press(&keys);
+        for keys in [["h"].as_slice(), &["enter"], &["F"], &["esc", "x"]] {
+            r.press(keys);
             for width in [1, 2, 5, 20, 80] {
                 for height in [1, 2, 3, 6, 24] {
                     r.size = (width, height);

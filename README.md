@@ -30,9 +30,11 @@ Ghostty…) rather than to whisperer:
 - **Accessibility**, to paste into other apps. Without it, the text is left on the
   clipboard for ⌘V.
 
-Recording meetings (`whisperer meetings start`) also needs **Screen & System Audio Recording**
-for your terminal app. Dictation never asks for it, and `whisperer meetings start` opens the
-pane if it's missing.
+Recording meetings (`shift+m` in the dashboard or `whisperer meetings start`) also needs
+**Screen & System Audio Recording** (or **System Audio Recording Only**) for your terminal app.
+Dictation never asks for it, and starting a meeting opens the pane if it's missing. If a recording
+says only silence came from other apps although you heard them, remove the terminal app from that
+list with − and add it again.
 
 ## Using it
 
@@ -51,12 +53,13 @@ spoken corrections ("Tuesday, no wait, Wednesday") are applied, while the core m
 
 The model pickers start with a shortlist with prices and notes from a small
 mixed Finnish/English test, and you can type to search all OpenRouter STT models.
+Cohere Transcribe 2 Nano is a fast, low-cost option for English-only dictation.
 
 ## More
 
 - Settings live in `~/.config/whisperer/config.toml` (`whisperer config edit`).
 - History is in `~/.local/share/whisperer/history.jsonl`, readable only by you.
-- Meetings (macOS 15 or newer): Currently, FaceTime calls only record your side. Meets & Teams should work fine.
+- Meetings (macOS 15 or newer) record your microphone and everything the Mac plays, including FaceTime calls.
 
 - Meetings MCP: `whisperer mcp` runs a read-only [MCP](https://modelcontextprotocol.io) server on stdio, so an
   agent can read your recorded meetings (transcripts, summaries, action items). Install:

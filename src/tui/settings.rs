@@ -1,6 +1,9 @@
 //! The less frequent options. Dismissed with `Outcome::Settings`.
 
+use std::num::IntErrorKind;
+
 use ratatui::layout::{Constraint, Rect};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Text};
 
 use super::guide::GuideScreen;
@@ -9,12 +12,13 @@ use super::meeting_settings::MeetingSettingsScreen;
 use super::system::System;
 use super::ui::{
     Binding, Canvas, Form, Input, Reply, Row, Severity, Toast, binding, dim, field, is_key, modal, row, text,
-    widget_cell,
+    text_cell, widget_cell,
 };
 use super::widgets::{Button, Select, Switch, TextInput};
 use super::{Cx, Mailbox, Message, Outcome, Screen, UpdateState};
 use crate::VERSION;
 use crate::engine::Settings;
+use crate::hotkey::Combo;
 use crate::update::Check;
 use crate::util::plural;
 
@@ -79,13 +83,30 @@ struct Widgets {
     save: Button,
 }
 
+#[derive(Default)]
+struct Errors {
+    hotkey: Option<String>,
+    max_record: Option<String>,
+    history: Option<String>,
+}
+
+fn error_row<'a, Id>(message: &'a str) -> Row<'a, Id> {
+    row(vec![
+        text_cell(Constraint::Length(24), ""),
+        text_cell(Constraint::Fill(1), Text::styled(message, Style::new().fg(Color::Red))),
+    ])
+}
+
 impl Widgets {
-    fn rows(&mut self) -> Vec<Row<'_, Id>> {
+    fn rows<'a>(&'a mut self, errors: &'a Errors) -> Vec<Row<'a, Id>> {
         let cancel = widget_cell(Constraint::Length(self.cancel.width()), Id::Cancel, &mut self.cancel);
         let save = widget_cell(Constraint::Length(self.save.width()), Id::Save, &mut self.save);
-        vec![
-            field("Language", Id::Language, &mut self.language),
-            field("Hotkey", Id::Hotkey, &mut self.hotkey),
+        let mut rows =
+            vec![field("Language", Id::Language, &mut self.language), field("Hotkey", Id::Hotkey, &mut self.hotkey)];
+        if let Some(msg) = &errors.hotkey {
+            rows.push(error_row(msg));
+        }
+        rows.extend([
             field("Hotkey mode", Id::Mode, &mut self.mode),
             field("Cleanup thinking", Id::Reasoning, &mut self.reasoning),
             field("Cleanup provider", Id::Routing, &mut self.routing),
@@ -97,12 +118,21 @@ impl Widgets {
             field("Trailing space", Id::TrailingSpace, &mut self.trailing_space),
             field("Sounds", Id::Sounds, &mut self.sounds),
             field("Max recording (s)", Id::MaxRecord, &mut self.max_record),
-            field("Transcripts to keep", Id::History, &mut self.history),
+        ]);
+        if let Some(msg) = &errors.max_record {
+            rows.push(error_row(msg));
+        }
+        rows.push(field("Transcripts to keep", Id::History, &mut self.history));
+        if let Some(msg) = &errors.history {
+            rows.push(error_row(msg));
+        }
+        rows.extend([
             field("Meetings", Id::Meetings, &mut self.meetings).gap(1),
             field("Version", Id::Update, &mut self.update),
             text(Text::styled(HELP, dim())).gap(1),
             row(vec![cancel, save]).right().gap(1),
-        ]
+        ]);
+        rows
     }
 }
 
@@ -115,14 +145,37 @@ pub(super) fn typed(input: &TextInput, before: Option<&str>) -> Option<String> {
     Some(input.value.trim()).filter(|v| !v.is_empty()).map(String::from)
 }
 
-/// A number field that isn't a number keeps the old value.
-fn number(input: &TextInput, old: u64) -> u64 {
-    input.value.trim().parse::<i64>().ok().and_then(|n| u64::try_from(n).ok()).unwrap_or(old)
+fn validate_hotkey(input: &TextInput, old: &str) -> Result<String, String> {
+    let Some(spec) = typed(input, Some(old)) else {
+        return Err("Enter a hotkey, e.g. <ctrl>+<alt>+<space>.".into());
+    };
+    Combo::parse(&spec)?;
+    Ok(spec)
+}
+
+fn validate_nonneg(input: &TextInput, zero_hint: &str) -> Result<u64, String> {
+    let raw = input.value.trim();
+    if raw.is_empty() {
+        return Err(format!("Enter a whole number ({zero_hint})."));
+    }
+    match raw.parse::<i64>() {
+        Ok(n) => u64::try_from(n).map_err(|_| format!("Must be 0 or greater ({zero_hint}).")),
+        Err(e) if *e.kind() == IntErrorKind::PosOverflow => {
+            Err("Number too large; enter a smaller whole number.".into())
+        }
+        Err(_) => Err(format!("Enter a whole number ({zero_hint}).")),
+    }
+}
+
+fn validate_history(input: &TextInput) -> Result<usize, String> {
+    let n = validate_nonneg(input, "0 deletes saved history")?;
+    usize::try_from(n).map_err(|_| "Number too large; enter a smaller whole number.".into())
 }
 
 pub struct SettingsScreen {
     form: Form<Id>,
     w: Widgets,
+    errors: Errors,
     /// The settings the form was filled from.
     opened: Settings,
     /// Nothing to show about updates yet: what an earlier visit left in `Cx` is old news.
@@ -155,12 +208,18 @@ impl SettingsScreen {
             sounds: Switch::new(s.sounds),
             max_record: digits(s.max_record_seconds.to_string(), "0 = no limit"),
             history: digits(s.history_size.to_string(), "0 = don't save any"),
-            meetings: Button::new("cleanup and summary · edit…"),
+            meetings: Button::new("models, cleanup and summary · edit…"),
             update: Button::default(),
             cancel: Button::new("Cancel"),
             save: Button::primary("Save"),
         };
-        SettingsScreen { form: Form::new(Id::Language), w, opened: s, fresh: !cx.update.locked }
+        SettingsScreen {
+            form: Form::new(Id::Language),
+            w,
+            errors: Errors::default(),
+            opened: s,
+            fresh: !cx.update.locked,
+        }
     }
 
     /// The labels that follow the settings in use and the update check.
@@ -180,11 +239,31 @@ impl SettingsScreen {
         self.w.update.disabled = cx.update.locked;
     }
 
-    fn save(&self, cx: &mut Cx) {
+    fn save(&mut self, cx: &mut Cx) {
+        let hotkey = validate_hotkey(&self.w.hotkey, &self.opened.hotkey);
+        let max_record = validate_nonneg(&self.w.max_record, "0 = no limit");
+        let history = validate_history(&self.w.history);
+        let (hotkey, max_record, history) = match (hotkey, max_record, history) {
+            (Ok(hotkey), Ok(max_record), Ok(history)) => (hotkey, max_record, history),
+            (hotkey, max_record, history) => {
+                self.errors = Errors { hotkey: hotkey.err(), max_record: max_record.err(), history: history.err() };
+                let first_invalid = if self.errors.hotkey.is_some() {
+                    Id::Hotkey
+                } else if self.errors.max_record.is_some() {
+                    Id::MaxRecord
+                } else {
+                    Id::History
+                };
+                self.form.focus = Some(first_invalid);
+                self.form.reveal();
+                return;
+            }
+        };
+
         let (w, old) = (&self.w, &self.opened);
         let mut new = cx.settings();
         new.language = typed(&w.language, old.language.as_deref());
-        new.hotkey = typed(&w.hotkey, Some(&old.hotkey)).unwrap_or_else(|| old.hotkey.clone());
+        new.hotkey = hotkey;
         new.mode = w.mode.value().into();
         new.cleanup_reasoning = w.reasoning.value().into();
         new.cleanup_routing = w.routing.value().into();
@@ -193,8 +272,8 @@ impl SettingsScreen {
         new.insert = w.insert.value().into();
         new.trailing_space = w.trailing_space.on;
         new.sounds = w.sounds.on;
-        new.max_record_seconds = number(&w.max_record, old.max_record_seconds);
-        new.history_size = number(&w.history, old.history_size as u64) as usize;
+        new.max_record_seconds = max_record;
+        new.history_size = history;
         cx.dismiss(Outcome::Settings(Box::new(new)));
     }
 
@@ -269,9 +348,9 @@ impl Screen for SettingsScreen {
     fn draw(&mut self, c: &mut Canvas, area: Rect, cx: &Cx) {
         self.sync(cx);
         let width = area.width.min(78);
-        let height = self.form.height(width.saturating_sub(4), &self.w.rows()).saturating_add(2);
+        let height = self.form.height(width.saturating_sub(4), &self.w.rows(&self.errors)).saturating_add(2);
         let inside = modal(c, area, width, height, Line::from("Settings"));
-        self.form.draw(c, inside, self.w.rows());
+        self.form.draw(c, inside, self.w.rows(&self.errors));
     }
 
     fn input(&mut self, input: &Input, cx: &mut Cx) {
@@ -284,9 +363,18 @@ impl Screen for SettingsScreen {
             }
         }
         self.sync(cx);
-        match self.form.input(input, self.w.rows()) {
+        match self.form.input(input, self.w.rows(&self.errors)) {
+            Some((Id::Hotkey, Reply::Changed)) if self.errors.hotkey.is_some() => {
+                self.errors.hotkey = validate_hotkey(&self.w.hotkey, &self.opened.hotkey).err();
+            }
+            Some((Id::MaxRecord, Reply::Changed)) if self.errors.max_record.is_some() => {
+                self.errors.max_record = validate_nonneg(&self.w.max_record, "0 = no limit").err();
+            }
+            Some((Id::History, Reply::Changed)) if self.errors.history.is_some() => {
+                self.errors.history = validate_history(&self.w.history).err();
+            }
             Some((Id::Language | Id::Hotkey | Id::Instructions | Id::MaxRecord | Id::History, Reply::Activated)) => {
-                self.form.focus_next(self.w.rows());
+                self.form.focus_next(self.w.rows(&self.errors));
             }
             Some((id, Reply::Activated)) => match id {
                 Id::Keyterms => {
@@ -380,29 +468,73 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_hotkey_is_reverted_and_the_rest_applies() {
+    fn an_invalid_hotkey_stays_open_with_an_inline_error_and_keeps_other_edits() {
         let mut rig = open();
+        let old_hotkey = rig.settings().hotkey;
         fill(&mut rig, 1, "bad");
         fill(&mut rig, 0, "en");
         rig.press(&["ctrl+s"]);
-        rig.sees("Hotkey not changed");
-        assert_ne!(rig.settings().hotkey, "bad");
+
+        // Modal stays open, draft edits stay intact, and focus moves to Hotkey with its error.
+        rig.sees("Changes are saved to config.toml.");
+        rig.sees("invalid hotkey 'bad': don't know the key 'bad'");
+        assert_eq!(rig.settings().hotkey, old_hotkey);
+        assert_eq!(rig.saved("language"), None);
         assert_eq!(rig.saved("hotkey"), None);
-        assert_eq!(rig.saved("language").unwrap(), "\"en\"");
+
+        // Correcting the focused Hotkey field clears the inline error and saves both edits.
+        rig.press(&["ctrl+u"]);
+        rig.type_text("<f13>");
+        rig.sees_not("invalid hotkey");
+        rig.press(&["ctrl+s"]);
+        rig.sees_not("Changes are saved to config.toml.");
+        assert_eq!(rig.saved("language").as_deref(), Some("\"en\""));
+        assert_eq!(rig.saved("hotkey").as_deref(), Some("\"<f13>\""));
     }
 
     #[test]
-    fn empty_and_unusable_fields_keep_the_old_value_and_enter_moves_on() {
+    fn empty_and_overflowing_fields_show_inline_errors_and_reveal_them_at_80_by_24() {
         let mut rig = open();
+        rig.size = (80, 24);
         let old = rig.settings();
-        // Language, then an emptied hotkey by way of Enter, which also leaves the screen open.
+
+        // Enter moves from Language to Hotkey without closing; empty Hotkey, overflow MaxRecord, empty History.
         rig.type_text("fi");
         rig.press(&["enter", "ctrl+u"]);
         fill(&mut rig, 11, "99999999999999999999");
+        fill(&mut rig, 12, "");
+        // Scroll to the bottom and click Save: validation focuses & reveals Hotkey at the top.
+        rig.press(&["backtab"]);
+        rig.click("Save");
+        rig.sees("Enter a hotkey, e.g. <ctrl>+<alt>+<space>.");
+        assert_eq!((rig.settings().hotkey, rig.settings().max_record_seconds), (old.hotkey, old.max_record_seconds));
+        assert_eq!(rig.saved("language"), None);
+
+        // Fix Hotkey (error clears live); Save now focuses & reveals MaxRecord with its inline error.
+        rig.type_text("<f13>");
+        rig.sees_not("Enter a hotkey");
         rig.press(&["ctrl+s"]);
+        rig.sees("Max recording (s)");
+        rig.sees("Number too large; enter a smaller whole number.");
+
+        // Fix MaxRecord; Save now focuses & reveals History (blank is not mistaken for 0).
+        rig.press(&["ctrl+u"]);
+        rig.type_text("300");
+        rig.sees_not("Number too large");
+        rig.press(&["ctrl+s"]);
+        rig.sees("Transcripts to keep");
+        rig.sees("Enter a whole number (0 deletes saved history).");
+
+        // Fix History and save everything together.
+        rig.type_text("50");
+        rig.sees_not("Enter a whole number");
+        rig.press(&["ctrl+s"]);
+        rig.sees("Settings saved");
         let s = rig.settings();
-        assert_eq!((s.hotkey, s.max_record_seconds), (old.hotkey, old.max_record_seconds));
-        assert_eq!(s.language.as_deref(), Some("fi"));
+        assert_eq!(
+            (s.language.as_deref(), s.hotkey.as_str(), s.max_record_seconds, s.history_size),
+            (Some("fi"), "<f13>", 300, 50)
+        );
     }
 
     #[test]
@@ -504,7 +636,7 @@ mod tests {
         rig.sees("▸ Cancel ◂");
         rig.sees("checking GitHub…");
         rig.press(&["up"]);
-        rig.sees("▸ cleanup and summary");
+        rig.sees("▸ models, cleanup and summary");
 
         release_tx.send(()).unwrap();
         rig.wait_for("update failed, try again");
@@ -514,8 +646,8 @@ mod tests {
     fn a_failed_check_is_told_and_can_be_tried_again() {
         let mut rig = open();
         rig.click("check for updates");
-        rig.wait_for("update failed, try again");
-        rig.sees("this is a test");
+        rig.wait_for("this is a test"); // sent after the button's new state
+        rig.sees("update failed, try again");
         rig.sees("Update");
         // A new visit starts over.
         rig.press(&["esc", "s"]);

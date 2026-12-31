@@ -41,6 +41,44 @@ pub enum ChunkStatus {
     Failed,
 }
 
+impl ChunkStatus {
+    /// As meta.json has it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChunkStatus::Open => "open",
+            ChunkStatus::Pending => "pending",
+            ChunkStatus::Done => "done",
+            ChunkStatus::Failed => "failed",
+        }
+    }
+}
+
+/// How the summary or the cleanup went: what `summary_status` and `cleanup_status` say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepStatus<'a> {
+    /// Not done, or a status this version doesn't know.
+    None,
+    Ok,
+    /// Why not all of it.
+    Partial(&'a str),
+    /// Why not.
+    Failed(&'a str),
+}
+
+impl<'a> StepStatus<'a> {
+    fn parse(status: Option<&'a str>) -> Self {
+        let status = status.unwrap_or_default();
+        // One without a reason is its own.
+        let reason = |step| status.strip_prefix(step).and_then(|s| s.strip_prefix(": ")).unwrap_or(status);
+        match status {
+            "ok" => StepStatus::Ok,
+            s if s.starts_with("partial") => StepStatus::Partial(reason("partial")),
+            s if s.starts_with("failed") => StepStatus::Failed(reason("failed")),
+            _ => StepStatus::None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChunkMeta {
     pub index: i64,
@@ -114,6 +152,12 @@ impl Meeting {
         }
         out
     }
+    pub fn summary_state(&self) -> StepStatus<'_> {
+        StepStatus::parse(self.summary_status.as_deref())
+    }
+    pub fn cleanup_state(&self) -> StepStatus<'_> {
+        StepStatus::parse(self.cleanup_status.as_deref())
+    }
     pub fn cost(&self) -> f64 {
         self.cost_stt + self.cost_summary + self.cost_cleanup
     }
@@ -184,15 +228,6 @@ pub fn create(
     Ok(meeting)
 }
 
-fn status_name(status: ChunkStatus) -> &'static str {
-    match status {
-        ChunkStatus::Open => "open",
-        ChunkStatus::Pending => "pending",
-        ChunkStatus::Done => "done",
-        ChunkStatus::Failed => "failed",
-    }
-}
-
 /// JSON has no NaN or infinity, and a null would make the file unreadable.
 fn finite(v: f64) -> f64 {
     if v.is_finite() { v } else { 0.0 }
@@ -213,7 +248,7 @@ pub fn save_meta(meeting: &Meeting) -> io::Result<()> {
                 c.sides.iter().map(|(s, side)| (s.to_string(), json!(side.as_str()))).collect();
             json!({
                 "index": c.index, "offset_s": finite(c.offset_s), "duration_s": finite(c.duration_s),
-                "status": status_name(c.status), "error": c.error, "segments": segments, "sides": sides,
+                "status": c.status.as_str(), "error": c.error, "segments": segments, "sides": sides,
             })
         })
         .collect();
@@ -681,6 +716,23 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().mode() & 0o777
+    }
+
+    #[test]
+    fn step_statuses_are_told_apart() {
+        use StepStatus::{Failed, None, Ok, Partial};
+        let cases = [
+            (Option::None, None),
+            (Some(""), None),
+            (Some("from the future"), None),
+            (Some("ok"), Ok),
+            (Some("partial: 1 of 3 turns"), Partial("1 of 3 turns")),
+            (Some("failed: HTTP 500: busy"), Failed("HTTP 500: busy")),
+            (Some("failed"), Failed("failed")),
+        ];
+        for (status, expected) in cases {
+            assert_eq!(StepStatus::parse(status), expected, "{status:?}");
+        }
     }
 
     #[test]

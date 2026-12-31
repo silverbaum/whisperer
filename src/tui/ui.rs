@@ -550,24 +550,33 @@ impl<Id: Copy + PartialEq> Form<Id> {
         self.revealed = focus.or(self.revealed);
         let max = total.saturating_sub(area.height);
         if reveal {
-            let cells = rows.iter().zip(&placed).flat_map(|(row, cells)| row.cells.iter().zip(cells));
-            let mine: Vec<(Id, Rect)> = cells
-                .filter_map(|(cell, at)| match &cell.content {
-                    Content::Widget(id, w) if w.focusable() => Some((*id, *at)),
-                    _ => None,
-                })
-                .collect();
-            if let Some(i) = mine.iter().position(|(id, _)| Some(*id) == focus) {
-                let at = mine[i].1;
+            let mut mine: Vec<(Id, Rect, u16)> = Vec::new();
+            for (r, (row, cells)) in rows.iter().zip(&placed).enumerate() {
+                // Keep an attached text row directly beneath a widget (e.g. an inline error) in view.
+                let extra = rows
+                    .get(r + 1)
+                    .filter(|next| next.gap == 0 && next.cells.iter().all(|c| matches!(c.content, Content::Text(_))))
+                    .and_then(|_| placed.get(r + 1))
+                    .and_then(|next| next.iter().map(|r| r.bottom()).max());
+                for (cell, at) in row.cells.iter().zip(cells) {
+                    if let Content::Widget(id, w) = &cell.content
+                        && w.focusable()
+                    {
+                        mine.push((*id, *at, extra.unwrap_or(at.bottom())));
+                    }
+                }
+            }
+            if let Some(i) = mine.iter().position(|(id, _, _)| Some(*id) == focus) {
+                let (_, at, bottom) = mine[i];
                 // At either end, show the text around the widget too.
-                if i == 0 && at.bottom() <= area.height {
+                if i == 0 && bottom <= area.height {
                     self.scroll = 0;
                 } else if i + 1 == mine.len() && total - at.y <= area.height {
                     self.scroll = max;
                 } else if at.y < self.scroll {
                     self.scroll = at.y;
-                } else if at.bottom() > self.scroll.saturating_add(area.height) {
-                    self.scroll = at.y.min(at.bottom() - area.height);
+                } else if bottom > self.scroll.saturating_add(area.height) {
+                    self.scroll = at.y.min(bottom - area.height);
                 }
             }
         }
@@ -845,6 +854,14 @@ impl Toast {
     }
 }
 
+fn severity_colour(severity: Severity) -> Color {
+    Color::Indexed(match severity {
+        Severity::Info => 2,
+        Severity::Warning => 3,
+        Severity::Error => 1,
+    })
+}
+
 /// Stacked in the bottom right corner of `area`, the newest at the bottom, each with a coloured
 /// edge and at most 60 columns wide. Returns where each one was drawn (None if there was no room).
 pub fn draw_toasts(c: &mut Canvas, area: Rect, toasts: &[Toast]) -> Vec<Option<Rect>> {
@@ -853,11 +870,7 @@ pub fn draw_toasts(c: &mut Canvas, area: Rect, toasts: &[Toast]) -> Vec<Option<R
     let widest = area.width.min(60);
     let mut bottom = area.bottom();
     for (i, toast) in toasts.iter().enumerate().rev() {
-        let colour = Color::Indexed(match toast.severity {
-            Severity::Info => 2,
-            Severity::Warning => 3,
-            Severity::Error => 1,
-        });
+        let colour = severity_colour(toast.severity);
         let mut text = Text::from(toast.text.as_str());
         if let Some(title) = &toast.title {
             text.lines.insert(0, Line::from(styled(title.as_str(), bold().fg(colour))));
@@ -887,6 +900,88 @@ pub fn draw_toasts(c: &mut Canvas, area: Rect, toasts: &[Toast]) -> Vec<Option<R
         drawn[i] = Some(rect);
         bottom = rect.y.saturating_sub(1).max(area.y);
     }
+    drawn
+}
+
+/// The lines of the notification strip, without its edge: the newest toast, any count of older ones
+/// and `ctrl+g dismiss`. One line if the message fits (the hint gives way to it), else wrapped to at
+/// most `rows`, with "…" if even that is too short.
+fn strip_lines(toasts: &[Toast], width: usize, rows: usize) -> Vec<Line<'static>> {
+    let Some(toast) = toasts.last().filter(|_| width > 0 && rows > 0) else { return vec![] };
+    let mut spans = Vec::new();
+    if let Some(title) = &toast.title {
+        spans.push(styled(format!("{title}: "), bold().fg(severity_colour(toast.severity))));
+    }
+    spans.push(Span::raw(toast.text.trim_end().replace("\r\n", " ").replace('\n', " ")));
+
+    let older = toasts.len() - 1;
+    let count = (older > 0).then(|| styled(format!(" (+{older})"), dim()));
+    let hint = [Span::raw(" "), styled("ctrl+g", bold().fg(ACCENT)), styled(" dismiss", dim())];
+    let with_hint: Vec<Span> = std::iter::once(Span::raw(" ")).chain(count.clone()).chain(hint).collect();
+    let short: Vec<Span> = count.into_iter().collect();
+    let total = |spans: &[Span]| spans.iter().map(|s| width_of(&s.content)).sum::<usize>();
+    let needed = total(&spans);
+    let fits = |tail: &[Span]| needed + total(tail) <= width;
+    let tail = if fits(&with_hint) || (!fits(&short) && width >= total(&with_hint) + 18) {
+        with_hint
+    } else if fits(&short) || width >= total(&short) + 8 {
+        short
+    } else {
+        vec![]
+    };
+    let room = width.saturating_sub(total(&tail));
+
+    let message = Text::from(Line::from(spans));
+    let mut lines: Vec<Line> = if needed <= room || rows == 1 {
+        message.lines
+    } else {
+        let wrapped = visual_lines(&message, u16::try_from(width).unwrap_or(u16::MAX));
+        // What is left over goes on the last line, to be cut there.
+        let (whole, last) = wrapped.split_at(wrapped.len().min(rows) - 1);
+        let line = |parts: &[Visual]| {
+            Line::from_iter(parts.iter().flat_map(|v| &v.pieces).map(|&(g, style)| styled(symbol(g).to_owned(), style)))
+        };
+        whole.iter().map(|v| line(std::slice::from_ref(v))).chain([line(last)]).collect()
+    };
+    if lines.len() < rows && lines.last().is_some_and(|l| total(&l.spans) > room) {
+        lines.push(Line::default());
+    }
+    if let Some(last) = lines.last_mut() {
+        let mut line = cut(last, room);
+        line.spans.push(Span::raw(" ".repeat(room - total(&line.spans))));
+        line.spans.extend(tail);
+        *last = line;
+    }
+    lines
+}
+
+/// Columns left of the strip's text: the coloured edge and a space.
+const STRIP_EDGE: u16 = 2;
+
+/// Rows `draw_toast_strip` needs at this width, at most `most`. At least one, also without a toast:
+/// the row is reserved so that a short one coming or going moves nothing.
+pub fn toast_strip_height(toasts: &[Toast], width: u16, most: u16) -> u16 {
+    (strip_lines(toasts, width.saturating_sub(STRIP_EDGE).into(), most.into()).len() as u16).max(1)
+}
+
+/// The notification strip for when a modal is open, keeping toasts off modal buttons: the newest
+/// toast with its severity edge, wrapped to the rows of `area`.
+pub fn draw_toast_strip(c: &mut Canvas, area: Rect, toasts: &[Toast]) -> Vec<Option<Rect>> {
+    let area = area.intersection(c.area());
+    let mut drawn = vec![None; toasts.len()];
+    let (Some(toast), Some(at)) = (toasts.last(), drawn.last_mut()) else { return drawn };
+    if area.is_empty() {
+        return drawn;
+    }
+    clear(c, area);
+    let text = Rect { x: area.x + STRIP_EDGE.min(area.width), width: area.width.saturating_sub(STRIP_EDGE), ..area };
+    for y in area.top()..area.bottom() {
+        c.line(Rect::new(area.x, y, 1, 1), styled("▌", severity_colour(toast.severity)));
+    }
+    for (y, line) in (area.top()..area.bottom()).zip(strip_lines(toasts, text.width.into(), area.height.into())) {
+        c.line(Rect { y, height: 1, ..text }, line);
+    }
+    *at = Some(area);
     drawn
 }
 
@@ -1451,6 +1546,10 @@ pub(super) mod tests {
                 assert!(inside.width <= width);
                 draw_footer(&mut c, Rect::new(0, 0, width, height), &[binding("q", "quit")]);
                 draw_toasts(&mut c, Rect::new(0, 0, width, height), &[Toast::new(Severity::Info, "hi", 1.0)]);
+                let long =
+                    [Toast::new(Severity::Info, "hi", 1.0), Toast::new(Severity::Error, "漢字 word ".repeat(9), 1.0)];
+                assert!(toast_strip_height(&long, width, height) <= height.max(1));
+                draw_toast_strip(&mut c, Rect::new(0, 0, width, height), &long);
             }
         }
     }
@@ -1497,6 +1596,65 @@ pub(super) mod tests {
         let all = c.area();
         let at = draw_toasts(&mut c, all, &[old, new]);
         assert_eq!(at, [None, Some(Rect::new(0, 0, 30, 2))]);
+    }
+
+    #[test]
+    fn toast_strip_shows_newest_count_and_dismiss_hint_on_one_line() {
+        let mut c = canvas(80, 1);
+        let first = Toast::new(Severity::Info, "earlier", 1.0);
+        let mut second = Toast::new(Severity::Error, "line one\nline two", 1.0);
+        second.title = Some("Update".into());
+        let all = c.area();
+        let at = draw_toast_strip(&mut c, all, &[first, second.clone()]);
+        assert_eq!(at, [None, Some(all)]);
+        let line = &screen(&c)[0];
+        assert!(line.starts_with("▌ Update: line one line two"), "{line:?}");
+        assert!(line.ends_with("(+1) ctrl+g dismiss"), "{line:?}");
+
+        // Narrow terminal drops the hint to keep the message readable.
+        let mut c = canvas(20, 1);
+        let all = c.area();
+        let at = draw_toast_strip(&mut c, all, &[second]);
+        assert_eq!(at, [Some(all)]);
+        assert!(screen(&c)[0].starts_with("▌ Update: line one"), "{:?}", screen(&c));
+    }
+
+    /// The strip as tall as it wants to be, in an 80 column terminal.
+    fn strip(toasts: &[Toast], most: u16) -> Vec<String> {
+        let mut c = canvas(80, toast_strip_height(toasts, 80, most));
+        let all = c.area();
+        draw_toast_strip(&mut c, all, toasts);
+        screen(&c)
+    }
+
+    #[test]
+    fn toast_strip_grows_only_for_what_does_not_fit_on_a_line() {
+        assert_eq!(toast_strip_height(&[], 80, 4), 1);
+        let toast = |text: &str| Toast::new(Severity::Error, text, 1.0);
+        for (len, hint) in [(62, true), (63, false), (78, false)] {
+            let lines = strip(&[toast(&"x".repeat(len))], 4);
+            assert_eq!(lines.len(), 1, "{len}");
+            assert!(lines[0].contains(&"x".repeat(len)));
+            assert_eq!(lines[0].ends_with("ctrl+g dismiss"), hint, "{len}");
+        }
+        // The hint gets a line of its own if the last one is full.
+        let lines = strip(&[toast(&"x".repeat(156))], 4);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2].split_whitespace().collect::<Vec<_>>(), ["▌", "ctrl+g", "dismiss"]);
+
+        // Every word of a long message can be read, and every line has the edge.
+        let words: Vec<String> = (0..35).map(|i| format!("word{i}")).collect();
+        let lines = strip(&[toast("older"), toast(&words.join(" "))], 4);
+        assert!((3..=4).contains(&lines.len()), "{lines:?}");
+        assert!(lines.iter().all(|l| l.starts_with("▌ ")), "{lines:?}");
+        assert!(lines.last().unwrap().ends_with("(+1) ctrl+g dismiss"), "{lines:?}");
+        let shown = lines.join(" ");
+        assert!(words.iter().all(|w| shown.split_whitespace().any(|s| s == w)), "{lines:?}");
+
+        // Longer still: cut, and it says so.
+        let lines = strip(&[toast(&"漢字 word ".repeat(100))], 4);
+        assert_eq!(lines.len(), 4);
+        assert!(lines[3].contains('…') && lines[3].ends_with("ctrl+g dismiss"), "{lines:?}");
     }
 
     fn plain(source: &str) -> Vec<String> {

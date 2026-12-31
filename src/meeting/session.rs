@@ -7,7 +7,7 @@
 //! The child's stdin is a lifeline: "stop" ends the recording, "discard" also deletes it, and the
 //! pipe closing is like "stop", so the meeting is finished in the background even if the front end is killed.
 
-use std::io::{self, BufRead, BufReader, PipeReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,13 @@ pub enum State {
     Finishing,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageLevel {
+    Info,
+    Warning,
+    Error,
+}
+
 /// What the child reported. Level events only change `MeetingSession::level`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionEvent {
@@ -33,16 +40,23 @@ pub enum SessionEvent {
         excerpt: Option<String>,
         warning: Option<String>,
     },
-    Message(String),
+    Message {
+        text: String,
+        level: MessageLevel,
+    },
     Finishing,
     Finished {
         name: String,
         /// Nobody has said which speaker is the user, and someone was on the microphone.
         you_open: bool,
+        /// False when finalize had errors (missing chunks, failed summary, save failure).
+        ok: bool,
     },
+    /// Stopped before capture began, as asked.
+    Cancelled,
     /// The recording was thrown away, as asked.
     Discarded,
-    /// The very last event, always sent. `detail`: the child's last words when it failed.
+    /// The very last event, always sent. `detail`: the child's error or crash diagnostic on failure.
     Exited {
         code: Option<i32>,
         finished: bool,
@@ -94,17 +108,13 @@ pub fn command(device: Option<&str>) -> Command {
     command
 }
 
-/// Start `command` in a session of its own, so that a Ctrl-C or a closing terminal doesn't reach
-/// it, with stderr joined to stdout so that nothing is ever printed over the front end.
-fn spawn_detached(mut command: Command, stdin: Stdio) -> io::Result<(Child, PipeReader)> {
-    let (output, writer) = io::pipe()?;
-    command.stdin(stdin).stdout(writer.try_clone()?).stderr(writer);
+/// Give the child its own session so a Ctrl-C or a closing terminal doesn't reach it.
+fn detached(mut command: Command) -> Command {
     // SAFETY: setsid is async-signal-safe, and nothing else happens between fork and exec.
     unsafe {
         command.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
     }
-    // `command` goes out of scope here and with it our ends of the pipe: the reader sees the end.
-    Ok((command.spawn()?, output))
+    command
 }
 
 /// As Python's `returncode`: the negated signal number for a killed child.
@@ -115,29 +125,57 @@ fn exit_code(status: ExitStatus) -> Option<i32> {
 /// Write a meeting's summary again, in a process that outlives the front end. Blocks; returns
 /// whether it worked and the last thing it said.
 pub fn summarize(meeting_id: &str) -> (bool, String) {
+    run_to_end(summarize_command(meeting_id))
+}
+
+fn summarize_command(meeting_id: &str) -> Command {
     let mut command = whisperer();
     command.args(["meetings", "summarize", meeting_id]);
-    run_to_end(command)
+    command
+}
+
+/// Retry failed chunks and rewrite transcript and summary for a meeting, in a process that outlives
+/// the front end. Blocks; returns whether it worked and the last relevant thing it said.
+pub fn finalize(meeting_id: &str) -> (bool, String) {
+    run_to_end(finalize_command(meeting_id))
+}
+
+fn finalize_command(meeting_id: &str) -> Command {
+    let mut command = whisperer();
+    command.args(["meetings", "finalize", meeting_id]);
+    command
 }
 
 fn run_to_end(command: Command) -> (bool, String) {
-    let (mut child, mut output) = match spawn_detached(command, Stdio::null()) {
-        Ok(started) => started,
-        Err(e) => return (false, e.to_string()),
-    };
+    run_one_off(command).unwrap_or_else(|e| (false, e.to_string()))
+}
+
+fn run_one_off(command: Command) -> io::Result<(bool, String)> {
+    // Plain-text subcommand. One pipe keeps both streams in order.
+    let (mut output, writer) = io::pipe()?;
+    let mut cmd = detached(command);
+    cmd.stdin(Stdio::null()).stdout(writer.try_clone()?).stderr(writer);
+    let mut child = cmd.spawn()?;
+    drop(cmd); // it holds our writers, and reading ends only when all are closed
     let mut said = Vec::new();
     let _ = output.read_to_end(&mut said); // what arrived before a failure still counts
-    let status = match child.wait() {
-        Ok(status) => status,
-        Err(e) => return (false, e.to_string()),
-    };
+    let status = child.wait()?;
     let said = String::from_utf8_lossy(&said);
-    let last = said.trim().lines().next_back().map(str::to_owned);
-    (status.success(), last.unwrap_or_else(|| format!("exit {}", exit_code(status).unwrap_or(-1))))
+    let lines: Vec<&str> = said.trim().lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    // `finalize` prints "saved to <path>" even on failure; keep the actual failure line when it did.
+    let last = if status.success() {
+        lines.last().copied()
+    } else {
+        lines.iter().rev().find(|l| !l.starts_with("saved to ")).or(lines.last()).copied()
+    };
+    Ok((
+        status.success(),
+        last.map(str::to_owned).unwrap_or_else(|| format!("exit {}", exit_code(status).unwrap_or(-1))),
+    ))
 }
 
 impl MeetingSession {
-    /// `on_event` is called on a reader thread.
+    /// `on_event` can be called concurrently by the stdout and stderr readers.
     pub fn new(on_event: impl Fn(SessionEvent) + Send + Sync + 'static, command: MakeCommand) -> Self {
         let inner = Mutex::new(Inner::new(State::Idle));
         MeetingSession { shared: Arc::new(Shared { on_event: Box::new(on_event), inner }), command }
@@ -160,7 +198,11 @@ impl MeetingSession {
     }
 
     fn launch(&self, device: Option<&str>) -> io::Result<()> {
-        let (mut child, output) = spawn_detached((self.command)(device), Stdio::piped())?;
+        let mut child = detached((self.command)(device))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
         {
             let mut inner = lock(&self.shared.inner);
             let mut stdin = child.stdin.take();
@@ -173,7 +215,7 @@ impl MeetingSession {
         let shared = self.shared.clone();
         let reader = std::thread::Builder::new().name("whisperer-meeting-events".into());
         // If this fails the closure is dropped, the lifeline closes and the child finishes alone.
-        reader.spawn(move || shared.read(child, output)).map(drop).inspect_err(|_| self.close())
+        reader.spawn(move || shared.read(child)).map(drop).inspect_err(|_| self.close())
     }
 
     /// End the recording; the child then writes the transcript and the summary.
@@ -221,21 +263,45 @@ impl Drop for MeetingSession {
 }
 
 impl Shared {
-    fn read(&self, mut child: Child, output: PipeReader) {
-        let (mut detail, mut finished) = (String::new(), false);
-        let mut output = BufReader::new(output);
-        let mut line = Vec::new();
-        while matches!(output.read_until(b'\n', &mut line), Ok(n) if n > 0) {
-            let text = String::from_utf8_lossy(&line).trim().to_owned();
-            line.clear();
-            let event: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            let Some(kind) = event["event"].as_str() else {
-                // A warning or a panic message.
-                if !text.is_empty() {
-                    detail = text;
-                }
+    fn read_stderr(&self, stderr: impl Read) -> Option<String> {
+        let mut diagnostic = None;
+        let mut panic: Option<String> = None;
+        let mut backtrace = false;
+        for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&line);
+            let text = line.trim();
+            if let Some(warning) = text.strip_prefix("whisperer: ") {
+                (self.on_event)(SessionEvent::Message { text: warning.into(), level: MessageLevel::Warning });
+            } else if text == "stack backtrace:" {
+                backtrace = true;
+            } else if text.contains("panicked at") {
+                panic = Some(text.to_owned());
+                backtrace = false;
+            } else if backtrace || text.is_empty() || text.contains("RUST_BACKTRACE") {
                 continue;
-            };
+            } else if let Some(header) = &mut panic {
+                // Rust usually prints the panic payload on the line after the location.
+                if header.ends_with(':') {
+                    header.push(' ');
+                    header.push_str(text);
+                }
+            } else {
+                diagnostic = Some(text.to_owned());
+            }
+        }
+        panic.or(diagnostic)
+    }
+
+    fn read(self: Arc<Self>, mut child: Child) {
+        let output = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
+        let shared = self.clone();
+        let reader = std::thread::Builder::new().name("whisperer-meeting-stderr".into());
+        let diagnostics = reader.spawn(move || shared.read_stderr(stderr));
+        let (mut error, mut message, mut finished) = (None, None, false);
+        for line in BufReader::new(output).split(b'\n').map_while(Result::ok) {
+            let Ok(event) = serde_json::from_slice::<Value>(&line) else { continue };
+            let Some(kind) = event["event"].as_str() else { continue };
             let string = |key: &str| event[key].as_str().map(str::to_owned);
             let report = {
                 let mut inner = lock(&self.inner);
@@ -246,8 +312,20 @@ impl Shared {
                     }
                     "status" => Some(SessionEvent::Status { excerpt: string("excerpt"), warning: string("warning") }),
                     "message" => {
-                        detail = string("text").unwrap_or_default();
-                        Some(SessionEvent::Message(detail.clone()))
+                        let text = string("text").unwrap_or_default();
+                        let level = match event["level"].as_str() {
+                            Some("error") => MessageLevel::Error,
+                            Some("warning") => MessageLevel::Warning,
+                            _ => MessageLevel::Info,
+                        };
+                        if !text.is_empty() {
+                            if level == MessageLevel::Error {
+                                error = Some(text.clone());
+                            } else {
+                                message = Some(text.clone());
+                            }
+                        }
+                        Some(SessionEvent::Message { text, level })
                     }
                     "started" => {
                         if inner.state == State::Starting {
@@ -259,6 +337,10 @@ impl Shared {
                         (inner.state, inner.level) = (State::Finishing, 0.0);
                         Some(SessionEvent::Finishing)
                     }
+                    "cancelled" => {
+                        finished = true;
+                        Some(SessionEvent::Cancelled)
+                    }
                     "discarded" => {
                         finished = true;
                         Some(SessionEvent::Discarded)
@@ -268,6 +350,7 @@ impl Shared {
                         Some(SessionEvent::Finished {
                             name: string("name").unwrap_or_default(),
                             you_open: event["you_open"].as_bool().unwrap_or(false),
+                            ok: event["ok"].as_bool().unwrap_or(true),
                         })
                     }
                     _ => None,
@@ -278,10 +361,14 @@ impl Shared {
             }
         }
         let code = child.wait().ok().and_then(exit_code);
+        // All warnings must have reached the front end before Exited, even on success.
+        let diagnostic = match diagnostics {
+            Ok(reader) => reader.join().unwrap_or_default(),
+            Err(e) => Some(e.to_string()),
+        };
         *lock(&self.inner) = Inner::new(State::Idle);
-        if code == Some(0) {
-            detail.clear();
-        }
+        // Older children reported failures as plain messages.
+        let detail = if code == Some(0) { String::new() } else { error.or(diagnostic).or(message).unwrap_or_default() };
         (self.on_event)(SessionEvent::Exited { code, finished, detail });
     }
 }
@@ -371,7 +458,7 @@ echo '{"event": "finished", "id": "x", "name": "Sync", "you_open": true}'
             seen,
             [
                 SessionEvent::Finishing,
-                SessionEvent::Finished { name: "Sync".into(), you_open: true },
+                SessionEvent::Finished { name: "Sync".into(), you_open: true, ok: true },
                 SessionEvent::Exited { code: Some(0), finished: true, detail: String::new() },
             ]
         );
@@ -469,6 +556,111 @@ echo '{"event": "finished", "id": "x", "name": "Sync", "you_open": true}'
     }
 
     #[test]
+    fn stderr_warnings_arrive_live_and_before_a_successful_exit() {
+        let rig = Rig::script(
+            r#"
+echo '{"event":"started"}' >&2
+printf '%262144s\n' '' >&2
+echo 'whisperer: ignored option' >&2
+read -r line
+echo 'whisperer: no speaker labels' >&2
+echo '{"event":"finished","name":"Sync"}'
+"#,
+            Path::new(""),
+        );
+        rig.session.start(None);
+        let warning = |text: &str| SessionEvent::Message { text: text.into(), level: MessageLevel::Warning };
+        // More than a pipeful on stderr before any stdout, followed by a wait for our stop.
+        assert_eq!(rig.until(|_| true), [warning("ignored option")]);
+        rig.session.stop();
+        let mut seen = rig.until(|e| matches!(e, SessionEvent::Exited { .. }));
+        assert_eq!(seen.pop(), Some(SessionEvent::Exited { code: Some(0), finished: true, detail: String::new() }));
+        // Either pipe can be read first.
+        assert_eq!(seen.len(), 2);
+        assert!(seen.contains(&warning("no speaker labels")));
+        assert!(seen.contains(&SessionEvent::Finished { name: "Sync".into(), you_open: false, ok: true }));
+    }
+
+    #[test]
+    fn cancelling_before_recording_and_finished_with_errors_are_parsed() {
+        let rig = Rig::script(r#"echo '{"event":"cancelled"}'; exit 1"#, Path::new(""));
+        rig.session.start(None);
+        assert_eq!(
+            rig.until(|e| matches!(e, SessionEvent::Exited { .. })),
+            [SessionEvent::Cancelled, SessionEvent::Exited { code: Some(1), finished: true, detail: String::new() }]
+        );
+
+        let rig = Rig::script(
+            r#"echo '{"event":"finished","name":"Sync","you_open":true,"ok":false}'; exit 1"#,
+            Path::new(""),
+        );
+        rig.session.start(None);
+        assert_eq!(
+            rig.until(|e| matches!(e, SessionEvent::Exited { .. })),
+            [
+                SessionEvent::Finished { name: "Sync".into(), you_open: true, ok: false },
+                SessionEvent::Exited { code: Some(1), finished: true, detail: String::new() },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_panic_survives_the_backtrace_and_its_hint() {
+        let rig = Rig::script(
+            r#"
+echo '{"event":"message","text":"starting"}'
+echo "thread 'main' panicked at src/main.rs:42:1:" >&2
+echo 'recorder failed' >&2
+echo 'stack backtrace:' >&2
+echo '   0: std::panicking::begin_panic' >&2
+echo 'note: run with `RUST_BACKTRACE=full` for a verbose backtrace.' >&2
+exit 101
+"#,
+            Path::new(""),
+        );
+        rig.session.start(None);
+        assert_eq!(
+            rig.exited(),
+            (Some(101), false, "thread 'main' panicked at src/main.rs:42:1: recorder failed".into())
+        );
+
+        let rig = Rig::script(
+            r#"echo "thread 'main' panicked at 'boom'" >&2
+echo 'note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace' >&2
+exit 101"#,
+            Path::new(""),
+        );
+        rig.session.start(None);
+        assert_eq!(rig.exited(), (Some(101), false, "thread 'main' panicked at 'boom'".into()));
+    }
+
+    #[test]
+    fn messages_have_levels_and_a_structured_error_wins_over_stderr_and_later_notices() {
+        let rig = Rig::script(
+            r#"
+echo '{"event":"message","text":"legacy"}'
+echo '{"event":"message","level":"info","text":"opening"}'
+echo '{"event":"message","level":"error","text":"capture denied"}'
+echo '{"event":"message","level":"warning","text":"no recording saved"}'
+echo 'unrelated stderr' >&2
+exit 1
+"#,
+            Path::new(""),
+        );
+        rig.session.start(None);
+        assert_eq!(
+            rig.until(|e| matches!(e, SessionEvent::Exited { .. })),
+            [
+                SessionEvent::Message { text: "legacy".into(), level: MessageLevel::Info },
+                SessionEvent::Message { text: "opening".into(), level: MessageLevel::Info },
+                SessionEvent::Message { text: "capture denied".into(), level: MessageLevel::Error },
+                SessionEvent::Message { text: "no recording saved".into(), level: MessageLevel::Warning },
+                SessionEvent::Exited { code: Some(1), finished: false, detail: "capture denied".into() },
+            ]
+        );
+    }
+
+    #[test]
     fn a_child_that_dies_says_why() {
         let nowhere = Path::new("");
         let rig = Rig::script(r#"echo '{"event": "message", "text": "no API key"}'; exit 1"#, nowhere);
@@ -500,6 +692,10 @@ echo '{"event": "finished", "id": "x", "name": "Sync", "you_open": true}'
             run_to_end(c)
         };
         assert_eq!(sh("echo one; echo 'saved to x' >&2; echo"), (true, "saved to x".into()));
+        assert_eq!(
+            sh("echo 'summary failed: HTTP 500'; echo 'saved to /tmp/m'; exit 1"),
+            (false, "summary failed: HTTP 500".into())
+        );
         assert_eq!(sh("exit 3"), (false, "exit 3".into()));
         // A session of its own: the shell leads its process group, unlike a plain child of ours.
         assert_eq!(sh(r#"[ "$(ps -o pgid= -p $$ | tr -d ' ')" = $$ ] && echo own"#), (true, "own".into()));
@@ -513,5 +709,11 @@ echo '{"event": "finished", "id": "x", "name": "Sync", "you_open": true}'
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(args, ["meetings", "start", "--events", "-d", "USB Mic"]);
         assert_eq!(command(None).get_args().count(), 3);
+
+        let id = "2026-12-21_10-00-00";
+        for (cmd, action) in [(summarize_command(id), "summarize"), (finalize_command(id), "finalize")] {
+            assert_eq!(cmd.get_program(), std::env::current_exe().unwrap());
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["meetings", action, id]);
+        }
     }
 }

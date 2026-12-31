@@ -52,7 +52,7 @@ Check: `whisperer --version`, `whisperer key` (key source and remaining credit),
 
 ```bash
 cargo run                     # dashboard (needs a TTY)
-cargo test                    # ~600 tests, ~10 s, no network, no real Keychain/mic
+cargo test                    # ~815 tests, ~10 s, no network, no real Keychain/mic
 cargo clippy --all-targets && cargo fmt
 sh scripts/test-install.sh    # install.sh and uv_package.py, with fake curl, uv, git and cargo
 ```
@@ -66,9 +66,10 @@ it a temporary directory. Keep it that way; to try the real program without touc
 files, set `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME`. Dashboard tests drive the whole app
 with keys and clicks and read the screen as text (`tui/testing.rs`, `tui/tests.rs`).
 
-Sleep, a closing terminal, real ⌘V, the event tap and ScreenCaptureKit are not covered by
-tests; try them by hand after changing `hotkey.rs`, `typer.rs`, `recorder.rs`, `meeting/capture.rs` or
-`tui/runner.rs`.
+Sleep, a closing terminal, real ⌘V, the event tap and real audio devices are not covered by
+tests; try them by hand after changing `hotkey.rs`, `typer.rs`, `recorder.rs`, `meeting/capture.rs`,
+`meeting/tap.rs` or `tui/runner.rs`. `cargo run --example capture -- [SECONDS] [MIC]` runs the meeting capture alone and prints
+loudness and alignment (nothing is saved or sent); run it from a terminal that has the permissions.
 
 ## Layout (`src/`)
 
@@ -90,7 +91,7 @@ tests; try them by hand after changing `hotkey.rs`, `typer.rs`, `recorder.rs`, `
 | `bench.rs` | WER/latency/cost comparison on recorded clips |
 | `plain.rs`, `indicator.rs` | plain-mode front end |
 | `update.rs` | self-update from GitHub releases |
-| `meeting/` | `whisperer meetings start`: `capture.rs` (ScreenCaptureKit mic + system audio), `chunker.rs`, `channels.rs` (who is on the mic, who on the call), `pipeline.rs` (diarized STT per chunk), `voices.rs` (the same speaker across chunks, by voice), `speakers.rs` (labels, render; matching by text as the fallback), `summary.rs`, `cleanup.rs` (transcript cleanup), `store.rs` (meeting folders), `labels.rs` (names and "You", samples per speaker; UI- and capture-free), `query.rs` (read-only queries: list, transcript turns, notes, fuzzy search), `mcp.rs` (stdio MCP server over `query`), `mcp_install.rs` (register with Claude), `session.rs` (UI-free: run a meeting in a child process, for the dashboard), `cli.rs` (recording, `finalize`, `meetings`) |
+| `meeting/` | `whisperer meetings start`: `capture.rs` (mic + system audio: threads, reopening devices, resampling), `tap.rs` (system audio from a Core Audio process tap), `chunker.rs`, `channels.rs` (who is on the mic, who on the call), `pipeline.rs` (diarized STT per chunk), `voices.rs` (the same speaker across chunks, by voice), `speakers.rs` (labels, render; matching by text as the fallback), `summary.rs`, `cleanup.rs` (transcript cleanup), `store.rs` (meeting folders), `labels.rs` (names and "You", samples per speaker; UI- and capture-free), `query.rs` (read-only queries: list, transcript turns, notes, fuzzy search), `mcp.rs` (stdio MCP server over `query`), `mcp_install.rs` (register with Claude), `session.rs` (UI-free: run a meeting in a child process, for the dashboard), `cli.rs` (recording, `finalize`, `meetings`) |
 | `tui/` | dashboard: `runner.rs` (the terminal and the main loop), `app.rs` (dashboard screen, dispatch), `ui.rs` (canvas, keys, form and text widgets), `widgets.rs`, `views.rs` (status box), `system.rs` (what screens may do to the outside), `onboarding.rs`, `settings.rs`, `meeting_settings.rs`, `speakers.rs` (name a meeting's speakers), `pickers.rs`, `keyterms.rs`, `guide.rs`, `fulltext.rs`, `meetings.rs` (recording bar, list, details) |
 
 `pyproject.toml` and `scripts/uv_package.py` are only for installs of 0.9 and older, which update with `uv tool
@@ -105,7 +106,7 @@ User files: `~/.config/whisperer/config.toml`, `~/.config/whisperer/keyterms.txt
 ## Conventions
 
 - New config options go in `config::options()` (default + help text); precedence is
-  flag > `WHISPERER_*` env > config file > default. Add them to the README table.
+  flag > `WHISPERER_*` env > config file > default.
 - Defaults: transcription `microsoft/mai-transcribe-2.5`, cleanup
   `openai/gpt-6-luna` with the guide on. Change them in
   `lib.rs` (`DEFAULT_MODEL`) / `cleanup::DEFAULT_CLEANUP_MODEL` and update the
@@ -134,7 +135,7 @@ User files: `~/.config/whisperer/config.toml`, `~/.config/whisperer/keyterms.txt
   SHA-256, `--version` of the new program, then an atomic rename over the installed file. The
   running process keeps the old version until restarted; there is deliberately no restart
   offer. A copy in a cargo build folder gets `git pull && cargo build --release` advice instead.
-- `build.rs` links ScreenCaptureKit weakly, so dictation works on macOS older than 12.3.
+- `tap.rs` looks up the process tap functions (macOS 14.2+) at run time, so dictation works on older macOS. Don't link to them.
 
 ## Behaviour details
 
@@ -153,7 +154,12 @@ format (a PDF or bitmap of an Excel range) would delay the paste. Other options:
 `save_dir` (keep every clip, saved before transcription, with a draft transcript),
 `prompt`, `keyterms`, `cleanup_*`, `draft_model`/`bench_models`. Enum options carry
 `choices`; a bad value in config.toml is ignored with a warning (`config::problem`) and
-`config set` refuses it. Config and `keyterms.txt` writes resolve symlinks first and use sibling temp files + rename (`util::write_atomic`) so symlinked dotfiles stay intact.
+`config set` refuses it. In the dashboard, `SettingsScreen` validates `hotkey` (`Combo::parse`),
+`max_record_seconds` and `history_size` inline on Save (keeping the modal open and preserving edits
+rather than silently reverting; blank numeric fields are rejected instead of turning into `0`), and
+notifications move to a reserved strip above the footer (`ui::draw_toast_strip`, one row for short
+messages and wrapping up to a fifth of the screen height for long errors) whenever a
+modal is open, with `Ctrl+G` dismissing the newest notification globally. Config and `keyterms.txt` writes resolve symlinks first and use sibling temp files + rename (`util::write_atomic`) so symlinked dotfiles stay intact.
 
 **Reliability.** Each dictation runs on a frozen copy of `Settings`. Clips are written
 0600 in 0700 directories with millisecond names that never overwrite. When transcription
@@ -219,7 +225,7 @@ everything else); thinking made the flash models slower (Qwen 3.7 Flash median 0
 (cleanup can never lose the transcript), after its
 deadline (6 s + 1 s per 250 characters, max 20 s, all retries included), or on output
 under 0.4× (0.2× for inputs under 150 characters, which are often mostly fillers and a correction) or over 1.3× the input length, the raw transcript is inserted and the reason
-logged. `<transcript>`/`<clean>` inside the transcript are escaped. Rules: keep the language mix, never
+logged. A missing or empty API key fails locally before sending any HTTP request. `<transcript>`/`<clean>` inside the transcript are escaped. Rules: keep the language mix, never
 translate, treat dictated questions as text, not prompts.
 
 **Model benchmarks** (Dec 2026). Compare models on the same clips. The Dec 19 references
@@ -266,7 +272,9 @@ not already running, the chime gets 0.3 s of -66 dBFS noise first.
 Stored by name; if unplugged, falls back to the system default and switches back when
 it returns. In the dashboard, `devices::watch_inputs` registers CoreAudio HAL listeners
 (device list and default input, on HAL's own thread) and
-debounces updates to keep the Mic row live without polling. Bluetooth headset mics drop to
+debounces updates to keep the Mic row live without polling. In `MicPicker`, an unplugged configured
+mic stays visible as its own focused `(not connected)` row (with System default marked `· in use`) so
+Enter preserves it without overwriting config, and selection follows device identity across refreshes. Bluetooth headset mics drop to
 call quality, so the built-in mic is often better.
 
 **History.** `history.jsonl` (mode 0600) stores raw and cleaned text, models, duration
@@ -279,15 +287,39 @@ and cost, trimmed to `history_size`. Since Dec 2026 also timings in seconds (`qu
 and p95 per stage, per model/provider, and the cleanup fallback rate. The dashboard shows
 "last $x in 1.4s" and the details view (v) the per-stage breakdown.
 
-**Meetings** (`meeting/`; macOS 15+). `whisperer meetings start` captures mic + system audio with
-ScreenCaptureKit; Screen Recording is a meeting-only permission (`Permission::ScreenRecording`,
-not in `permissions::DICTATION`, so dictation never asks). `meeting.lock` allows one meeting at a
-time. Gotchas of the SCK recipe: the content filter must be display-scoped (a main-display
-filter, no windows); samples arrive on a dispatch queue of our own; capture is asked for 16 kHz mono, and when SCK delivers
-48 kHz it is resampled. macOS's capture daemon (`replayd`) needs 15 s to give up on audio that doesn't start and refuses a
-stop (-3808) until then; a client that quits earlier leaves it recording the screen until `replayd` restarts (seven such
-sessions on Dec 25 2026, all started in a dark wake, when audio hardware is off). So `capture.rs` refuses to start in a dark wake
-and otherwise waits 20 s. A locked screen alone is fine. Don't test capture while the Mac sleeps. The chunker mixes the two streams and cuts at a quiet stretch (under -50 dBFS or 6 dB over the noise floor) after
+**Meetings** (`meeting/`; macOS 15+). `whisperer meetings start` captures the mic with an `AudioQueue` (`recorder::Stream`, as
+dictation) and system audio with a global Core Audio process tap (`tap.rs`). Screen Recording is a meeting-only permission
+(`Permission::ScreenRecording`, not in `permissions::DICTATION`, so dictation never asks). `meeting.lock` allows one meeting at a
+time. It was ScreenCaptureKit until Dec 2026, which left out FaceTime and iPhone calls (played by the daemons `avconferenced` /
+`callservicesd`) and could leave macOS recording the screen. Measured on macOS 26.7.3 (Dec 29 2026) before the switch:
+- A global tap hears FaceTime, on loudspeakers and on a Bluetooth headset in 16 kHz call mode, without gaps.
+- The tap is an input of a private aggregate device, which needs a real output device as its clock. `devices::clock_outputs()` ranks non-aggregate output candidates (built-in speakers first, not headphones
+  in the jack, a device of their own that goes when unplugged), whatever
+  is being listened to: switching outputs during a call caused no gap and needs no reopening. Drift against the host clock was
+  0.5 ms in 2 min; the chunker absorbs it. On a duplex clock device, `configure_stream_usage` disables the clock's input streams and `on_io` validates the callback's input buffer layout before reading the trailing tap buffers; if all clock candidates fail, a tap-only aggregate is tried as a fallback. `on_io` checks `stopped` before touching output buffers, and `Tap::drop` drains `in_flight` callbacks before destroying the aggregate device and tap (freeing `Context`/`Ring` cleanly unless the 200 ms drain times out).
+- Screen Recording is enough for a tap: it worked from Ghostty, which has no `NSAudioCaptureUsageDescription` (nor have Terminal and
+  Zed; VS Code and Rex do) and was never asked about system audio. Without either permission a tap is reported to succeed and deliver zeros.
+- A silent call is about -141 dB, not zero, but an app with an output running can deliver exact zeros for long. So `Health::deaf`
+  only warns if apps have been playing for 30 s in all and nothing but zeros has come since the recording began. The advice names the
+  permission, once then and once more at the end (whoever is on a call isn't looking at the terminal).
+- The first buffer of an `AudioQueue` has no host time.
+
+CoreAudio's callbacks never wait for another thread (`tap::on_io` is lock-free and allocation-free into an SPSC ring buffer drained by `whisperer-tap`, and `Source`'s health state is atomic); one thread feeds the chunker, which encodes and writes finished chunks; a third
+(`Keeper`) opens the devices and looks at them every second (with a watchdog that flags `UNRESPONSIVE` after `HUNG_AFTER` = 10 s if a CoreAudio open/close call hangs, and ends capture after `DEAD_AFTER` = 30 s if neither side has delivered audio). It reopens a side that is dead (including an `AudioQueue` that stopped running or a tap whose sub-tap or clock subdevice detached), has changed its rate or has delivered nothing for 5 s
+(a tap also after 10 s of zeros while an app plays, see below),
+and moves the mic to the chosen device when it is there (also if it was away at the start), else to the system default. A mic
+that works stays open until the better one has opened; one that opens but delivers nothing is passed over for a minute.
+If the chosen mic can't be opened at the start, the default is used and `meetings start` says so. A mic that delivers only zeros for 30 s is
+probably muted: that is shown (`Health::mute`) but the mic is kept, since whoever muted it doesn't want another one on. The
+recording ends when it is asked to (`capture::End`, set by `Control`), not when `Capture::stop` runs: opening or closing a
+device or saving a checkpoint can take seconds, and `duration_s`/`ended` are anchored to that `End` timestamp. The queue is bounded (`BACKLOG`): if the
+disk hangs, audio is dropped and counted in `Health::callback_errors` instead of filling the memory. The channels stay in step by host time.
+On macOS 26 a tap can reportedly turn to zeros for good after some minutes while its callbacks go on
+([Apple forum 825780](https://developer.apple.com/forums/thread/825780); not seen here), and only a new tap and aggregate device help. Nothing tells
+that from an app that is silent, so the keeper replaces the tap after 10 s of zeros while an app plays, then after 20, 40 and every 60 s until
+there is sound (`SILENT_AFTER`). It doesn't warn: with an idle app that would be a false alarm for the whole meeting. The tap
+runs at the output's rate, so it is resampled here with a windowed sinc. Capture refuses to start in a dark wake, when audio hardware is off.
+The chunker mixes the two streams and cuts at a quiet stretch (under -50 dBFS or 6 dB over the noise floor) after
 3 minutes (`MIN_CHUNK_S`; half of `meeting_chunk_seconds` if shorter, so there is time to find a pause)
 or at `meeting_chunk_seconds`, so a chunk stays under the 25 MB multipart cap (mono 16 kHz
 FLAC). Layout: `DATA_DIR/meetings/<id>/{meta.json, chunks/NNNN.flac, transcript.raw.md,
@@ -336,26 +368,20 @@ only the headers of `transcript.md`, and `labels::carry_over` moves names and `y
 voices (two short in-room recordings spliced with TTS callers, 12 variants, Dec 2026), at most 4 of ~430 words per
 meeting were put on the wrong side of the call. Not measured on real calls.
 Key terms go to the diarizing endpoint as one form field each: a JSON list counts as one term, limited to 100 characters.
-Dictation settings that apply: `device` (the CoreAudio UID is SCK's
-`microphoneCaptureDeviceID`; `meetings start -d`), `language`, key terms (STT, cleanup and summary; after a
+Dictation settings that apply: `device` (`meetings start -d`), `language`, key terms (STT, cleanup and summary; after a
 400 the pipeline stops sending them to STT and says so once), `cleanup_model` (unless `meeting_cleanup_model` is set)/`_instructions`/`_reasoning`/
 `_routing`. `meeting_cleanup` replaces the `cleanup` switch. The cleanup guide is left out on purpose: its
 examples keep spoken Finnish, meetings are turned into standard written language.
 All requests follow `data_policy` (default `zdr`); `meeting_model` must have an
-endpoint that diarizes under it (`meeting_model_problem`), checked before recording.
+endpoint that diarizes under it (`meeting_model_problem`), checked after acquiring `meeting.lock` and before recording.
 
-**Meetings: known gaps and future tests** (Dec 23 2026; nothing here is built).
-- *FaceTime: the call side is silent.* A FaceTime audio call on macOS 26.7.3 (AirPods as output) was recorded with the system
-  channel at digital zero, while the mic and a few other Mac sounds came through. Other apps report the same for FaceTime and iPhone
-  calls taken on the Mac: the audio is played by the daemons `avconferenced` / `callservicesd`, which ScreenCaptureKit
-  leaves out (altic-dev/FluidVoice#1530, tenequm/blackbox#49). Zoom and Meet in a browser are reported to work. README, `meetings help
-  start` and the recording bar warn about it; remove those notes when it is fixed.
-  Trial: a Core Audio process tap (`AudioHardwareCreateProcessTap` with a global `CATapDescription` that excludes only
-  our own process, in a private aggregate device, not auto-started; macOS 14.2+). First a stand-alone script that prints only
-  loudness, run from the user's terminal during a FaceTime call, with speakers and with AirPods. Settle: does the
-  tap hear the call; does it get permission when the responsible app is a terminal (a refused tap reports success
-  and delivers zeros, reportedly also when the app lacks `NSAudioCaptureUsageDescription`); do its timestamps line up with SCK's
-  mic. If it works, use it for the system channel with SCK as the fallback, and warn when the call side stays at zero.
+**Meetings: known gaps and future tests** (Dec 29 2026; nothing here is built).
+- *Alignment with a Bluetooth mic* is not measured. The built-in mic heard the loudspeakers 20 ms after the tap (`capture` example,
+  Dec 29 2026, macOS 26.7.3); `channels.rs` tolerates the mic being about 0.2 s early or 0.4 s late.
+- *Not tried*: unplugging devices during a real meeting, sleep during one, a Mac without a built-in output, macOS 15.
+- *Asking for the permission*: Chromium finds out by writing a tap's description back (`tap::probe`, which creates a tap without an aggregate device and gets `!hog` when denied; the `capture` example prints the outcome). `permissions::granted(ScreenRecording)` checks `CGPreflightScreenCaptureAccess()` first and falls back to `tap::probe().is_ok()` so apps granted "System Audio Recording Only" work too. Still verify `tap::probe` with Screen Recording only and with System Audio Recording Only.
+- *System audio permission only*: macOS has a lighter one than Screen Recording ("System Audio Recording Only"), but only apps with
+  `NSAudioCaptureUsageDescription` can ask for it, and only private API says whether it is granted.
 - *Boosting faint speech, for in-person meetings.* People far from the mic come in at about -55 to -65 dBFS (someone close:
   -20 to -35) and are transcribed and diarized badly. One trial on one 5.6 min Finnish recording, a slow gain
   towards -26 dBFS of at most +30 dB on everything quiet: 30 -> 39 turns, 5 -> 4 speakers, several garbled words became right ("Ovenaste
@@ -367,15 +393,14 @@ endpoint that diarizes under it (`meeting_model_problem`), checked before record
 
 **Meetings in the dashboard.** The TUI never uses `capture` or `meeting::cli`: `MeetingSession` (`meeting/session.rs`)
 starts `whisperer meetings start --events` (this same program) in its own session and reads JSON lines (`started`,
-`level` ~10/s, `status`, `message`, `finishing`, `finished`; `SessionEvent`), then adds
+`level` ~10/s, `status` with concise bar warnings, `message` with `MessageLevel`, `finishing`, `finished` with `ok`, `cancelled`, `discarded`; `SessionEvent`), then adds
 `exited`. A separate process so that a meeting survives whatever happens to the dashboard. stdin is the
 lifeline: `stop` ends the recording, `discard` also deletes it (`Pipeline::abandon` first, so that a late answer can't
 write the folder again; event `discarded`), end of file is like `stop` (front end quit, crashed or killed; checked with
-`kill -9`), after which the child writes nothing more and finishes the meeting. stderr joins stdout so nothing prints over the
-TUI. The recording bar has a state of its own, so dictation keeps working and showing its state. Stopping, discarding
+`kill -9`), after which the child writes nothing more and finishes the meeting. stderr is read on a separate pipe into structured warning/error events (and `hide_caught_panics` suppresses caught-panic stderr noise from `guarded` in `--events` mode) so nothing prints over the TUI or corrupts the JSON stream. The recording bar has a state of its own, so dictation keeps working and showing its state; changing the mic or relevant settings during an active meeting notes that the active meeting keeps its own. Stopping (or cancelling while starting), discarding
 and quitting while recording take a second press within `CONFIRM_S`; deleting a saved meeting asks in a box and takes `y`. The list and details are modal so that
-dashboard keys (`x` deletes) don't reach the dictation history. In events mode nothing is asked: the name is
-the summary model's, and an open "which speaker is you" becomes a hint to run `meetings you`.
+dashboard keys (`x` deletes) don't reach the dictation history. `MeetingDetails` also runs `r` (Re-summarize) and `shift+f` (Finalize) in the background (`System::finalize`, tracked per meeting in `Cx::meeting_jobs`), and `MeetingSettingsScreen` picks `meeting_model` alongside cleanup and summary models. In events mode nothing is asked: the name is
+the summary model's, and an open "which speaker is you" becomes a hint to name speakers (`h, enter, s`).
 
 **Meetings MCP.** `whisperer mcp` (`meeting/mcp.rs`) is read-only and uses
 `meeting/query.rs`. Never call `capture` or `meeting::cli`. Write only newline-delimited

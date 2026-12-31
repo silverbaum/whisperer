@@ -215,6 +215,7 @@ fn run(api: &Api, text: &str, req: &CleanupRequest, result: &mut CleanupResult) 
     if py_strip(text).is_empty() {
         return Ok(None);
     }
+    let key = (api.key)().filter(|k| !k.is_empty()).ok_or("no OpenRouter API key: run `whisperer key set`")?;
     let chars = text.chars().count();
     let reasoning = effective_reasoning(&req.model, &req.reasoning);
     let (model, pinned) = split_provider(&req.model);
@@ -246,7 +247,6 @@ fn run(api: &Api, text: &str, req: &CleanupRequest, result: &mut CleanupResult) 
         Err(e) => return Err(format!("failed: {e}")),
     }
 
-    let key = (api.key)().unwrap_or_default();
     let budget = cleanup_deadline(text, req.timeout);
     let deadline = Instant::now() + budget;
     let post = |body: &Map<String, Value>| {
@@ -444,11 +444,15 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_key_sends_an_empty_bearer() {
-        let http = FakeHttp::new(|_| tagged(CLEANED));
-        let api = Api { key: Arc::new(|| None), ..api(http.clone()).0 };
-        assert_eq!(cleanup(&api, TEXT, &request()).text, CLEANED);
-        assert_eq!(http.requests()[0].headers[0].1, "Bearer ");
+    fn a_missing_or_empty_key_keeps_the_transcript_local() {
+        for key in [None, Some(String::new())] {
+            let http = FakeHttp::new(|_| tagged(CLEANED));
+            let api = Api { key: Arc::new(move || key.clone()), ..api(http.clone()).0 };
+            let result = cleanup(&api, TEXT, &request());
+            assert!(http.requests().is_empty());
+            assert_eq!(result.text, TEXT);
+            assert_eq!(result.problem.as_deref(), Some("no OpenRouter API key: run `whisperer key set`"));
+        }
     }
 
     #[test]

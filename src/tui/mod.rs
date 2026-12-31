@@ -92,6 +92,14 @@ enum Message {
     Retried(bool),
     /// A meeting's summary was written again (or not).
     Summarized {
+        id: String,
+        name: String,
+        ok: bool,
+        said: String,
+    },
+    /// A meeting was finalized (or not).
+    Finalized {
+        id: String,
         name: String,
         ok: bool,
         said: String,
@@ -140,6 +148,7 @@ struct UpdateState {
 enum Pick {
     Transcription,
     Cleanup,
+    MeetingTranscription,
     MeetingCleanup,
     MeetingSummary,
 }
@@ -162,10 +171,12 @@ enum Outcome {
     },
     /// Config keys and their new values.
     MeetingSettings(Vec<(&'static str, Option<Value>)>),
-    /// The speakers of a meeting were named; whether to write its summary again.
+    /// The speakers of a meeting were named; whether to write its summary again, and whether
+    /// `transcript.md` was updated (false if the user had edited it by hand).
     Speakers {
         meeting: Box<Meeting>,
         summarize: bool,
+        transcript_updated: bool,
     },
     MeetingDeleted,
     /// Setup is done, with this microphone (None: the system default).
@@ -180,6 +191,10 @@ enum Command {
     ToggleMeeting,
     /// Throw away the meeting being recorded, like shift+x on the dashboard.
     DiscardMeeting,
+    /// Retry failed chunks and rewrite transcript and summary for a meeting.
+    FinalizeMeeting(Box<Meeting>),
+    /// Rewrite the summary of a meeting from its existing transcript.
+    SummarizeMeeting(Box<Meeting>),
     Edit(PathBuf),
 }
 
@@ -209,6 +224,7 @@ struct Cx {
     inputs_seq: AtomicU64,
     inputs_applied: u64,
     recleaning: BTreeSet<(NaiveDateTime, String)>,
+    meeting_jobs: BTreeSet<String>,
     update: UpdateState,
     mailbox: Mailbox,
     commands: Vec<Command>,
@@ -232,6 +248,12 @@ impl Cx {
     }
     fn discard_meeting(&mut self) {
         self.commands.push(Command::DiscardMeeting);
+    }
+    fn finalize_meeting(&mut self, meeting: Meeting) {
+        self.commands.push(Command::FinalizeMeeting(Box::new(meeting)));
+    }
+    fn summarize_meeting(&mut self, meeting: Meeting) {
+        self.commands.push(Command::SummarizeMeeting(Box::new(meeting)));
     }
     /// Hand the terminal to the user's editor; `Message::Edited` follows when it is closed.
     fn edit(&mut self, path: PathBuf) {
@@ -289,6 +311,18 @@ impl Cx {
 
     fn finish_reclean(&mut self, entry: &Entry) {
         self.recleaning.remove(&(entry.when(), entry.raw.clone()));
+    }
+
+    fn is_meeting_busy(&self, id: &str) -> bool {
+        self.meeting_jobs.contains(id)
+    }
+
+    fn start_meeting_job(&mut self, id: &str) -> bool {
+        self.meeting_jobs.insert(id.to_owned())
+    }
+
+    fn finish_meeting_job(&mut self, id: &str) {
+        self.meeting_jobs.remove(id);
     }
 
     /// Run something slow on its own thread. Quitting doesn't wait for it, and it sends its

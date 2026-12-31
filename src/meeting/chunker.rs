@@ -5,8 +5,8 @@
 //! first buffer's PTS), summed (mic x0.7, system x1.0) and cut into chunks: at the first quiet
 //! stretch once `min_s` is reached, or exactly at `max_s`.
 //!
-//! Not synchronised: the owner puts it in a Mutex, since ScreenCaptureKit may deliver the two
-//! channels on different threads at once.
+//! Not synchronised: the owner puts it in a Mutex, since the audio comes on another thread than the
+//! looks at the open chunk.
 
 use std::collections::VecDeque;
 
@@ -65,13 +65,16 @@ impl Default for ChunkerOptions {
     }
 }
 
-/// Finished chunks go here. An error is remembered in `Chunker::last_error` and must not desync
-/// the buffers.
+/// Finished chunks go here. An error is counted in `Chunker::errors`, remembered in
+/// `Chunker::last_error`, and must not desync the buffers.
 pub type OnChunk = Box<dyn FnMut(Chunk) -> Result<(), String> + Send>;
 
 pub struct Chunker {
     /// Samples that arrived after their chunk was already emitted.
     pub skew_dropped: u64,
+    /// Of `on_chunk`: how often it failed, and why the last time. Never reset, so that the end of the
+    /// meeting knows; a higher count is a new failure, also with the same text.
+    pub errors: u64,
     pub last_error: Option<String>,
     on_chunk: OnChunk,
     sr: u32,
@@ -128,6 +131,7 @@ impl Chunker {
         let min_thr = 10f64.powf(opts.silence_db / 20.0);
         Chunker {
             skew_dropped: 0,
+            errors: 0,
             last_error: None,
             on_chunk,
             sr,
@@ -157,7 +161,7 @@ impl Chunker {
     }
 
     pub fn feed(&mut self, channel: Channel, mut samples: &[f32], pts_s: f64) {
-        if samples.is_empty() {
+        if samples.is_empty() || !pts_s.is_finite() {
             return;
         }
         let origin = *self.origin.get_or_insert(pts_s);
@@ -356,6 +360,7 @@ impl Chunker {
         self.quiet_n = 0;
         self.rms.clear(); // the threshold stays: it is the same room
         if let Err(e) = (self.on_chunk)(chunk) {
+            self.errors += 1;
             self.last_error = Some(e);
         }
     }
@@ -482,6 +487,9 @@ mod tests {
         // Empty buffer ignored and empty flush emits nothing.
         let (mut c, got) = collect_chunker(ChunkerOptions::default());
         c.feed(Channel::System, &[], 3.0);
+        c.feed(Channel::System, &[0.5; 100], f64::NAN);
+        c.feed(Channel::System, &[0.5; 100], f64::INFINITY);
+        c.feed(Channel::System, &[0.5; 100], f64::NEG_INFINITY);
         c.flush();
         assert!(got.lock().unwrap().is_empty());
     }
@@ -572,12 +580,15 @@ mod tests {
             Box::new(move |ch| {
                 let idx = ch.index;
                 seen_cb.lock().unwrap().push(idx);
-                if idx == 1 { Err("disk full".into()) } else { Ok(()) }
+                if idx == 2 { Ok(()) } else { Err("disk full".into()) }
             }),
         );
-        c.feed(Channel::System, &tone(16000 * 2, 0.5), 0.0);
-        assert_eq!(c.last_error.as_deref(), Some("disk full"));
-        assert_eq!(*seen.lock().unwrap(), vec![1, 2]);
+        // The same error again only shows in the count; a chunk that went well doesn't clear either.
+        for (second, errors) in [(0, 1), (1, 1), (2, 2)] {
+            c.feed(Channel::System, &tone(16000, 0.5), f64::from(second));
+            assert_eq!((c.errors, c.last_error.as_deref()), (errors, Some("disk full")));
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![1, 2, 3]);
     }
 
     #[test]

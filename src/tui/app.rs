@@ -15,14 +15,14 @@ use ratatui::widgets::{Block, BorderType, Padding};
 
 use super::fulltext::FullText;
 use super::keyterms::KeytermsScreen;
-use super::meetings::MeetingsScreen;
+use super::meetings::{MeetingsScreen, name_or};
 use super::onboarding::Onboarding;
 use super::pickers::{MicPicker, ModelPicker};
 use super::settings::SettingsScreen;
 use super::system::{MeetingControl, System};
 use super::ui::{
-    ACCENT, Binding, Canvas, Input, Reply, Severity, Toast, Widget, binding, bold, dim, draw_footer, draw_toasts,
-    draw_wrapped, is_key, parse_key, styled, wrapped_height,
+    ACCENT, Binding, Canvas, Input, Reply, Severity, Toast, Widget, binding, bold, dim, draw_footer, draw_toast_strip,
+    draw_toasts, draw_wrapped, is_key, parse_key, styled, toast_strip_height, wrapped_height,
 };
 use super::views::{MeetingBar, Status, money, pretty_hotkey, setting_row};
 use super::widgets::{List, TextInput};
@@ -32,8 +32,7 @@ use crate::config::{Config, Value};
 use crate::devices::{self, InputDevice};
 use crate::engine::{self, Dictation, Engine, Event, Mic, Phase, Settings, World};
 use crate::history::{Entry, History};
-use crate::meeting::query;
-use crate::meeting::session::{SessionEvent, State};
+use crate::meeting::session::{MessageLevel, SessionEvent, State};
 use crate::meeting::store::Meeting;
 use crate::permissions::{self, Permission};
 use crate::util::{lock, plural};
@@ -92,8 +91,8 @@ struct Dashboard {
     /// When to look again; None while nothing is missing.
     permission_check: Option<Instant>,
     meeting: Option<Box<dyn MeetingControl>>,
-    /// The meeting process's last message, to not repeat it.
-    meeting_note: String,
+    /// The last error shown for this recording, to avoid repeating it on exit.
+    meeting_error: String,
     confirm: Option<(Confirm, Instant)>,
     history: History,
     /// Loaded and new dictations, oldest first.
@@ -113,6 +112,68 @@ struct Dashboard {
     last_time: Option<f64>,
     retrying: bool,
     retry_error: bool,
+}
+
+/// What can be done to a saved meeting in the background.
+#[derive(Clone, Copy)]
+enum MeetingJob {
+    /// Summarize it again, e.g. after its speakers got names.
+    Summarize,
+    /// Retry failed chunks and rewrite transcript and summary.
+    Finalize,
+}
+
+impl MeetingJob {
+    fn thread(self) -> &'static str {
+        match self {
+            MeetingJob::Summarize => "summary",
+            MeetingJob::Finalize => "finalize",
+        }
+    }
+
+    fn starting(self, name: &str) -> String {
+        match self {
+            MeetingJob::Summarize => "Rewriting the summary…".into(),
+            MeetingJob::Finalize => format!("Finalizing {name}…"),
+        }
+    }
+
+    /// Blocks until it is done.
+    fn run(self, system: &dyn System, id: &str) -> (bool, String) {
+        match self {
+            MeetingJob::Summarize => system.summarize(id),
+            MeetingJob::Finalize => system.finalize(id),
+        }
+    }
+
+    fn done(self, id: String, name: String, ok: bool, said: String) -> Message {
+        match self {
+            MeetingJob::Summarize => Message::Summarized { id, name, ok, said },
+            MeetingJob::Finalize => Message::Finalized { id, name, ok, said },
+        }
+    }
+}
+
+/// Reports a meeting job that stopped unexpectedly (a panic), so the meeting isn't busy forever.
+struct UnfinishedJob<'a> {
+    job: MeetingJob,
+    /// The meeting's id and name; None once the job has answered.
+    meeting: Option<(String, String)>,
+    mailbox: &'a Mailbox,
+}
+
+impl UnfinishedJob<'_> {
+    fn finish(&mut self, ok: bool, said: String) {
+        if let Some((id, name)) = self.meeting.take() {
+            self.mailbox.send(self.job.done(id, name, ok, said));
+        }
+    }
+}
+
+impl Drop for UnfinishedJob<'_> {
+    fn drop(&mut self) {
+        self.finish(false, "stopped unexpectedly".into());
+    }
 }
 
 fn today() -> NaiveDate {
@@ -167,6 +228,7 @@ impl App {
             inputs_seq: std::sync::atomic::AtomicU64::new(0),
             inputs_applied: 0,
             recleaning: std::collections::BTreeSet::new(),
+            meeting_jobs: std::collections::BTreeSet::new(),
             update,
             mailbox,
             commands: vec![],
@@ -183,7 +245,7 @@ impl App {
             missing: vec![],
             permission_check: None,
             meeting: None,
-            meeting_note: String::new(),
+            meeting_error: String::new(),
             confirm: None,
             entries: history.load(),
             history,
@@ -268,6 +330,9 @@ impl App {
         if let Message::Recleaned(old, _) = &message {
             self.cx.finish_reclean(old);
         }
+        if let Message::Summarized { id, .. } | Message::Finalized { id, .. } = &message {
+            self.cx.finish_meeting_job(id);
+        }
         self.dashboard.message(&message, &mut self.cx);
         match message {
             Message::Notify(toast) => self.toasts.push(toast),
@@ -323,6 +388,14 @@ impl App {
         if self.is_old_scroll(input) {
             return;
         }
+        if let Input::Key(key) = input
+            && is_key(key, "ctrl+g")
+            && !self.toasts.is_empty()
+        {
+            self.toasts.pop();
+            self.toast_areas.pop();
+            return;
+        }
         match self.stack.last_mut() {
             Some(screen) => screen.input(input, &mut self.cx),
             None => self.dashboard.input(input, &mut self.cx, &mut self.quit),
@@ -349,6 +422,12 @@ impl App {
                     Command::Notify(toast) => self.toasts.push(toast),
                     Command::ToggleMeeting => self.dashboard.toggle_meeting(&mut self.cx),
                     Command::DiscardMeeting => self.dashboard.discard_meeting(&mut self.cx),
+                    Command::FinalizeMeeting(meeting) => {
+                        self.dashboard.start_job(MeetingJob::Finalize, &meeting, &mut self.cx);
+                    }
+                    Command::SummarizeMeeting(meeting) => {
+                        self.dashboard.start_job(MeetingJob::Summarize, &meeting, &mut self.cx);
+                    }
                     Command::Edit(path) => self.edit = Some(path),
                 }
             }
@@ -399,7 +478,16 @@ impl App {
     // ------------------------------------------------------------ drawing
 
     pub fn draw(&mut self, c: &mut Canvas) {
-        let [body, footer] = Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(c.area());
+        // When a modal is open, reserve one row above the footer for notifications so arriving or
+        // expiring toasts never cover the modal's buttons, nor shift them. Only a message too long
+        // for the row takes more, up to a fifth of the screen, and the modal is laid out above it.
+        let has_modal = !self.stack.is_empty();
+        let Rect { width, height, .. } = c.area();
+        let strip_height =
+            if has_modal && height >= 4 { toast_strip_height(&self.toasts, width, (height / 5).max(1)) } else { 0 };
+        let [body, strip, footer] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(strip_height), Constraint::Length(1)])
+                .areas(c.area());
         // What is behind a box is still there, but not the focus: no cursor from it.
         let first = self.stack.iter().rposition(|s| s.full());
         if first.is_none() {
@@ -409,12 +497,16 @@ impl App {
             c.cursor = None;
             screen.draw(c, body, &self.cx);
         }
-        let bindings = match self.stack.last() {
+        let mut bindings = match self.stack.last() {
             Some(screen) => screen.bindings(&self.cx),
             None => dashboard_bindings(),
         };
+        if !has_modal && !self.toasts.is_empty() {
+            bindings.push(binding("ctrl+g", "Dismiss"));
+        }
         self.footer = draw_footer(c, footer, &bindings);
-        self.toast_areas = draw_toasts(c, body, &self.toasts);
+        self.toast_areas =
+            if has_modal { draw_toast_strip(c, strip, &self.toasts) } else { draw_toasts(c, body, &self.toasts) };
     }
 }
 
@@ -763,13 +855,11 @@ impl Dashboard {
                     cx.notify(Severity::Info, "No failed recording to retry", 3.0);
                 }
             }
-            Message::Summarized { name, ok, said } => {
-                cx.mailbox.send(Message::MeetingsChanged);
-                if *ok {
-                    cx.notify_titled("Meeting", Severity::Info, format!("{name}: the summary is rewritten"), 6.0);
-                } else {
-                    cx.notify_titled("Meeting", Severity::Error, format!("{name}: {said}"), 12.0);
-                }
+            Message::Summarized { name, ok, said, .. } => {
+                self.job_done(name, *ok, if *ok { "the summary is rewritten" } else { said }, cx);
+            }
+            Message::Finalized { name, ok, said, .. } => {
+                self.job_done(name, *ok, if *ok { "finalized" } else { said }, cx);
             }
             Message::Recleaned(old, result) => {
                 let (new, saved) = self.recleaned(old, result, cx);
@@ -859,16 +949,21 @@ impl Dashboard {
                     let mailbox = cx.mailbox.clone();
                     cx.system.meeting(Box::new(move |event| mailbox.send(Message::Meeting(event))))
                 });
-                self.meeting_note.clear();
-                self.bar.status.working("starting the meeting recorder…", true);
+                self.meeting_error.clear();
+                self.bar.starting("starting the meeting recorder…");
                 meeting.start(cx.settings().device.as_deref());
             }
-            State::Starting | State::Recording => {
-                if self.again(Confirm::StopMeeting, "Press shift+m again to stop the meeting", cx) {
+            state @ (State::Starting | State::Recording) => {
+                let (ask, doing) = if state == State::Starting {
+                    ("Press shift+m again to cancel starting the meeting", "stopping the meeting recorder…")
+                } else {
+                    ("Press shift+m again to stop the meeting", WRITING)
+                };
+                if self.again(Confirm::StopMeeting, ask, cx) {
                     if let Some(meeting) = &self.meeting {
                         meeting.stop();
                     }
-                    self.bar.status.working(WRITING, true);
+                    self.bar.working(doing, true);
                 }
             }
         }
@@ -887,7 +982,7 @@ impl Dashboard {
                     if let Some(meeting) = &self.meeting {
                         meeting.discard();
                     }
-                    self.bar.status.working("discarding the meeting…", true);
+                    self.bar.working("discarding the meeting…", true);
                 }
             }
         }
@@ -901,42 +996,83 @@ impl Dashboard {
             SessionEvent::Status { excerpt, warning } => {
                 (self.bar.excerpt, self.bar.warning) = (excerpt.clone(), warning.clone());
             }
-            SessionEvent::Finishing => self.bar.status.working(WRITING, false),
-            SessionEvent::Message(text) => {
-                self.meeting_note.clone_from(text);
-                cx.notify_titled("Meeting", Severity::Info, text, 8.0);
+            SessionEvent::Finishing => self.bar.working(WRITING, false),
+            SessionEvent::Message { text, level } => self.meeting_message(text, *level, cx),
+            SessionEvent::Cancelled => {
+                cx.notify_titled("Meeting", Severity::Info, "Stopped before recording started", 4.0);
             }
             SessionEvent::Discarded => cx.notify_titled("Meeting", Severity::Info, "Discarded, nothing was kept", 4.0),
-            SessionEvent::Finished { name, you_open } => {
+            SessionEvent::Finished { name, you_open, ok } => {
                 let more = if *you_open { " To name the speakers: h, enter, s." } else { "" };
-                let seconds = if *you_open { 15.0 } else { 6.0 };
-                let text = format!("{name} is saved; h shows the meetings.{more}");
-                cx.notify_titled("Meeting", Severity::Info, text, seconds);
+                let (severity, seconds, text) = if *ok {
+                    let seconds = if *you_open { 15.0 } else { 6.0 };
+                    (Severity::Info, seconds, format!("{name} is saved; h shows the meetings.{more}"))
+                } else {
+                    (Severity::Warning, 12.0, format!("{name} is saved with errors; h shows details.{more}"))
+                };
+                cx.notify_titled("Meeting", severity, text, seconds);
             }
             SessionEvent::Exited { code, finished, detail } => {
-                self.bar.status.idle();
-                if !finished && (detail.is_empty() || *detail != self.meeting_note) {
-                    let code = code.map_or("a signal".into(), |c| c.to_string());
-                    let said =
-                        if detail.is_empty() { format!("the recorder stopped (exit {code})") } else { detail.clone() };
-                    cx.notify_titled("Meeting", Severity::Error, said, 12.0);
+                self.bar.idle();
+                if !finished {
+                    self.meeting_failed(*code, detail, cx);
                 }
             }
         }
-        if !matches!(event, SessionEvent::Status { .. } | SessionEvent::Message(_)) {
+        if !matches!(event, SessionEvent::Status { .. } | SessionEvent::Message { .. }) {
             cx.mailbox.send(Message::MeetingsChanged);
         }
     }
 
-    /// Summarize a meeting again in the background, e.g. after its speakers got names.
-    fn rewrite_summary(&mut self, meeting: &Meeting, cx: &mut Cx) {
-        cx.notify_titled("Meeting", Severity::Info, "Rewriting the summary…", 4.0);
-        let (id, system) = (meeting.id.clone(), cx.system.clone());
-        let name = Some(query::display_name(meeting)).filter(|n| !n.is_empty()).unwrap_or_else(|| id.clone());
-        cx.spawn("summary", move |mailbox| {
-            let (ok, said) = system.summarize(&id);
-            mailbox.send(Message::Summarized { name, ok, said });
-        });
+    /// Something the recorder says.
+    fn meeting_message(&mut self, text: &str, level: MessageLevel, cx: &mut Cx) {
+        let severity = match level {
+            MessageLevel::Info => Severity::Info,
+            MessageLevel::Warning => Severity::Warning,
+            MessageLevel::Error => {
+                self.meeting_error = text.to_owned();
+                Severity::Error
+            }
+        };
+        // Long enough to read it.
+        let seconds = (text.chars().count() as f64 / 15.0).max(8.0);
+        cx.notify_titled("Meeting", severity, text, seconds);
+    }
+
+    /// The recorder exited before the meeting was finished; `detail` is its last error, if any.
+    fn meeting_failed(&self, code: Option<i32>, detail: &str, cx: &mut Cx) {
+        let said = if detail.is_empty() {
+            let code = code.map_or("a signal".into(), |c| c.to_string());
+            format!("the recorder stopped (exit {code})")
+        } else if detail == self.meeting_error {
+            return; // already shown
+        } else {
+            detail.to_owned()
+        };
+        cx.notify_titled("Meeting", Severity::Error, said, 12.0);
+    }
+
+    /// Work on a saved meeting in the background, one job per meeting at a time.
+    fn start_job(&self, job: MeetingJob, meeting: &Meeting, cx: &mut Cx) {
+        if !cx.start_meeting_job(&meeting.id) {
+            return cx.notify_titled("Meeting", Severity::Warning, "This meeting is already being processed", 4.0);
+        }
+        let (id, name) = (meeting.id.clone(), name_or(meeting, &meeting.id));
+        cx.notify_titled("Meeting", Severity::Info, job.starting(&name), 4.0);
+        let system = cx.system.clone();
+        if !cx.spawn(job.thread(), move |mailbox| {
+            let mut guard = UnfinishedJob { job, meeting: Some((id.clone(), name)), mailbox };
+            let (ok, said) = job.run(&*system, &id);
+            guard.finish(ok, said);
+        }) {
+            cx.finish_meeting_job(&meeting.id);
+        }
+    }
+
+    fn job_done(&self, name: &str, ok: bool, said: &str, cx: &mut Cx) {
+        cx.mailbox.send(Message::MeetingsChanged);
+        let (severity, seconds) = if ok { (Severity::Info, 6.0) } else { (Severity::Error, 12.0) };
+        cx.notify_titled("Meeting", severity, format!("{name}: {said}"), seconds);
     }
 
     fn quit(&mut self, cx: &mut Cx, quit: &mut bool) {
@@ -1102,11 +1238,12 @@ impl Dashboard {
             // The meeting settings screen took it.
             Outcome::Model(..) => {}
             Outcome::Mic(device) => {
-                let said = format!("Microphone: {}", device.as_deref().unwrap_or("system default"));
-                let value = Value::Str(device.clone().unwrap_or_else(|| "default".into()));
-                lock(&cx.settings).device = device;
-                self.update_device_label(cx);
-                self.save(cx, "device", Some(value), said);
+                let note =
+                    if self.meeting_state() != State::Idle { " (current meeting keeps its microphone)" } else { "" };
+                let said = format!("Microphone: {}{note}", device.as_deref().unwrap_or("system default"));
+                let warning = self.set_device(device, cx);
+                cx.notify(Severity::Info, said, 3.0);
+                warn(cx, warning);
             }
             Outcome::Keyterms { file_changed, enabled } => {
                 if enabled != cx.settings().use_keyterms {
@@ -1118,26 +1255,7 @@ impl Dashboard {
                     reload_keyterms(cx);
                 }
             }
-            Outcome::Guide { enabled, text } => {
-                let old = cx.settings();
-                if (enabled, &text) == (old.cleanup_guide, &old.cleanup_guide_text) {
-                    return;
-                }
-                {
-                    let mut s = lock(&cx.settings);
-                    s.cleanup_guide = enabled;
-                    s.cleanup_guide_text.clone_from(&text);
-                }
-                let warnings = [
-                    (enabled != old.cleanup_guide).then(|| cx.persist("cleanup_guide", Some(&Value::Bool(enabled)))),
-                    (text != old.cleanup_guide_text)
-                        .then(|| cx.persist("cleanup_guide_text", text.map(Value::Str).as_ref())),
-                ];
-                cx.notify(Severity::Info, "Cleanup guide saved", 3.0);
-                for w in warnings {
-                    warn(cx, w.flatten());
-                }
-            }
+            Outcome::Guide { enabled, text } => self.apply_guide(enabled, text, cx),
             Outcome::MeetingSettings(changes) => {
                 // The meeting process reads them from config.toml.
                 let warnings: Vec<_> = changes.iter().map(|(key, v)| cx.persist(key, v.as_ref())).collect();
@@ -1147,25 +1265,59 @@ impl Dashboard {
                 }
             }
             Outcome::Settings(new) => self.apply_settings(*new, cx),
-            Outcome::Speakers { meeting, summarize } => {
+            Outcome::Speakers { meeting, summarize, transcript_updated } => {
                 cx.mailbox.send(Message::MeetingsChanged);
                 if summarize {
-                    self.rewrite_summary(&meeting, cx);
-                } else {
+                    self.start_job(MeetingJob::Summarize, &meeting, cx);
+                } else if transcript_updated {
                     cx.notify(Severity::Info, "Speaker names saved in the transcript", 4.0);
+                }
+                if !transcript_updated {
+                    let edited = format!(
+                        "Speaker names saved; transcript.md has been edited, so its labels stay; \
+                         `whisperer meetings clean {}` writes it again",
+                        meeting.id
+                    );
+                    cx.notify(Severity::Warning, edited, 10.0);
                 }
             }
             Outcome::Onboarded(device) => {
-                let value = Value::Str(device.clone().unwrap_or_else(|| "default".into()));
-                lock(&cx.settings).device = device;
-                let warning = cx.persist("device", Some(&value)); // also creates config.toml
-                self.update_device_label(cx);
+                let warning = self.set_device(device, cx); // also creates config.toml
                 let hotkey = pretty_hotkey(&cx.settings().hotkey);
                 cx.notify(Severity::Info, format!("Ready. Press {hotkey} in any app to dictate."), 6.0);
                 warn(cx, warning);
                 self.begin(cx);
                 self.refresh_mic(cx);
             }
+        }
+    }
+
+    /// Use and persist a microphone (None: the system default); returns a warning if it wasn't saved.
+    fn set_device(&mut self, device: Option<String>, cx: &mut Cx) -> Option<String> {
+        let value = Value::Str(device.clone().unwrap_or_else(|| "default".into()));
+        lock(&cx.settings).device = device;
+        self.update_device_label(cx);
+        cx.persist("device", Some(&value))
+    }
+
+    fn apply_guide(&self, enabled: bool, text: Option<String>, cx: &mut Cx) {
+        let old = cx.settings();
+        let (switched, edited) = (enabled != old.cleanup_guide, text != old.cleanup_guide_text);
+        if !switched && !edited {
+            return;
+        }
+        {
+            let mut s = lock(&cx.settings);
+            s.cleanup_guide = enabled;
+            s.cleanup_guide_text.clone_from(&text);
+        }
+        let warnings = [
+            switched.then(|| cx.persist("cleanup_guide", Some(&Value::Bool(enabled)))),
+            edited.then(|| cx.persist("cleanup_guide_text", text.map(Value::Str).as_ref())),
+        ];
+        cx.notify(Severity::Info, "Cleanup guide saved", 3.0);
+        for w in warnings {
+            warn(cx, w.flatten());
         }
     }
 
@@ -1186,16 +1338,17 @@ impl Dashboard {
             self.entries = self.history.load();
             self.refilter(None);
         }
-        let changed: Vec<_> = SETTINGS_KEYS
-            .iter()
-            .filter(|(_, value)| value(&new) != value(&old))
-            .map(|(key, v)| (key, v(&new)))
-            .collect();
+        let changed: Vec<_> = SETTINGS.iter().filter(|s| (s.value)(&new) != (s.value)(&old)).collect();
         if changed.is_empty() {
             return;
         }
-        let warnings: Vec<_> = changed.iter().map(|(key, value)| cx.persist(key, value.as_ref())).collect();
-        cx.notify(Severity::Info, "Settings saved", 3.0);
+        let warnings: Vec<_> = changed.iter().map(|s| cx.persist(s.key, (s.value)(&new).as_ref())).collect();
+        let saved = if self.meeting_state() != State::Idle && changed.iter().any(|s| s.affects_meetings) {
+            "Settings saved (active meeting keeps its settings)"
+        } else {
+            "Settings saved"
+        };
+        cx.notify(Severity::Info, saved, 3.0);
         for w in warnings {
             warn(cx, w);
         }
@@ -1204,21 +1357,44 @@ impl Dashboard {
 
 type SettingValue = fn(&Settings) -> Option<Value>;
 
-/// The settings the settings screen can change, as config.toml keeps them.
-const SETTINGS_KEYS: [(&str, SettingValue); 12] = [
-    ("language", |s| s.language.clone().map(Value::Str)),
-    ("hotkey", |s| Some(Value::Str(s.hotkey.clone()))),
-    ("mode", |s| Some(Value::Str(s.mode.clone()))),
-    ("cleanup_reasoning", |s| Some(Value::Str(s.cleanup_reasoning.clone()))),
-    ("cleanup_routing", |s| Some(Value::Str(s.cleanup_routing.clone()))),
-    ("cleanup_instructions", |s| s.cleanup_instructions.clone().map(Value::Str)),
-    ("data_policy", |s| Some(Value::Str(s.data_policy.clone()))),
-    ("insert", |s| Some(Value::Str(s.insert.clone()))),
-    ("trailing_space", |s| Some(Value::Bool(s.trailing_space))),
-    ("sounds", |s| Some(Value::Bool(s.sounds))),
-    ("max_record_seconds", |s| Some(Value::Int(s.max_record_seconds as i64))),
-    ("history_size", |s| Some(Value::Int(s.history_size as i64))),
+/// A setting the settings screen can change.
+struct SettingSpec {
+    /// Its name in config.toml.
+    key: &'static str,
+    /// Meetings use it too, but one being recorded keeps what it started with.
+    affects_meetings: bool,
+    /// As config.toml keeps it.
+    value: SettingValue,
+}
+
+impl SettingSpec {
+    const fn dictation(key: &'static str, value: SettingValue) -> Self {
+        SettingSpec { key, affects_meetings: false, value }
+    }
+
+    const fn shared(key: &'static str, value: SettingValue) -> Self {
+        SettingSpec { key, affects_meetings: true, value }
+    }
+}
+
+const SETTINGS: [SettingSpec; 12] = [
+    SettingSpec::shared("language", |s| s.language.clone().map(Value::Str)),
+    SettingSpec::dictation("hotkey", |s| Some(Value::Str(s.hotkey.clone()))),
+    SettingSpec::dictation("mode", |s| Some(Value::Str(s.mode.clone()))),
+    SettingSpec::shared("cleanup_reasoning", |s| Some(Value::Str(s.cleanup_reasoning.clone()))),
+    SettingSpec::shared("cleanup_routing", |s| Some(Value::Str(s.cleanup_routing.clone()))),
+    SettingSpec::shared("cleanup_instructions", |s| s.cleanup_instructions.clone().map(Value::Str)),
+    SettingSpec::shared("data_policy", |s| Some(Value::Str(s.data_policy.clone()))),
+    SettingSpec::dictation("insert", |s| Some(Value::Str(s.insert.clone()))),
+    SettingSpec::dictation("trailing_space", |s| Some(Value::Bool(s.trailing_space))),
+    SettingSpec::shared("sounds", |s| Some(Value::Bool(s.sounds))),
+    SettingSpec::dictation("max_record_seconds", |s| Some(int(s.max_record_seconds))),
+    SettingSpec::dictation("history_size", |s| Some(int(s.history_size))),
 ];
+
+fn int(n: impl TryInto<i64>) -> Value {
+    Value::Int(n.try_into().unwrap_or(i64::MAX))
+}
 
 fn warn(cx: &mut Cx, warning: Option<String>) {
     if let Some(w) = warning {
@@ -1263,6 +1439,10 @@ fn row(e: &Entry, room: usize) -> Vec<Line<'static>> {
 
 #[cfg(test)]
 impl App {
+    pub(super) fn toasts(&self) -> &[Toast] {
+        &self.toasts
+    }
+
     pub(super) fn settings(&self) -> Settings {
         self.cx.settings()
     }

@@ -200,18 +200,11 @@ impl SpeakersScreen {
         }
         // None (not known) stays None: ticking nobody isn't the same as saying it was nobody.
         let you = (!me.is_empty() || meeting.you.is_some()).then_some(me);
-        match labels::assign(&mut meeting, you, &names) {
-            Ok(true) => {}
-            Ok(false) => {
-                let edited = format!(
-                    "transcript.md has been edited, so its labels stay; `whisperer meetings clean {}` writes it again",
-                    meeting.id
-                );
-                cx.notify(Severity::Warning, edited, 10.0);
-            }
+        let transcript_updated = match labels::assign(&mut meeting, you, &names) {
+            Ok(updated) => updated,
             Err(e) => return failed(e.to_string(), cx),
-        }
-        cx.dismiss(Outcome::Speakers { meeting: Box::new(meeting), summarize });
+        };
+        cx.dismiss(Outcome::Speakers { meeting: Box::new(meeting), summarize, transcript_updated });
     }
 
     /// What the focused or clicked widget replied.
